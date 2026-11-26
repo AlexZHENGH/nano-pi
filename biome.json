@@ -1,0 +1,31 @@
+{
+	"$schema": "https://biomejs.dev/schemas/2.3.5/schema.json",
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true
+	},
+	"formatter": {
+		"indentStyle": "tab",
+		"lineWidth": 100
+	},
+	"linter": {
+		"rules": {
+			"recommended": true,
+			"style": {
+				"useConst": "error"
+			}
+		}
+	},
+	"files": {
+		"includes": ["**", "!**/*.astro"]
+	},
+	"overrides": [
+		{
+			"includes": ["examples/**/*.js", "examples/**/*.ts"],
+			"formatter": {
+				"lineWidth": 80
+			}
+		}
+	]
+}

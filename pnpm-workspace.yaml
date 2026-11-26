@@ -1,0 +1,8 @@
+packages:
+  - docs
+  - "examples/*"
+
+# Astro 在安装时准备构建和图片工具。
+allowBuilds:
+  esbuild: true
+  sharp: true

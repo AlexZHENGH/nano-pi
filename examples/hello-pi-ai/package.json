@@ -1,0 +1,9 @@
+{
+	"name": "hello-pi-ai",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:hello",
+		"dev:hello": "node hello/main.ts"
+	}
+}

@@ -1,0 +1,52 @@
+---
+import { getLessons } from "../lessons.ts";
+import "../styles/book.css";
+
+/** 首页和课文共用的标题与页面简介。 */
+type PageInfo = {
+	title: string;
+	description: string;
+};
+
+const { title, description } = (Astro.props.frontmatter ?? Astro.props) as PageInfo;
+const home = import.meta.env.BASE_URL;
+
+// 课程页按目录顺序找出相邻课文，首页由目录直接引导读者。
+const lessons = Astro.props.frontmatter ? await getLessons() : [];
+const currentPath = Astro.url.pathname.replace(/\/$/, "");
+const current = lessons.findIndex(({ url }) => url.replace(/\/$/, "") === currentPath);
+const previous = current > 0 ? lessons[current - 1] : undefined;
+const next = current >= 0 ? lessons[current + 1] : undefined;
+---
+
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <title>{title.startsWith("nano-pi") ? title : `${title} | nano-pi`}</title>
+  </head>
+  <body>
+    <header class="book-header">
+      <nav class="frame" aria-label="课程导航">
+        <a class="wordmark" href={home}>nano-pi</a>
+        <a href={`${home}#lessons`}>课程目录</a>
+      </nav>
+    </header>
+    <main class="frame">
+      <article>
+        <h1>{title}</h1>
+        <slot />
+        {
+          (previous || next) && (
+            <nav class="page-nav" aria-label="相邻课程">
+              {previous && <a href={previous.url}>上一课：{previous.title}</a>}
+              {next && <a class="page-nav-next" href={next.url}>下一课：{next.title}</a>}
+            </nav>
+          )
+        }
+      </article>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,40 @@
+---
+import BookLayout from "../layouts/BookLayout.astro";
+import { getLessons } from "../lessons.ts";
+
+const lessons = await getLessons();
+---
+
+<BookLayout
+  title="nano-pi: 学习从零打造 agent 系统"
+  description="通过架构分解与从零实现 Pi 核心包，学习生产级 agent 系统的设计与工程实践。"
+>
+  <p>
+    从一条模型回复开始，用 TypeScript 做一个能调用工具、修改项目和恢复任务的 agent。
+  </p>
+
+  <h2>Pi 是什么</h2>
+  <p>
+    <a href="https://github.com/earendil-works/pi">Pi</a> 是一个可配置、可扩展的终端编程助手。
+    它默认启用少量基础工具，包括读文件、编辑代码和运行命令。
+    你可以通过扩展添加项目需要的工具和工作流程。
+    例如，要先审阅方案再让 Agent 修改代码，可以参考 Pi 仓库里的<a href="https://github.com/earendil-works/pi/tree/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/examples/extensions/plan-mode">计划模式扩展</a>。
+  </p>
+  <p>
+    Pi 把模型接入、Agent 循环和终端界面拆成了独立的包。
+    <code>pi-ai</code> 提供统一的模型调用接口，<code>pi-agent-core</code> 在它之上管理对话状态和工具调用，<code>pi-tui</code> 提供终端界面组件。
+    <code>pi-coding-agent</code> 把这些包组合成我们在终端使用的 Pi。
+    独立的持久化 Agent Harness <code>pi-durable</code> 提供<a href="https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/durable/README.md#persist-and-resume">会话和任务的持久化与恢复</a>，让 Agent 在进程重启后继续未完成的工作。
+  </p>
+  <p>
+    每个包先用一章学习官方 API，下一章实现简化版。你会从 <code>pi-ai</code> 开始，
+    用同样的示例检验自己的实现，最后把写好的模型库和 Agent 运行时接进命令行应用。
+  </p>
+
+  <h2 id="lessons">课程目录</h2>
+  <ul class="lesson-list">
+    {lessons.map(({ url, title }) => (
+      <li><a href={url}>{title}</a></li>
+    ))}
+  </ul>
+</BookLayout>
