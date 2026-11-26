@@ -1,0 +1,107 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "2.1 调用真实模型"
+description: "用 pi-ai 的 complete() 向模型发送消息，并理解模型和 provider 为什么分开。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiCompleteDemo from "../../components/PiCompleteDemo.tsx";
+
+`pi-ai` 是 Pi 用来调用语言模型的 TypeScript 库。你可以用同一套 API 向不同服务的模型发送消息、获取回复，也可以保留已有的对话记录，换一个模型继续对话。
+
+## 模型服务的接口
+
+假设我们想请 DeepSeek 推荐一个欧洲景点。直接调用它的 Chat Completions 接口时，应用把密钥放在请求头里，在请求体中指定模型和消息。
+
+```text
+POST https://api.deepseek.com/v1/chat/completions
+Authorization: Bearer <API key>
+Content-Type: application/json
+
+{
+  "model": "deepseek-flash",
+  "messages": [
+    { "role": "user", "content": "说一个欧洲国家，和它最著名的景点。" }
+  ]
+}
+```
+
+回复也是 JSON。下面省略了本例用不到的字段，回答的文字在 `choices[0].message.content` 中（详见 [DeepSeek 的 Chat Completions 文档](https://api-docs.deepseek.com/api/create-chat-completion/)）。
+
+```json
+{
+  "choices": [
+    {
+      "message": { "role": "assistant", "content": "意大利的罗马斗兽场。" }
+    }
+  ]
+}
+```
+
+换到 Claude 的 Messages API 时，请求发往 `/v1/messages`，API 密钥可以放在 `x-api-key` 请求头里，回复文字则出现在 `content` 数组的文本块中（详见 [Claude 的 Messages API 文档](https://platform.claude.com/docs/en/api/messages/create)）。如果直接调用两家的接口，应用就得分别构造请求、解析回复。Pi 把这些差异交给相应的 provider，调用处仍然使用同一个 `complete()` 方法。
+
+## 用 complete() 发送消息
+
+下面是一份可以放在 `examples/hello-pi-ai/` 里运行的最小示例。`readCompatibleModel()` 是课程提供的配置函数，它从环境变量组装好 `provider` 和 `model`。如果想从 Pi 的内置目录选模型，可以参考 [pi-ai 的 Quick Start](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/ai/README.md#quick-start)。
+
+```ts
+import { contentText, createModels } from "@earendil-works/pi-ai";
+import { readCompatibleModel } from "./compatible-model.ts";
+
+const { provider, model } = readCompatibleModel(process.env);
+const models = createModels();
+models.setProvider(provider);
+
+const prompt = "说一个欧洲国家，和它最著名的景点。";
+console.log(`[User] ${prompt}`);
+const reply = await models.complete(model, {
+	messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+});
+console.log(`[Assistant] ${contentText(reply.content)}`);
+```
+
+`complete()` 的第二个参数是 `Context`。这里用 `messages` 传入一条用户消息。它是数组，因为模型每次接收的可以是整段对话。`timestamp` 是消息创建的时间，`Date.now()` 返回毫秒时间戳。
+
+`complete()` 等完整回复到手后返回。Pi 把回复整理成统一的助手消息，`reply.content` 中可以有文本、工具调用等不同内容块。这个例子只打印文字，`contentText()` 会提取文本块并用换行连接。
+
+这段代码的运行效果如下。
+
+<PiCompleteDemo client:load />
+
+## 为什么登记 provider 后还要传 model
+
+本课只接入一个 provider。如果应用一直用这一家，把 `complete()` 设计成 provider 自己的方法就够了。Pi 的选模界面会把来自内置 provider、自定义配置和扩展的可用模型列在一起（见 [Coding Agent 的模型接入设计](https://github.com/earendil-works/pi/blob/c29bbc095829e352d8555527c553fb04928a571c/packages/agent/docs/models.md#L858-L881)）。比如，你把模型从 DeepSeek 切到 Claude，下一条消息就要用 Claude 的请求格式和认证方式。如果应用采用 `provider.complete(model, context)` 这样的接口，就得先根据所选模型找到该调用哪个 provider。
+
+Pi 把这一步放进了 `Models`。`createModels()` 创建一个统一的模型查询和调用入口。通过 `setProvider()` 接入多个 provider 后，`models.getModels()` 可以把它们提供的对话模型列在一起。
+
+`setProvider(provider)` 可以读成“注册一个 provider”。每个 provider 管理自己的模型目录和请求实现，`Models` 按 `provider.id` 把它写入内部的 `Map`。不同 ID 的 provider 可以共存，写入已有 ID 则会替换原来的 provider。
+
+同一个 provider 可以提供多个模型，所以每次调用仍需传入本次选好的 `Model`。在 `models.complete(model, context)` 里，Pi 用 `model.provider` 找到登记的 provider，解析认证，再由 provider 发送请求。`model.id` 指定要调用该服务下的哪个模型。
+
+会话也可以记住这个选择。Pi 记录 provider 和模型 ID，重新打开会话时用这两个值从当前配置中找回模型（见 [会话恢复时的模型查找](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/src/core/sdk.ts#L217-L227)）。
+
+## 在本地运行
+
+从练习快照切出分支后，先按根目录的 `.env.example` 填写 `.env` 中的模型地址、模型 ID 和 API 密钥。使用 DeepSeek 时，可以把地址设为 `https://api.deepseek.com/v1`，模型 ID 填 `deepseek-flash`。如果已经配好了兼容 Chat Completions 的模型，可以沿用现有配置。
+
+运行示例时，Node 会加载 `.env`。`complete-cli.ts` 把环境变量交给 `compatible-model.ts` 中的 `readCompatibleModel()`。模型地址和模型 ID 分别写入 `model.baseUrl` 和 `model.id`，密钥由 `provider.auth` 提供。这个示例自定义的注册 ID 是 `"my-provider"`。`model.provider` 和 `provider.id` 使用同一个值，Pi 就能根据模型找到对应的 provider。这个 provider 使用 `openAICompletionsApi()` 按 Chat Completions 格式发送请求、转换回复。
+
+在仓库根目录运行 `pnpm dev`，就会执行 `examples/hello-pi-ai/complete/cli.ts`。入口把组装好的 `provider` 和 `model` 连同 `prompt` 和输出函数传给 `runComplete()`。练习快照中的 `runComplete()` 只会输出占位提示。补全后，它才会向你配置的模型发请求。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/2.1 2.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-ai/complete/complete.test.ts` 中，把 `it.skip` 改成 `it`，运行 `pnpm test:run`。测试会检查发送的用户消息和写出的回复文字，现在收到的消息数组还是空的。
+>
+> 补全 `examples/hello-pi-ai/complete/complete.ts` 中的 `runComplete()`。沿用函数参数里的模型和消息，用 `writeLine` 输出回复文本。完成后删掉 TODO 和三条对应的 `biome-ignore`。测试通过后，运行 `pnpm dev`，查看你的模型推荐了哪里。
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="2.1-complete" tag="2.1-solution" />
