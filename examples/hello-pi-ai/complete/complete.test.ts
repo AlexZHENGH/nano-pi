@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { runComplete } from "./complete.ts";
 import { createReplyFixture } from "./demo.ts";
 
-it.skip("把用户消息交给模型并输出完整回复", async () => {
+it("把用户消息交给模型并输出完整回复", async () => {
 	const prompt = "用一句话介绍白茶。";
 	const receivedMessages: unknown[] = [];
 	const output: string[] = [];
