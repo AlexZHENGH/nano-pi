@@ -1,8 +1,8 @@
 ---
 import BookLayout from "../layouts/BookLayout.astro";
-import { getLessons } from "../lessons.ts";
+import { getChapters } from "../lessons.ts";
 
-const lessons = await getLessons();
+const chapters = await getChapters();
 ---
 
 <BookLayout
@@ -32,9 +32,22 @@ const lessons = await getLessons();
   </p>
 
   <h2 id="lessons">课程目录</h2>
-  <ul class="lesson-list">
-    {lessons.map(({ url, title }) => (
-      <li><a href={url}>{title}</a></li>
-    ))}
-  </ul>
+  {
+    chapters.map((chapter) => (
+      <Fragment>
+        <h3 class="course-chapter">
+          <a href={chapter.url}>{chapter.title}</a>
+        </h3>
+        {chapter.lessons.length > 0 && (
+          <ul class="course-lessons">
+            {chapter.lessons.map((lesson) => (
+              <li>
+                <a href={lesson.url}>{lesson.title}</a>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Fragment>
+    ))
+  }
 </BookLayout>

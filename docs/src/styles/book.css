@@ -111,8 +111,14 @@ pre code {
 	font-size: 0.83rem;
 }
 
-.lesson-list {
-	padding-inline-start: 1.4rem;
+/* 章标题紧跟课程目录，点击标题就能打开本章总览。 */
+.course-chapter {
+	margin-block: 0.9rem 0.25rem;
+}
+
+.course-lessons {
+	margin: 0 0 0.75rem;
+	padding-inline-start: 1.35rem;
 }
 
 .terminal-demo {
