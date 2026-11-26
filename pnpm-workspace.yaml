@@ -2,7 +2,8 @@ packages:
   - docs
   - "examples/*"
 
-# Astro 在安装时准备构建和图片工具。
+# Astro 和 Wrangler 在安装时准备原生程序。
 allowBuilds:
   esbuild: true
   sharp: true
+  workerd: true

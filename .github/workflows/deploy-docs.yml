@@ -1,0 +1,52 @@
+name: Deploy docs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nano-pi-docs-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.18.0"
+          cache: pnpm
+
+      - name: 安装锁定的依赖
+        run: pnpm install --frozen-lockfile
+        env:
+          HUSKY: "0"
+
+      - name: 检查代码和课程标签
+        run: |
+          pnpm check
+          pnpm tags:check
+
+      - name: 运行课程测试
+        run: pnpm test:run --passWithNoTests
+
+      - name: 构建 Astro 文档
+        run: pnpm docs:build
+
+      - name: 发布到 Cloudflare
+        run: pnpm exec wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

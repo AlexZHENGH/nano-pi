@@ -1,0 +1,9 @@
+{
+	"name": "nano-pi",
+	"compatibility_date": "2026-11-26",
+	// 自定义域名由 Cloudflare 控制台管理。
+	"workers_dev": false,
+	"assets": {
+		"directory": "./docs/dist"
+	}
+}
