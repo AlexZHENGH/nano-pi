@@ -14,6 +14,6 @@ it("能在 Node 中运行 TypeScript 入口并输出问候语", () => {
 	expect(readGreeting()).toMatch(/^你好，/);
 });
 
-it.skip("入口打印新的问候语", () => {
+it("入口打印新的问候语", () => {
 	expect(readGreeting()).toBe("你好，nano-pi！");
 });
