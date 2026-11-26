@@ -1,0 +1,54 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "1. 配置项目"
+description: "切出练习分支，运行示例，再改一行代码让验收测试通过。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+这门课的每个练习都有一个起始快照和一个解答快照。我们先用一行 `console.log()` 熟悉练习流程，后面写模型调用和 Agent 时还会用到同样的命令。
+
+## 准备练习分支
+
+项目使用 Git、Node.js 24.18.0 和 pnpm 12.21.0。装好后，在 `nano-pi/` 根目录检查版本，再从 `1-learn` 开出自己的练习分支。 [Node.js 下载](https://nodejs.org/en/download) · [pnpm 安装](https://pnpm.io/installation)
+
+```sh
+node --version
+pnpm --version
+git switch -c solve/1 1-learn
+pnpm install --frozen-lockfile
+```
+
+`1-learn` 指向这课的起始代码。切分支后再安装依赖，`--frozen-lockfile` 会按这个快照里的 `pnpm-lock.yaml` 安装。
+
+如果想在本地浏览课程，在另一个终端运行 `pnpm docs:dev`，打开终端给出的地址。
+
+## 运行项目
+
+在仓库根目录运行 `pnpm dev`。这个命令会启动 `examples/hello-pi-ai/` 子包的 `dev` 脚本，由 Node 执行 `hello/main.ts`。打开这个文件，就能看到终端里的问候语从哪儿来。
+
+```ts
+// 用一行输出确认 Node 能运行课程的 TypeScript 入口。
+console.log("你好，Pi！");
+```
+
+再运行 `pnpm test:run`。Vitest 会执行同一个入口并检查标准输出。此时一条测试通过，另一条标有 `it.skip`，暂时跳过。
+
+## 修改问候语
+
+打开 `examples/hello-pi-ai/hello/hello.test.ts`，把“入口打印新的问候语”用例的 `it.skip` 改成 `it`。再跑一次测试，失败信息会列出代码实际打印的文字和测试要求的文字。改好 `hello/main.ts` 里的那一行后，用同一条测试检查结果。
+
+项目用 Biome 做格式化和 lint。它的 lint 和 oxlint 类似，会检查未使用的变量等问题，`pnpm format` 则会直接写回格式。`pnpm check` 一次运行格式检查、lint 和 TypeScript 类型检查，也检查课文里的 JS、TS 代码块。
+
+> [!PRACTICE]
+>
+> 如果还没切出练习分支，先运行 `git switch -c solve/1 1-learn`。
+>
+> 启用被跳过的测试，让 `main.ts` 打印 `你好，nano-pi！`。运行示例确认新文字，再检查项目和测试。
+>
+> ```sh
+> pnpm dev
+> pnpm format && pnpm check && pnpm test:run
+> ```
+
+<LessonSolution slug="1-setup" tag="1-solution" />
