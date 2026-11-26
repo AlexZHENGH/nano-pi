@@ -1,0 +1,12 @@
+在 `complete.ts` 中从 `@earendil-works/pi-ai` 导入 `createModels` 和 `contentText`。在 `runComplete()` 里注册传进来的 provider，然后把提示作为用户消息发给选中的模型。
+
+```ts
+const models = createModels();
+models.setProvider(provider);
+const reply = await models.complete(model, {
+	messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+});
+writeLine(contentText(reply.content));
+```
+
+运行 `pnpm test:run`，确认用户消息和输出都符合验收断言。再运行 `pnpm dev`，用 `.env` 里配置的模型推荐一个欧洲景点。
