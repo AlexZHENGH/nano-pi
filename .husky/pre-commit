@@ -1,0 +1,8 @@
+node scripts/check-staged-code.ts || exit $?
+
+# 只有暂存区包含课程 MDX 时才启动围栏检查。
+if git diff --cached --quiet --diff-filter=ACMRT -- ':(top,glob)docs/src/**/*.mdx'; then
+  exit 0
+fi
+
+exec pnpm mdx:check --staged

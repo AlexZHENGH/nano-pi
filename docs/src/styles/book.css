@@ -1,0 +1,242 @@
+:root {
+	color-scheme: light;
+	--paper: #fbfcfa;
+	--ink: #1d2b26;
+	--muted: #50645b;
+	--line: #d9e3da;
+	--accent: #1b6048;
+	--panel: #f2f7f2;
+	--card-radius: 0.45rem;
+	--mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+	color: var(--ink);
+	background: var(--paper);
+	font:
+		17px / 1.75 system-ui,
+		"PingFang SC",
+		"Microsoft YaHei",
+		sans-serif;
+}
+
+* {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+}
+
+a {
+	color: var(--accent);
+	text-underline-offset: 0.22em;
+}
+
+a:hover {
+	color: var(--ink);
+}
+
+.frame {
+	width: min(100% - 2.5rem, 49rem);
+	margin-inline: auto;
+}
+
+.book-header {
+	background: var(--panel);
+	border-bottom: 1px solid var(--line);
+}
+
+.book-header nav {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	min-height: 3.5rem;
+}
+
+.wordmark {
+	color: var(--ink);
+	font: 700 1rem var(--mono);
+	text-decoration: none;
+}
+
+article {
+	padding-block: clamp(2.25rem, 6vw, 3.75rem) 3rem;
+}
+
+h1,
+h2,
+h3 {
+	line-height: 1.3;
+	text-wrap: balance;
+}
+
+h1 {
+	margin: 0 0 1.4rem;
+	font-size: clamp(1.75rem, 5vw, 2.45rem);
+}
+
+h2 {
+	margin-block: 2.2rem 0.65rem;
+	font-size: 1.4rem;
+}
+
+p,
+ul,
+ol {
+	margin-block: 0.8rem;
+}
+
+li + li {
+	margin-block-start: 0.35rem;
+}
+
+code {
+	font: 0.86em var(--mono);
+}
+
+:not(pre) > code {
+	padding: 0.1em 0.25em;
+	color: var(--accent);
+	background: var(--panel);
+	border-radius: 0.2rem;
+}
+
+pre {
+	padding: 0.85rem 1rem;
+	overflow: auto;
+	tab-size: 2;
+	border: 1px solid var(--line);
+	border-radius: 0.45rem;
+}
+
+pre code {
+	font-size: 0.83rem;
+}
+
+.lesson-list {
+	padding-inline-start: 1.4rem;
+}
+
+.terminal-demo {
+	margin-block: 1.25rem;
+	padding: 0.85rem;
+	background: var(--panel);
+	border: 1px solid var(--line);
+	border-radius: 0.55rem;
+}
+
+.terminal-screen {
+	height: 6.5rem;
+	margin-block: 0.65rem;
+	padding: 0.55rem;
+	overflow: hidden;
+	background: #111d19;
+	border-radius: 0.3rem;
+}
+
+.terminal-demo button {
+	padding: 0.32rem 0.85rem;
+	color: var(--accent);
+	background: var(--paper);
+	border: 1px solid var(--line);
+	border-radius: 0.3rem;
+	font: inherit;
+	font-size: 0.9rem;
+	cursor: pointer;
+}
+
+.terminal-demo button:hover:enabled {
+	border-color: var(--accent);
+}
+
+.terminal-demo button:disabled {
+	color: var(--muted);
+	cursor: default;
+}
+
+.callout {
+	--callout-accent: #23634c;
+	--callout-bg: #f2f7f3;
+	margin-block: 1.35rem;
+	padding: 0.85rem 1.05rem;
+	border-inline-start: 3px solid var(--callout-accent);
+	border-radius: 0 var(--card-radius) var(--card-radius) 0;
+	background: var(--callout-bg);
+	font-size: 0.95rem;
+}
+
+.callout > :first-child {
+	margin-block-start: 0;
+}
+
+.callout > :last-child {
+	margin-block-end: 0;
+}
+
+.callout-title {
+	margin: 0 0 0.35rem;
+	color: var(--callout-accent);
+	font-weight: 700;
+}
+
+.callout-note {
+	--callout-accent: #946200;
+	--callout-bg: #fdf8e8;
+}
+
+.callout-note :not(pre) > code {
+	color: #6e4800;
+	background: #f3ead0;
+}
+
+.callout-tip {
+	--callout-accent: #1d6f5f;
+	--callout-bg: #eef7f5;
+}
+
+.callout-important {
+	--callout-accent: #4c4f9c;
+	--callout-bg: #f3f3fa;
+}
+
+.callout-warning {
+	--callout-accent: #b45309;
+	--callout-bg: #fef3e6;
+}
+
+.callout-caution {
+	--callout-accent: #a63434;
+	--callout-bg: #fcf2f2;
+}
+
+/* 练习和解答沿用同样的顶栏和左边框，颜色各自区分。 */
+.callout-practice {
+	--callout-accent: var(--accent);
+	--callout-bg: var(--panel);
+	padding: 0 1rem 0.9rem;
+	border: 1px solid var(--line);
+	border-inline-start: 4px solid var(--callout-accent);
+	border-radius: var(--card-radius);
+	font-size: 1rem;
+}
+
+.callout-practice > .callout-title {
+	margin: 0 -1rem 0.85rem;
+	padding: 0.6rem 1rem;
+	border-bottom: 1px solid var(--line);
+}
+
+.callout pre {
+	margin-block: 0.65rem;
+}
+
+.page-nav {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 1rem;
+	margin-block-start: 2.5rem;
+	padding-block-start: 1rem;
+	border-block-start: 1px solid var(--line);
+}
+
+.page-nav-next {
+	margin-inline-start: auto;
+}
