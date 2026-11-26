@@ -7,3 +7,7 @@ allowBuilds:
   esbuild: true
   sharp: true
   workerd: true
+
+# pi-ai 的间接依赖在用到相应 provider 时加载。这里使用它们发布的产物。
+  "@google/genai": false
+  protobufjs: false
