@@ -37,6 +37,7 @@
 		"husky": "9.1.7",
 		"remark-frontmatter": "5.0.0",
 		"typescript": "7.0.2",
-		"vitest": "5.1.0"
+		"vitest": "5.1.0",
+		"wrangler": "4.168.0"
 	}
 }
