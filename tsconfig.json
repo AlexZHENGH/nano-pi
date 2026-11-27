@@ -9,5 +9,5 @@
 		"allowImportingTsExtensions": true,
 		"erasableSyntaxOnly": true
 	},
-	"include": ["examples/**/*.ts", "scripts/**/*.ts", "src/**/*.ts"]
+	"include": ["examples/**/*.ts", "packages/**/*.ts", "scripts/**/*.ts", "src/**/*.ts"]
 }

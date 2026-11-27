@@ -48,5 +48,20 @@ const next = current >= 0 ? lessons[current + 1] : undefined;
         }
       </article>
     </main>
+    <script>
+      // 仅在页面包含 Mermaid 图表时按需加载渲染库，避免影响纯文本课程页。
+      const diagrams = document.querySelectorAll<HTMLElement>("pre.mermaid");
+      if (diagrams.length > 0) {
+        const { default: mermaid } = await import("mermaid");
+        mermaid.initialize({
+          startOnLoad: false,
+          theme: "neutral",
+          themeVariables: {
+            edgeLabelBackground: "#f2f7f2",
+          },
+        });
+        await mermaid.run({ nodes: diagrams });
+      }
+    </script>
   </body>
 </html>

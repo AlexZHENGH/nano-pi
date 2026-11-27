@@ -114,6 +114,33 @@ pre code {
 	font-size: 0.83rem;
 }
 
+/* Mermaid 架构图使用浅底容器，避免继承代码块的深色背景。 */
+pre.mermaid {
+	margin-block: 1.25rem;
+	padding: 1rem;
+	color: var(--ink);
+	background: var(--panel);
+	text-align: center;
+}
+
+pre.mermaid svg {
+	max-width: 100%;
+	height: auto;
+}
+
+/* 让 Mermaid 边标签融入浅绿底容器，避免默认纯白矩形块浮在连线上。 */
+pre.mermaid svg .edgeLabel,
+pre.mermaid svg .edgeLabel p,
+pre.mermaid svg .labelBkg {
+	background-color: var(--panel);
+	color: var(--muted);
+}
+
+pre.mermaid svg .edgeLabel p {
+	padding: 0.08rem 0.35rem;
+	font-size: 0.85em;
+}
+
 /* 章标题紧跟课程目录，点击标题就能打开本章总览。 */
 .course-chapter {
 	margin-block: 0.9rem 0.25rem;
