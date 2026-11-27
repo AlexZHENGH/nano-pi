@@ -1,0 +1,29 @@
+在 `faux-complete.ts` 中先创建 Faux。用一个变量保存回复回调收到的消息。`replyTextParts.map(fauxText)` 按原顺序把每个字符串变成一个文本块，再由 `fauxAssistantMessage()` 把这些块装进同一条助手消息。
+
+```ts
+export async function inspectFauxComplete(
+	prompt: string,
+	replyTextParts: string[],
+): Promise<FauxCompletion> {
+	let receivedMessages: Message[] = [];
+	const faux = fauxProvider();
+
+	faux.setResponses([
+		(context) => {
+			receivedMessages = context.messages;
+			return fauxAssistantMessage(replyTextParts.map(fauxText));
+		},
+	]);
+
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const reply = await models.complete(faux.getModel(), {
+		messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+	});
+	return { receivedMessages, reply };
+}
+```
+
+等 `complete()` 返回时，回复回调已经记录了消息。调用方拿到完整的 `reply` 后，可以用 `contentText()` 显示文字，也可以用 `reply.content` 检查每个内容块。
+
+用 `pnpm test:run` 验证请求和回复，再用 `pnpm dev` 在终端查看这两份数据。

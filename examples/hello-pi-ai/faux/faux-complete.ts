@@ -1,4 +1,11 @@
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import {
+	type AssistantMessage,
+	createModels,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxText,
+	type Message,
+} from "@earendil-works/pi-ai";
 
 /** 同一次调用中，provider 收到的消息和 Pi 返回的完整回复。 */
 export type FauxCompletion = {
@@ -13,12 +20,24 @@ export type FauxCompletion = {
  * @returns provider 实际收到的消息和完整的助手消息。
  */
 export async function inspectFauxComplete(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	prompt: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	replyTextParts: string[],
 ): Promise<FauxCompletion> {
+	let receivedMessages: Message[] = [];
+	const faux = fauxProvider();
+
 	// 在回复回调中观察到的是 Pi 实际交给 provider 的消息。
-	// TODO: 用 Faux 接收 prompt，返回捕获的消息和包含预设文本块的回复。
-	throw new Error("请先在 faux-complete.ts 中完成 inspectFauxComplete()。");
+	faux.setResponses([
+		(context) => {
+			receivedMessages = context.messages;
+			return fauxAssistantMessage(replyTextParts.map(fauxText));
+		},
+	]);
+
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const reply = await models.complete(faux.getModel(), {
+		messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+	});
+	return { receivedMessages, reply };
 }
