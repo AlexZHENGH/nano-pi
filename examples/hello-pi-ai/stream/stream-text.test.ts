@@ -7,7 +7,7 @@ import {
 import { expect, it, vi } from "vitest";
 import { streamText } from "./stream-text.ts";
 
-it.skip("流结束前交付第一段文字，并按顺序返回剩余片段和完整回复", async () => {
+it("流结束前交付第一段文字，并按顺序返回剩余片段和完整回复", async () => {
 	// Vitest 接管 Faux 用来控制发出片段时机的 setTimeout。
 	// 测试可以自己推进虚拟时钟，检查某个时刻已经收到哪些片段。
 	vi.useFakeTimers();
