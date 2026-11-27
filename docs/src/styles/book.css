@@ -161,6 +161,17 @@ pre code {
 	cursor: default;
 }
 
+.terminal-details {
+	border-block-start: 1px solid var(--line);
+	font-size: 0.9rem;
+}
+
+.terminal-details > summary {
+	padding-block: 0.45rem;
+	color: var(--accent);
+	cursor: pointer;
+}
+
 .callout {
 	--callout-accent: #23634c;
 	--callout-bg: #f2f7f3;
