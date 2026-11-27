@@ -1,0 +1,16 @@
+{
+	"name": "hello-nano-pi-ai",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:complete",
+		"dev:complete": "node --env-file-if-exists=../../.env complete/cli.ts",
+		"test:run": "vitest run"
+	},
+	"dependencies": {
+		"nano-pi-ai": "workspace:*"
+	},
+	"devDependencies": {
+		"vitest": "5.1.0"
+	}
+}

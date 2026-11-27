@@ -1,6 +1,7 @@
 packages:
   - docs
   - "examples/*"
+  - "packages/*"
 
 # Astro 和 Wrangler 在安装时准备原生程序。
 allowBuilds:
