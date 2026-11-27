@@ -3,13 +3,15 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:complete",
+		"dev": "pnpm run dev:faux",
 		"dev:hello": "node hello/main.ts",
 		"dev:complete": "node --env-file-if-exists=../../.env complete/cli.ts",
+		"dev:faux": "node faux/cli.ts",
 		"test:run": "vitest run"
 	},
 	"exports": {
-		"./complete-demo": "./complete/demo.ts"
+		"./complete-demo": "./complete/demo.ts",
+		"./faux-demo": "./faux/demo.ts"
 	},
 	"dependencies": {
 		"@earendil-works/pi-ai": "1.5.2"

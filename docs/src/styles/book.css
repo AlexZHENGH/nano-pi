@@ -103,6 +103,9 @@ pre {
 	padding: 0.85rem 1rem;
 	overflow: auto;
 	tab-size: 2;
+	/* 运行时生成的代码块沿用 Astro 的 github-dark 配色。 */
+	color: #e1e4e8;
+	background-color: #24292e;
 	border: 1px solid var(--line);
 	border-radius: 0.45rem;
 }
@@ -181,6 +184,10 @@ pre code {
 	margin: 0 0 0.35rem;
 	color: var(--callout-accent);
 	font-weight: 700;
+}
+
+summary.callout-title {
+	cursor: pointer;
 }
 
 .callout-note {
