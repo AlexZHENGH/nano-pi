@@ -1,0 +1,10 @@
+import { Code } from "astro:components";
+import adapterSource from "../../../packages/nano-pi-ai/src/api/openai-completions.ts?raw";
+
+先把 `Context` 交给 `convertMessages()`：有 `systemPrompt` 时放在开头，遍历 `messages` 时按 `message.role` 收窄类型，把助手消息的内容块用 `contentText()` 压成纯文本。随后优先使用 `options.fetch ?? globalThis.fetch` 发出 POST 请求，并在检查 `response.ok` 后才读取 JSON。
+
+<Code code={adapterSource} lang="ts" />
+
+`ChatCompletionResponse` 描述了本例需要读取的字段：若 `message` 带有非空的 `reasoning_content` 或 `reasoning`，会先追加一个 `thinking` 内容块，再用 `typeof text` 在运行时确认正文存在。最后用 `mapStopReason()` 映射 `finish_reason`，连同 `model.api`、`model.provider`、`model.id` 一起组装成完整的 `AssistantMessage`。
+
+运行 `pnpm test:run` 检查请求和回复，再用 `pnpm dev` 向你配置的模型发一条消息。
