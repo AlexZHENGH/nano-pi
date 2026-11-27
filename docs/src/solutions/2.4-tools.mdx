@@ -1,0 +1,19 @@
+这里把库存工具命名为 `lookup_stock`。工具定义会随请求送给模型，只要执行时能找到对应的定义，名称就可以换。
+
+```ts
+import type { Tool } from "@earendil-works/pi-ai";
+import { obj, type Static, str } from "@earendil-works/pi-schema";
+
+const StockArgs = obj({ sku: str() });
+export type StockArgs = Static<typeof StockArgs>;
+
+export const stockTool: Tool = {
+	name: "lookup_stock",
+	description: "按 SKU 查询商品的可用库存件数。",
+	parameters: StockArgs,
+};
+```
+
+完整实现在 `examples/hello-pi-ai/inventory/tool.ts`。每轮用同一个 `context` 调用 `complete()`。有工具调用时，先把原助手消息放进 `context.messages`，再逐个校验参数、调用 `lookupStock()`，把 `{ sku, quantity }` 和对应的 `toolCallId` 加入上下文。回传一轮的全部结果后，再请求模型。
+
+模型给出没有工具调用的回复时，显示这条回复并结束。至今没有查询时，额外提示“未查询库存”。校验失败会显示原因并结束。新增的 Faux 测试会在第一轮请求两个 SKU，收到结果后再请求一个，最后核对原助手消息、工具调用 ID 和实际库存数量。
