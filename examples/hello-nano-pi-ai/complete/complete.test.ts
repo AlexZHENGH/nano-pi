@@ -38,7 +38,7 @@ const context: Context = {
 	],
 };
 
-it.skip("把多轮上下文转成 Chat Completions 请求并还原完整助手消息", async () => {
+it("把多轮上下文转成 Chat Completions 请求并还原完整助手消息", async () => {
 	// 通过 options.fetch 注入本地实现，直接检查适配器发出的 HTTP Request。
 	const fakeFetch: FetchFunction = async (input, init) => {
 		const request = new Request(input, init);
@@ -83,7 +83,7 @@ it.skip("把多轮上下文转成 Chat Completions 请求并还原完整助手�
 	});
 });
 
-it.skip("服务限流时报告 HTTP 状态码", async () => {
+it("服务限流时报告 HTTP 状态码", async () => {
 	// fetch 收到 HTTP 错误时仍会给出 Response，这里模拟没有正文的 429。
 	const fakeFetch: FetchFunction = async () =>
 		new Response(null, { status: 429 });
@@ -94,7 +94,7 @@ it.skip("服务限流时报告 HTTP 状态码", async () => {
 	).rejects.toThrow("429");
 });
 
-it.skip("把 reasoning_content 解析为 thinking 内容块", async () => {
+it("把 reasoning_content 解析为 thinking 内容块", async () => {
 	const fakeFetch: FetchFunction = async () =>
 		Response.json({
 			choices: [
