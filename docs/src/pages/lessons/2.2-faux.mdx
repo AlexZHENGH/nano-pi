@@ -1,0 +1,147 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "2.2 认识 Pi 的消息和 Faux"
+description: "用 Faux 在本地重现一次模型调用，检查请求里的用户消息和回复中的文本块。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiFauxDemo from "../../components/PiFauxDemo.tsx";
+
+上一课的终端把景点推荐打印成了一行。写测试时，我们还想知道问题有没有发对，以及回复的文字是怎样交给应用的。这两件事都可以从一次 `complete()` 调用里查到。
+
+## 一次调用涉及的类型
+
+下面节选自课程使用的 pi-ai 1.5.2。注释里的路径相对于 Pi 源码中的 `packages/ai/`。
+
+### 选模型
+
+`complete()` 接收的 `Model` 继承了 `BaseModel` 的基本字段。`model.id` 指定要调用的模型，`model.api` 标记通信协议。Pi 用 `model.provider` 匹配已登记的 `provider.id`，找到负责调用的 provider。一个 provider 可以通过 `getModels()` 提供多个模型（详见 [模型定义](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/src/types.ts#L850-L872)和 [Provider 定义](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/src/models.ts#L158-L180)）。
+
+```ts
+// src/types.ts
+export interface BaseModel<TApi extends string> {
+	id: string;
+	// ... 省略 name
+	api: TApi;
+	provider: ProviderId;
+	// ... 省略地址、输入能力等字段
+}
+
+// src/types.ts
+export interface Model<TApi extends Api> extends BaseModel<TApi> {
+	type?: "chat";
+	// ... 省略其余字段
+}
+
+// src/models.ts
+export interface Provider<TApi extends Api = Api> {
+	readonly id: string;
+	// ... 省略名称、认证等字段
+	getModels(): readonly Model<TApi>[];
+	// ... 省略其余方法
+}
+```
+
+### 传消息
+
+`Context.messages` 是本次交给模型的对话记录。本例只传一条 `UserMessage`。它的 `content` 可以是字符串或内容块数组，这次直接用字符串。`timestamp` 是消息创建时的毫秒时间戳，用 `Date.now()` 就能得到（详见 [Context 定义](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/src/types.ts#L796-L800)）。
+
+```ts
+// src/types.ts
+export interface Context {
+	// ... 省略 systemPrompt
+	messages: Message[];
+	// ... 省略 tools
+}
+
+// src/types.ts
+export interface UserMessage {
+	role: "user";
+	content: string | (TextContent | ImageContent)[];
+	timestamp: number;
+}
+```
+
+### 读回复
+
+`complete()` 返回的 `AssistantMessage` 把回复保存在 `content` 数组里。数组中每个 `type: "text"` 的块都有自己的 `text` 字段。调用 `contentText()` 可以把这些文字连起来显示。直接读取 `reply.content`，就能看出文字原来分成了几块（详见 [AssistantMessage 定义](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/src/types.ts#L593-L617)）。
+
+```ts
+// src/types.ts
+export interface AssistantMessage {
+	role: "assistant";
+	content: (TextContent | ThinkingContent | ToolCall)[];
+	// ... 省略其余字段
+}
+
+// src/types.ts
+export interface TextContent {
+	type: "text";
+	text: string;
+	// ... 省略 textSignature
+}
+```
+
+## 让 Faux 在本地接收请求
+
+Faux 读起来像英文的 *foe*，意思是“仿造的”。`fauxProvider()` 创建一个内存 provider，用预先设好的回复替代远端模型调用。我们用它返回的对象配置回复，再把 `faux.provider` 登记到 `Models`。`faux.getModel()` 给出与它配对的模型描述（详见 [Pi 的 Faux 使用指南](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/README.md#faux-provider-for-tests)）。
+
+`setResponses()` 设置一组按顺序取用的回复。可以直接放入 `fauxAssistantMessage("意大利的罗马斗兽场。")`，把一句话装成一条助手消息。想看请求时，也可以放入一个回调。Faux 收到请求后才调用它，回调返回助手消息。每次调用 `fauxText()` 都为这条回复构造一个独立的文本块。
+
+传给 `complete()` 的是 `Context`。回调收到的是 Pi 整理后交给 provider 的 `TranscriptContext`。本例只传了一条用户消息，所以回调的 `context.messages` 里就能看到这条消息。
+
+```ts
+import {
+	createModels,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxText,
+} from "@earendil-works/pi-ai";
+
+const faux = fauxProvider();
+faux.setResponses([
+	(context) => {
+		console.log(context.messages);
+		return fauxAssistantMessage([
+			fauxText("意大利。"),
+			fauxText("罗马斗兽场是它最著名的景点之一。"),
+		]);
+	},
+]);
+
+const models = createModels();
+models.setProvider(faux.provider);
+const prompt = "说一个欧洲国家，和它最著名的景点。";
+const reply = await models.complete(faux.getModel(), {
+	messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+});
+console.log(reply.content);
+```
+
+运行同一次问答，再展开“查看请求和回复的数据”，就能对照终端上的回复和组成它的两个文本块。
+
+<PiFauxDemo client:load />
+
+## 在本地运行
+
+`pnpm dev` 运行 `examples/hello-pi-ai/faux/cli.ts`。入口已经准备好问题和回复文字，并负责把对话和原始数据写到终端。练习需要补上 `inspectFauxComplete()`，让入口拿到同一次调用中的 `receivedMessages` 和 `reply`。Faux 在进程内运行，装好依赖就能做这题。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/2.2 2.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-ai/faux/faux-complete.test.ts` 中把 `it.skip` 改成 `it`，运行 `pnpm test:run`。这条测试会传入另一组问题和回复，现在会停在尚未实现的函数。
+>
+> 补全 `faux-complete.ts` 中的 `inspectFauxComplete()`。在 Faux 的回复回调里保存收到的消息，用函数收到的 `replyTextParts` 逐块构造助手消息，再把捕获的消息和 `complete()` 的返回值一起交给调用方。补完后删掉 TODO 和两条临时的 `biome-ignore`。
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+>
+> 运行后，检查 `context.messages` 中的问题，以及 `reply.content` 中按顺序保留的两个文本块。
+
+<LessonSolution slug="2.2-faux" tag="2.2-solution" />
