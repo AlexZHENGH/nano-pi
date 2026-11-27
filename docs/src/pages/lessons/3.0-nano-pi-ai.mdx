@@ -1,0 +1,53 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3. 实现 nano-pi-ai"
+description: "从一次 HTTP 请求开始，实现模型调用、流式回复和工具消息。"
+---
+
+import PiCompleteDemo from "../../components/PiCompleteDemo.tsx";
+
+在 2.1 里，我们用 `.env` 中的 API 根地址（`baseUrl`）和模型 ID 定义 `Model`，再组装一个用 Chat Completions 发请求的 provider。
+
+Pi 为常用的模型服务提供了内置 provider。以 OpenAI 为例，`openaiProvider()` 已经配好了 API 根地址、请求实现和凭据的读取方式，还自带一份模型目录。登记后，用 `models.getModel()` 选出 `gpt-5-mini`，就可以调用熟悉的 `complete()`。
+
+```ts
+import { contentText, createModels } from "@earendil-works/pi-ai";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+
+const models = createModels();
+models.setProvider(openaiProvider());
+const model = models.getModel("openai", "gpt-5-mini");
+if (!model) throw new Error("内置目录中找不到 gpt-5-mini");
+
+const prompt = "说一个欧洲国家，和它最著名的景点。";
+console.log(`[User] ${prompt}`);
+const reply = await models.complete(model, {
+	messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+});
+console.log(`[Assistant] ${contentText(reply.content)}`);
+```
+
+`openai` 是登记时用的 provider ID。选出的模型使用 Responses API，对应的 `api` 是 `openai-responses`。在本地运行时，可以通过环境变量 `OPENAI_API_KEY` 给 Pi 提供自己的 API 密钥（见 [OpenAI provider 的配置](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/src/providers/openai.ts)）。
+
+运行效果如下：
+
+<PiCompleteDemo client:load />
+
+> [!NOTE]
+>
+> **服务商推出新模型后，怎么用上它？**
+>
+> `pi-ai` 让应用决定从哪里选模型。TypeScript 根据随包发布的目录检查 `getBuiltinModel()` 的参数。`models.getModel()` 则在运行时查已登记的 provider 的模型列表。如果目录还没收录新模型，应用可以自己定义 `Model` 并传给 `models.complete()`。支持动态目录的 provider 也可以通过 `models.refresh()` 更新列表（见 [pi-ai 的模型目录说明](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/README.md#static-catalog-reads)）。
+>
+> Pi Coding Agent 为终端里的选模列表加了在线更新。允许联网时，它会从 `pi.dev` 获取目录 JSON，默认缓存到 `~/.pi/agent/models-store.json`。远程目录比随包目录新时，会把新模型加入列表，并覆盖同类型、同 ID 的条目。这样，`pi.dev` 收录新模型后，用户可以在升级 CLI 之前选到它（见 [目录接入与缓存](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/coding-agent/src/core/model-runtime.ts#L218-L241)和 [远程目录的合并规则](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/coding-agent/src/core/remote-catalog-provider.ts#L32-L118)）。
+
+本章用自己的 `nano-pi-ai` 重跑第 2 章的例子。上面的 `openaiProvider()` 使用 Responses API，而 2.1 里我们已经为兼容 Chat Completions 的模型配好了 `.env`。我们从最底层的协议适配器开始，先跑通 Chat Completions，再逐步把 `Provider`、`Models`、更多协议、内置目录、流式回复和工具调用拼起来。
+
+- **实现第一个协议适配器**。定义库内统一类型和 `ChatApi` 接口，用 `fetch()` 实现兼容 OpenAI Chat Completions 的非流式适配器。
+- **登记 provider 和选择模型**。用 `Provider` 组织模型与鉴权，在 `Models` 中按 `model.provider` 找 provider、按 `model.api` 分发到对应适配器。
+- **接入更多协议**。在同一套 `Models` 入口下补充 OpenAI Responses API 和 Ollama 原生 Chat API 的非流式适配器。
+- **生成内置模型目录**。从 models.dev 获取数据，用 pnpm 脚本生成 JSON，再用 Biome 检查产物。
+- **从目录推导模型 ID**。用 TypeScript 限制 provider 和模型 ID 的组合，让编辑器能给出对应的模型选项。
+- **处理流式回复**。为适配器补充 `stream()`，解析 SSE 和 NDJSON 事件流，逐段输出助手回复。
+- **实现工具参数的 schema**。在独立的 `nano-pi-schema` 子包中生成 JSON Schema、推导参数类型、校验实际收到的数据。
+- **跑通工具调用**。把工具定义发给模型，再接收调用和回传结果，重跑库存查询。
