@@ -1,11 +1,13 @@
 import type { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { type Accessor, createSignal, type JSX, onCleanup, onMount, Show } from "solid-js";
 
-/** 网页终端的标签和运行函数。 */
+/** 网页终端的标签、交互和附加内容。 */
 type Props = {
 	label: string;
-	run: (writeLine: (line: string) => void) => Promise<void>;
+	run: (writeLine: (line: string) => void, write: (text: string) => void) => Promise<void>;
+	/** 终端下方的附加内容，可读取运行状态。 */
+	children?: (isRunning: Accessor<boolean>) => JSX.Element;
 };
 
 /** 在网页终端运行课程示例。 */
@@ -62,7 +64,10 @@ export default function TerminalDemo(props: Props) {
 		try {
 			// 让终端先处理上一轮排队的输出，再清屏并写入本轮内容。
 			output.write("\x1bc");
-			await props.run((line) => output.writeln(line));
+			await props.run(
+				(line) => output.writeln(line),
+				(text) => output.write(text),
+			);
 		} catch {
 			terminal?.writeln("示例运行失败，请重试。");
 		} finally {
@@ -76,6 +81,7 @@ export default function TerminalDemo(props: Props) {
 				{isRunning() ? "运行中…" : "运行示例"}
 			</button>
 			<section class="terminal-screen" ref={host} aria-label="终端输出" />
+			{props.children?.(isRunning)}
 			<Show when={error()}>
 				<p role="alert">{error()}</p>
 			</Show>

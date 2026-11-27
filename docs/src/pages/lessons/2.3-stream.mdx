@@ -1,0 +1,75 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "2.3 流式回复"
+description: "用 models.stream() 逐段显示回复，并在流结束后读取完整的助手消息。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiStreamDemo from "../../components/PiStreamDemo.tsx";
+
+上一课问了一个欧洲景点，终端等 `complete()` 拿到整条回复才显示文字。要让收到的文字马上出现，可以改用 `models.stream()`。Pi 用事件把增量送给调用方，流结束后仍然可以拿到同一条完整的助手消息。
+
+## 逐段显示收到的文字
+
+`models.stream(model, context)` 立即返回一个流。用 `for await...of` 读取它时，每轮循环都会等下一条事件到达。以文本块为例，Pi 会先发出 `text_start`，再发出若干 `text_delta`，最后发出 `text_end`。要接着终端已有的文字往下写，就取 `text_delta` 的 `delta` 字段。
+
+在 Pi 1.5.2 的事件定义里，`text_delta` 是联合类型中的一项。`contentIndex` 指明增量属于第几个内容块，`delta` 是这一小段新文字。判断 `event.type === "text_delta"` 后，TypeScript 就知道当前事件有 `delta` 字段（详见 [Pi 的流式事件定义](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/src/types.ts#L831-L847)）。
+
+```ts
+// src/types.ts，相对于 Pi 源码中的 packages/ai/
+export type AssistantMessageEvent =
+	| { type: "start"; partial: AssistantMessage }
+	// ... 省略 text_start
+	| {
+			type: "text_delta";
+			contentIndex: number;
+			delta: string;
+			// ... 省略 partial
+	  };
+```
+
+终端只需要一条连续的回复，因此每次拿到 `delta` 就调用 `process.stdout.write()` 追加文字。循环结束后再换行，然后用 `stream.result()` 读取完整消息。`complete()` 用的就是同一个 `result()`，把等到的消息直接交给调用方（详见 [Models 的实现](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/src/models.ts#L929-L956)）。
+
+```ts
+const stream = models.stream(model, context);
+for await (const event of stream) {
+	if (event.type === "text_delta") {
+		process.stdout.write(event.delta);
+	}
+}
+process.stdout.write("\n");
+const reply = await stream.result();
+console.log(reply.content);
+```
+
+点“运行示例”，可以看到回复片段逐段接在上一段后面。流结束时再展开“查看完整回复”，就能看到这些文字最终归在哪两个内容块里。
+
+<PiStreamDemo client:load />
+
+> [!NOTE]
+>
+> Pi 发出 `error` 事件时，`result()` 仍会返回一条 `AssistantMessage`。命令行根据 `stopReason` 中的 `error` 或 `aborted` 判断请求未完成，并显示 `errorMessage`。
+
+## 在本地运行
+
+`pnpm dev` 沿用 2.1 的 `.env` 配置，连接兼容 Chat Completions 的真实模型。命令行入口已经准备好 `models`、`model` 和 `context`，练习只需要在 `streamText()` 里消费这条流。验收测试使用 Faux，装好依赖就能运行。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/2.3 2.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-ai/stream/stream-text.test.ts` 中把 `it.skip` 改成 `it`，运行 `pnpm test:run`。测试把 Faux 的时钟推进到第一段刚发出的位置，检查输出函数是否已经收到这段文字，再检查后续片段的顺序和完整回复。
+>
+> 补全 `stream-text.ts` 中的 `streamText()`。用传入的参数打开流，每收到一个 `text_delta` 就把 `delta` 交给 `onText`，等迭代结束再返回最终消息。补完后删掉 TODO 和四条临时的 `biome-ignore`。
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+>
+> 配好 `.env` 后，终端里的 `[Assistant]` 回复会随服务端发出的片段逐段出现。流结束后，`reply.content` 会显示这次回复的完整内容块。
+
+<LessonSolution slug="2.3-stream" tag="2.3-solution" />
