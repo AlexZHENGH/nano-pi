@@ -58,7 +58,7 @@ function requestStock(
 	};
 }
 
-it.skip("查询库存并回传原助手消息和匹配的工具结果", async () => {
+it("查询库存并回传原助手消息和匹配的工具结果", async () => {
 	let receivedMessages: Message[] = [];
 	const { models, model } = scriptedModel(
 		requestStock([{ sku: "K-TEST" }]),
@@ -110,7 +110,7 @@ it.skip("查询库存并回传原助手消息和匹配的工具结果", async ()
 	expect(output.join("\n")).toContain("查到了，可用库存为 13 件。");
 });
 
-it.skip("模型直接回答时保留回复并提示本次未查询库存", async () => {
+it("模型直接回答时保留回复并提示本次未查询库存", async () => {
 	const nextReply = vi.fn(() => fauxAssistantMessage("意外的第二次请求。"));
 	const { models, model } = scriptedModel(
 		fauxAssistantMessage("请先确认商品编号。"),
@@ -129,7 +129,7 @@ it.skip("模型直接回答时保留回复并提示本次未查询库存", async
 	expect(output.join("\n")).toContain("未查询库存");
 });
 
-it.skip("参数缺少 sku 时报告错误，避免执行库存查询", async () => {
+it("参数缺少 sku 时报告错误，避免执行库存查询", async () => {
 	const nextReply = vi.fn(() => fauxAssistantMessage("意外的第二次请求。"));
 	const { models, model } = scriptedModel(requestStock([{}]), nextReply);
 	const lookupStock = vi.fn<(sku: string) => number>();
@@ -144,7 +144,7 @@ it.skip("参数缺少 sku 时报告错误，避免执行库存查询", async () 
 	expect(output.join("\n")).toMatch(/sku/i);
 });
 
-it.skip("处理同一轮的多个调用，并接着处理下一轮调用", async () => {
+it("处理同一轮的多个调用，并接着处理下一轮调用", async () => {
 	let finalMessages: Message[] = [];
 	const { models, model } = scriptedModel(
 		requestStock([{ sku: "K-TEST" }, { sku: "K-BACKUP" }]),
