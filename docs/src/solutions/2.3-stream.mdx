@@ -1,0 +1,21 @@
+打开流后，在循环里直接把 `text_delta` 交给 `onText`。每次回调只收到这一段新文字，调用方可以当场写入终端。
+
+```ts
+export async function streamText(
+	models: Models,
+	model: Model<Api>,
+	context: Context,
+	onText: (delta: string) => void,
+): Promise<AssistantMessage> {
+	const stream = models.stream(model, context);
+
+	for await (const event of stream) {
+		if (event.type === "text_delta") {
+			onText(event.delta);
+		}
+	}
+	return stream.result();
+}
+```
+
+迭代结束后，`stream.result()` 返回的助手消息依然保留各个内容块。命令行先用回调显示增量，再读取这条消息里的 `reply.content`。
