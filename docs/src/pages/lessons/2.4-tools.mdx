@@ -1,0 +1,127 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "2.4 手动完成一次工具调用"
+description: "用 JSON Schema 定义工具，逐个执行模型请求的调用，再把结果交给模型。"
+---
+
+import { Code } from "astro:components";
+import { openingHoursTool } from "../../../../examples/hello-pi-ai/opening-hours/opening-hours.ts";
+import openingHoursSource from "../../../../examples/hello-pi-ai/opening-hours/opening-hours.ts?raw";
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiToolDemo from "../../components/PiToolDemo.tsx";
+
+假设有人问图书馆北馆今天几点开馆。开馆时间存在程序的表里。我们可以把查询工具介绍给模型，让它告诉我们要查哪个分馆。程序查出时间后，再把结果交给模型组织成一句话。
+
+## 定义开馆时间工具
+
+先把查询声明成 Pi 的 `Tool`。以下源码节选的路径以 Pi 仓库的 `packages/ai/` 为起点。
+
+```ts
+// src/types.ts
+export interface Tool<TParameters extends object = object> {
+	name: string;
+	description: string;
+	parameters: TParameters;
+	// ... 省略其余字段
+}
+```
+
+模型根据 `description` 判断何时使用 `get_opening_hours`，按 `parameters` 传入要查的分馆。和 Pi 官方示例一样，我们用 `obj()` 和 `str()` 定义参数（详见 [Pi 的 Defining Tools](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/README.md#defining-tools)）。
+
+```ts
+import { obj, type Static, str } from "@earendil-works/pi-schema";
+
+const OpeningHoursArgs = obj({ branch: str() });
+export type OpeningHoursArgs = Static<typeof OpeningHoursArgs>;
+```
+
+TypeScript 允许值和类型同名。工具定义里的 `parameters: OpeningHoursArgs` 取的是 `obj()` 返回的值，也就是下面这份 JSON Schema。`Static<typeof OpeningHoursArgs>` 从这个值的类型推导出符合 schema 的数据类型 `{ branch: string }`，供应用写类型标注。
+
+<Code code={JSON.stringify(openingHoursTool.parameters, null, 2)} lang="json" />
+
+> [!NOTE]
+>
+> **为什么 Pi 不直接用 Zod 或 TypeBox？** 上面的 `obj()` 生成一份 JSON Schema，Pi 用它告诉模型该传哪些参数，也用它校验模型传回的参数。接入 MCP 工具时，应用是在运行时从服务器收到这些 JSON Schema 的，因此需要能直接拿来校验。Zod 能导出 JSON Schema，导入仍是实验功能，支持的规则也有限。Pi 原来用的 TypeBox 能直接用 JSON Schema，但打包时很难去掉用不上的代码。Pi 为此写了零依赖的 `pi-schema`，能生成 JSON Schema，也能在禁用 `eval` 的环境里用它校验数据（见 [Zod 的 JSON Schema 文档](https://zod.dev/json-schema)和 [Pi 的设计记录](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/chord/docs/decisions.md#L2151-L2168)）。
+>
+> Pi 项目中的另一个子包 Chord（[`@earendil-works/chord`](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/chord/README.md)）让浏览器可以调用 worker 上的对象，也可以订阅对象的状态。两端需要约定方法接收什么参数、返回什么值，以及状态长什么样。Chord 用 `pi-schema` 定义这份契约，并在运行时校验收到的数据。Pi 的持久化 harness `pi-durable` 用 Chord 管理会话状态，为持久化和恢复提供基础（见 [pi-durable 的持久化说明](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/durable/README.md#L3-L7)）。
+
+## 读取工具调用
+
+第一次 `complete()` 把问题和 `tools` 一起发出去。模型决定调用工具时，会在助手消息的 `content` 里放入一个或多个 `ToolCall`。同一个工具也可能在一条回复里被调用多次。
+
+```ts
+// src/types.ts
+export interface ToolCall {
+	type: "toolCall";
+	id: string;
+	name: string;
+	arguments: JsonObject;
+	// ... 省略其余字段
+}
+```
+
+`validateToolCall(tools, call)` 按 `call.name` 找到工具定义，再按它的 schema 检查 `call.arguments`（详见 [Pi 的参数校验文档](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/README.md#validating-tool-arguments)）。它的返回类型是 `any`，示例把校验后的参数标注为 `OpeningHoursArgs`，再交给 `getOpeningHours()`。这个函数按 `branch` 查开馆时间，`runOpeningHours()` 负责把查到的时间交回模型。
+
+## 把查询结果交回模型
+
+```ts
+// src/types.ts
+export type ToolResultMessage<TDetails = JsonValue> =
+	IsJsonCompatible<TDetails> extends true
+		? {
+				role: "toolResult";
+				toolCallId: string;
+				toolName: string;
+				content: (TextContent | ImageContent)[];
+				// ... 省略其他可选字段
+				isError: boolean;
+				timestamp: number;
+				// ... 省略 durationMs
+			}
+		: never;
+```
+
+把开馆时间放进结果的 `content`，用 `call.id` 填 `toolCallId`。先把原助手消息加入 `context.messages`，再用 `for...of` 逐个执行这一轮的调用，把每个结果追加到同一个上下文里（见 [Pi 的 Quick Start](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/packages/ai/README.md#quick-start)）。
+
+这一轮的结果都到齐后，再调用 `complete()`。用 `while` 重复这个过程，处理新回复里的工具调用。遇到没有工具调用的回复，输出文字并结束。
+
+`examples/hello-pi-ai/opening-hours/opening-hours.ts` 是演示实际运行的代码。
+
+<Code code={openingHoursSource} lang="ts" />
+
+开馆示例安排了一次工具查询，最终回复会读取应用实际回传的开馆时间。点“运行示例”，再展开“查看工具调用和结果”，可以对照调用和结果里的 ID。
+
+<PiToolDemo client:load />
+
+装好依赖后，也可以在终端运行图书馆示例。
+
+```sh
+pnpm --filter hello-pi-ai demo:hours
+```
+
+## 练习查询商品库存
+
+换一个场景。顾客想知道编号 `KB-75` 的键盘和编号 `MOUSE-02` 的鼠标各有几件。库存数据在 `examples/hello-pi-ai/inventory/stock.ts`，`pnpm dev` 会沿用 2.1 的 `.env` 连接支持工具调用的模型。入口把模型、问题、查询函数和输出函数交给 `answerStockQuestion()`。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/2.4 2.4-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-ai/inventory/tool.test.ts` 中启用四条测试，再打开 `inventory/tool.ts` 补全 `answerStockQuestion()`。
+>
+> - 声明一个库存工具。名称由你决定，参数是一个对象，其中 `sku` 必填且为字符串。
+> - 每轮把原助手消息留在上下文里，逐个校验工具参数，再用 `sku` 调用 `lookupStock()`。把 `{ sku, quantity }` 序列化成文本块，每个工具结果都用对应的调用 ID。
+> - 回传这一轮的全部结果，再请求模型。只要回复包含工具调用，就继续查询。遇到没有调用的回复时，输出文字并结束。如果从头到尾都没有查询，额外提示“未查询库存”。
+> - 参数无效时，显示校验失败的原因，比如缺少 `sku`，并结束。
+>
+> 完成后删掉 TODO 和五条临时的 `biome-ignore`。验收测试会从 Faux 实际收到的消息里检查工具调用和库存数量。配好 `.env` 后，`pnpm dev` 会用真实模型跑一次库存查询。
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="2.4-tools" tag="2.4-solution" />
