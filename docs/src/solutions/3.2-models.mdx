@@ -1,0 +1,8 @@
+import { Code } from "astro:components";
+import modelsSource from "../../../packages/nano-pi-ai/src/models.ts?raw";
+
+`createProvider()` 先用类型守卫 `isSingleChatApi()` 区分单个 `ChatApi` 和按协议名索引的映射表，如果映射表里没有任何可用适配器就在创建时直接报错。`createModels()` 用 `Map` 按 `provider.id` 保存所有已登记的服务商，在 `complete()` 里先按 `model.provider` 找出 provider，再在调用方未显式传 `options.apiKey` 时通过 `provider.auth.apiKey?.resolve()` 解析密钥，最后委托给 `provider.complete()`。
+
+<Code code={modelsSource} lang="ts" />
+
+运行 `pnpm test:run` 检查全部四条验收测试，再用 `pnpm dev` 通过 `Models` 向真实模型发一条消息。

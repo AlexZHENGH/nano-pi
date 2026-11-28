@@ -43,7 +43,7 @@ function createRecordingApi(label: string) {
 	return { api, calls };
 }
 
-it.skip("登记多个 provider 后，可查询模型并按 model.provider 路由与解析鉴权", async () => {
+it("登记多个 provider 后，可查询模型并按 model.provider 路由与解析鉴权", async () => {
 	const alphaModel: Model = {
 		id: "alpha-1",
 		api: "openai-completions",
@@ -107,7 +107,7 @@ it.skip("登记多个 provider 后，可查询模型并按 model.provider 路由
 	]);
 });
 
-it.skip("使用相同 ID 再次 setProvider 会替换原有 provider", async () => {
+it("使用相同 ID 再次 setProvider 会替换原有 provider", async () => {
 	const v1Model: Model = {
 		id: "m1",
 		api: "openai-completions",
@@ -161,7 +161,7 @@ it.skip("使用相同 ID 再次 setProvider 会替换原有 provider", async () 
 	expect(v2Api.calls).toEqual([{ modelId: "m2", apiKey: "k2" }]);
 });
 
-it.skip("支持按 model.api 映射分发，并在缺少 provider 或密钥时报错", async () => {
+it("支持按 model.api 映射分发，并在缺少 provider 或密钥时报错", async () => {
 	const model: Model = {
 		id: "mapped-1",
 		api: "openai-completions",
@@ -214,7 +214,7 @@ it.skip("支持按 model.api 映射分发，并在缺少 provider 或密钥时�
 	);
 });
 
-it.skip("createProvider 传入空的 api 映射时立即抛出错误", () => {
+it("createProvider 传入空的 api 映射时立即抛出错误", () => {
 	expect(() =>
 		createProvider({
 			id: "broken",

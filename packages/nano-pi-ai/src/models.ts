@@ -47,18 +47,42 @@ export type Models = {
 	): Promise<AssistantMessage>;
 };
 
+/** 判断传入的 api 是否为单个 ChatApi 实例，而非按协议名索引的映射表。 */
+function isSingleChatApi(api: CreateProviderOptions["api"]): api is ChatApi {
+	return typeof (api as ChatApi).complete === "function";
+}
+
 /**
  * 组装一个 provider，把模型列表、鉴权方式和协议适配器绑定在一起。
  * @param input provider 的标识、模型列表、适配器和鉴权配置。
  * @returns 可登记到 Models 的 provider 实例。
  */
-export function createProvider(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	input: CreateProviderOptions,
-): Provider {
+export function createProvider(input: CreateProviderOptions): Provider {
 	// 同时支持传入单个 ChatApi 或按 model.api 分发的映射表；空映射表在创建时直接报错。
-	// TODO: 校验 api 配置并返回实现了 getModels() 与 complete() 的 Provider。
-	throw new Error("请先在 nano-pi-ai 中完成 createProvider()。");
+	const single = isSingleChatApi(input.api) ? input.api : undefined;
+	const byApi = isSingleChatApi(input.api) ? undefined : input.api;
+	const registeredCount = single
+		? 1
+		: Object.values(byApi ?? {}).filter((entry) => entry !== undefined).length;
+	if (registeredCount === 0) {
+		throw new Error(`Provider ${input.id} 至少需要提供一个协议适配器。`);
+	}
+
+	const models = [...input.models];
+
+	return {
+		id: input.id,
+		name: input.name ?? input.id,
+		auth: input.auth,
+		getModels: () => models,
+		async complete(model, context, options) {
+			const adapter = single ?? byApi?.[model.api];
+			if (!adapter) {
+				throw new Error(`Provider ${input.id} 不支持协议 "${model.api}"。`);
+			}
+			return adapter.complete(model, context, options);
+		},
+	};
 }
 
 /**
@@ -67,6 +91,54 @@ export function createProvider(
  */
 export function createModels(): Models {
 	// 内部用 Map 按 provider.id 保存已登记的 provider，调用 complete() 时按 model.provider 路由并解析鉴权。
-	// TODO: 实现 setProvider、getProvider、getProviders、getModels、getModel 和 complete。
-	throw new Error("请先在 nano-pi-ai 中完成 createModels()。");
+	const providers = new Map<string, Provider>();
+
+	return {
+		setProvider(provider) {
+			providers.set(provider.id, provider);
+		},
+		getProvider(id) {
+			return providers.get(id);
+		},
+		getProviders() {
+			return [...providers.values()];
+		},
+		getModels(providerId) {
+			if (providerId !== undefined) {
+				return providers.get(providerId)?.getModels() ?? [];
+			}
+			const all: Model[] = [];
+			for (const provider of providers.values()) {
+				all.push(...provider.getModels());
+			}
+			return all;
+		},
+		getModel(providerId, modelId) {
+			return providers
+				.get(providerId)
+				?.getModels()
+				.find((model) => model.id === modelId);
+		},
+		async complete(model, context, options) {
+			const provider = providers.get(model.provider);
+			if (!provider) {
+				throw new Error(`未找到已登记的 provider：${model.provider}。`);
+			}
+
+			// 显式传入的 apiKey 优先；未传时再通过 provider.auth 延迟解析。
+			let apiKey = options?.apiKey;
+			if (!apiKey) {
+				const resolved = await provider.auth.apiKey?.resolve();
+				apiKey = resolved?.auth.apiKey;
+			}
+			if (!apiKey) {
+				throw new Error(`Provider ${model.provider} 未配置可用的 API 密钥。`);
+			}
+
+			return provider.complete(model, context, {
+				apiKey,
+				fetch: options?.fetch,
+			});
+		},
+	};
 }
