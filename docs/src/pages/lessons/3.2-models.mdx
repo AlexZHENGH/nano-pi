@@ -1,0 +1,155 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3.2 登记 provider 和选择模型"
+description: "实现 createProvider() 与 createModels()，按 model.provider 找服务商与鉴权，按 model.api 分发到协议适配器。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiCompleteDemo from "../../components/PiCompleteDemo.tsx";
+
+在 3.1，我们已经实现了最底层的 `openAICompletionsApi()`，但调用代码还得自己拿着 `api`、`model` 和 `apiKey` 手动传给 `api.complete()`。如果应用同时接入多家模型服务，调用处就得自己判断“这个模型属于哪家、密钥从哪读、走哪种 HTTP 协议”。
+
+这一课我们把中间的 `Provider` 和 `Models` 两层补齐，让 `models.complete(model, context)` 按四步完成两级路由：
+
+1. 按 `model.provider` 在 `Map` 中找到对应的 `Provider`；
+2. 通过 `provider.auth` 延迟解析本次请求所需的 `apiKey`；
+3. 调用 `provider.complete()`，按 `model.api` 选出对应的协议适配器；
+4. 由 `ChatApi`（例如 `openAICompletionsApi()`）发出 HTTP 请求并还原 `AssistantMessage`。
+
+完成后，`examples/hello-nano-pi-ai/` 的调用代码就能和 2.1 的官方示例保持一致。
+
+## 三层职责与依赖反转
+
+从模块依赖上看，`Model`、`Provider` 和 `Models` 各管一块，形成清晰的依赖反转：
+
+```mermaid
+flowchart TD
+  App["应用代码"] --> Models["Models (注册表与统一入口)"]
+  App --> Model["Model (纯数据: provider / api)"]
+  Models --> Provider["Provider (服务商运行时)"]
+  Provider --> Model
+  Provider --> Auth["ProviderAuth (延迟鉴权)"]
+  Provider --> Adapter["ChatApi (协议适配器)"]
+```
+
+- **`Model`**：纯数据描述符，不含连接或密钥，只靠 `provider` 和 `api` 两个字符串与运行时松耦合。正因如此，它可以直接写进静态模型目录或存进会话历史，重启后再找回对应的运行时实现。
+- **`Provider`**：单个服务商的运行时单元，把该服务商的模型列表、鉴权方式与协议适配器分发收拢在一起。
+- **`Models`**：外层注册表与统一入口。应用代码只依赖 `Models` 和 `Model`，完全不耦合 OpenAI、DeepSeek 或 Ollama 等具体服务商。
+
+## Provider 负责模型列表、鉴权与协议分发
+
+每个 `Provider` 代表一个具体的模型服务商。它把三件事收在一处：
+
+1. **模型列表**（`getModels()`）：这份服务商提供哪些模型；
+2. **鉴权方式**（`auth`）：延迟解析请求所需的密钥，未配置时返回 `undefined`；
+3. **协议分发**（`complete()`）：把请求交给对应的 `ChatApi` 适配器。
+
+在 `packages/nano-pi-ai/src/types.ts` 中，我们沿用 2.1 见过的 `ProviderAuth` 结构：
+
+```ts
+export type ModelAuth = {
+	apiKey?: string;
+};
+
+export type AuthResult = {
+	auth: ModelAuth;
+};
+
+export type ApiKeyAuth = {
+	name: string;
+	resolve(): Promise<AuthResult | undefined>;
+};
+
+export type ProviderAuth = {
+	apiKey?: ApiKeyAuth;
+};
+```
+
+为什么不把 `apiKey` 直接写成字符串挂在 provider 上？一方面，真实应用里的密钥可能来自环境变量、本地配置文件或动态刷新，做成异步 `resolve()` 可以按需读取并在未配置时返回 `undefined`；另一方面，这四层结构与官方 `pi-ai` 一致，分别为 OAuth 鉴权、界面展示与检查、来源诊断信息以及请求级 `headers`/`baseUrl` 预留了独立层次（各层说明见 `packages/nano-pi-ai/src/types.ts` 注释）。
+
+再看 `packages/nano-pi-ai/src/models.ts` 中 `createProvider()` 的输入类型：
+
+```ts
+export type CreateProviderOptions = {
+	id: string;
+	name?: string;
+	models: readonly Model[];
+	api: ChatApi | Partial<Record<Api, ChatApi>>;
+	auth: ProviderAuth;
+};
+```
+
+这里用到了两个常用的 TypeScript 工具类型：
+
+- `Record<Api, ChatApi>` 表示“键是协议名、值是协议适配器”的对象映射；
+- `Partial<...>` 让其中的每个键变为可选——同一个服务商不一定支持库里定义的每一种协议，只需要填它实际用到的那几个。
+
+因此 `api` 既可以直接传一个 `ChatApi`（该服务商下所有模型共用同一协议），也可以传一张按 `model.api` 索引的映射表（例如下一课接入同时支持 Chat Completions 和 Responses 的服务商）。在实现里，先判断 `api` 上是否存在 `complete` 函数（用类型守卫区分单适配器与映射表）；如果是空映射表，就在 `createProvider()` 时立刻抛出错误，避免把配置错误拖到发请求时才暴露。
+
+## Models 用 Map 统一管理多个 Provider
+
+有了 `Provider`，还需要一个顶层入口把多家服务商聚在一起。`createModels()` 内部维护一个 `Map<string, Provider>`，以 `provider.id` 为键：
+
+```ts
+export type Models = {
+	setProvider(provider: Provider): void;
+	getProvider(id: string): Provider | undefined;
+	getProviders(): readonly Provider[];
+	getModels(providerId?: string): readonly Model[];
+	getModel(providerId: string, modelId: string): Model | undefined;
+	complete(
+		model: Model,
+		context: Context,
+		options?: ModelsCompleteOptions,
+	): Promise<AssistantMessage>;
+};
+```
+
+各个方法的职责很直接：
+
+- `setProvider(provider)`：按 `provider.id` 写入 `Map`，写入已有 ID 时覆盖旧的 provider；
+- `getModels(providerId?)`：传了 `providerId` 时只返回该 provider 的模型列表（找不到则返回空数组），不传时把所有已登记 provider 的模型拼在一起；
+- `getModel(providerId, modelId)`：先找 provider，再在其模型列表中按 `id` 查找；
+- `complete(model, context, options?)`：按 `model.provider` 找出 provider；如果 `options?.apiKey` 未显式传入，就调用 `provider.auth.apiKey?.resolve()` 取出密钥；找不到 provider 或拿不到密钥时抛出带 `model.provider` 信息的错误，最后交给 `provider.complete(model, context, { apiKey, fetch: options?.fetch })`。
+
+## 在本地运行
+
+现在 `examples/hello-nano-pi-ai/shared/compatible-model.ts` 会返回 `{ provider, model }`，入口 `examples/hello-nano-pi-ai/complete/cli.ts` 已经和 2.1 的官方写法完全一致：
+
+```ts
+import { contentText, createModels } from "nano-pi-ai";
+import { readCompatibleModel } from "./compatible-model.ts";
+
+const { provider, model } = readCompatibleModel(process.env);
+const models = createModels();
+models.setProvider(provider);
+
+const prompt = "说一个欧洲国家，和它最著名的景点。";
+console.log(`[User] ${prompt}`);
+const reply = await models.complete(model, {
+	messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+});
+console.log(`[Assistant] ${contentText(reply.content)}`);
+```
+
+运行效果如下：
+
+<PiCompleteDemo client:load />
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/3.2 3.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-ai/models/models.test.ts` 里把四条 `it.skip` 改成 `it`，先运行 `pnpm test:run` 看它们失败。测试用内存适配器检查多 provider 路由、同 ID 覆盖、按 `model.api` 映射分发，以及缺少 provider、密钥或空 `api` 映射时的报错。
+>
+> 补全 `packages/nano-pi-ai/src/models.ts` 中的 `createProvider()` 和 `createModels()`。完成后删除 TODO 和临时的 `biome-ignore`。测试通过后，用 `pnpm dev` 沿用 `.env` 向真实模型发一条消息。
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="3.2-models" tag="3.2-solution" />
