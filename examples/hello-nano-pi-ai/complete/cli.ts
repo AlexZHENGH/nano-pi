@@ -1,15 +1,14 @@
-import { contentText, openAICompletionsApi } from "nano-pi-ai";
+import { contentText, createModels } from "nano-pi-ai";
 import { readCompatibleModel } from "../shared/compatible-model.ts";
 
-const prompt = "说一个欧洲国家，和它最著名的景点。";
-const { model, apiKey } = readCompatibleModel(process.env);
-const api = openAICompletionsApi();
+const { provider, model } = readCompatibleModel(process.env);
+const models = createModels();
+models.setProvider(provider);
 
-// 沿用原例子的问句和输出，方便用同一次问答对照两个包。
+const prompt = "说一个欧洲国家，和它最著名的景点。";
+// 沿用 2.1 的调用方式和输出，直接对照两个包的行为。
 console.log(`[User] ${prompt}`);
-const reply = await api.complete(
-	model,
-	{ messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
-	{ apiKey },
-);
+const reply = await models.complete(model, {
+	messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+});
 console.log(`[Assistant] ${contentText(reply.content)}`);

@@ -64,3 +64,36 @@ export type CompleteOptions = {
 export type ChatApi = {
 	complete(model: Model, context: Context, options: CompleteOptions): Promise<AssistantMessage>;
 };
+
+/**
+ * 单次请求解析出的鉴权载荷。
+ * 官方 pi-ai 还会在这里放自定义请求头（headers）和按凭据覆盖的服务地址（baseUrl），目前只保留 apiKey。
+ */
+export type ModelAuth = {
+	apiKey?: string;
+};
+
+/**
+ * 鉴权解析结果，把请求凭据与诊断元信息分开。
+ * 官方 pi-ai 还会在这里附带凭据来源标签（source，供界面展示）和服务商级环境覆盖（env）。
+ */
+export type AuthResult = {
+	auth: ModelAuth;
+};
+
+/**
+ * 基于 API 密钥的 provider 鉴权配置，负责展示名称与延迟解析凭据。
+ * 官方 pi-ai 还会在这里提供无副作用的可用性检查（check），方便选模界面判断服务商是否已配置。
+ */
+export type ApiKeyAuth = {
+	name: string;
+	resolve(): Promise<AuthResult | undefined>;
+};
+
+/**
+ * provider 持有的鉴权方式，用于区分不同的鉴权机制。
+ * 官方 pi-ai 还会在这里并列支持 OAuth 登录与刷新流程（oauth），目前只实现 apiKey 通道。
+ */
+export type ProviderAuth = {
+	apiKey?: ApiKeyAuth;
+};
