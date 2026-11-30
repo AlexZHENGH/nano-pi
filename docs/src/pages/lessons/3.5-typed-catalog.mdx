@@ -1,0 +1,132 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3.5 从目录推导模型 ID"
+description: "基于生成的目录 JSON，用 typeof、keyof、泛型、映射类型和模板字面量类型推导 getBuiltinModel() 的参数与返回类型。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在 3.4，我们已经生成了 `packages/nano-pi-ai/src/providers/data/openai.json` 和 `deepseek.json`。但如果只把 JSON 读出来当成 `Record<string, Model>`，调用 `getBuiltinModel("openai", "gpt-5-mimi")` 拼错一个字母，编辑器也不会提示，只能等到运行时才发现找不到模型。
+
+这一课我们模仿官方 `pi-ai` 的静态目录设计，把 JSON 直接变成 TypeScript 类型系统的唯一数据源——先选服务商，第二个参数就只允许并自动补全该服务商下真正存在的模型 ID。
+
+## 为什么直接导入 JSON 还不够
+
+Node.js 与 TypeScript 支持用 Import Attributes 直接导入静态 JSON（在 `tsconfig.json` 中打开 `resolveJsonModule: true`）：
+
+```ts
+import rawModels from "./data/openai.json" with { type: "json" };
+
+// 键名保留字面量，但内部 api 字段被拓宽成了普通 string。
+const api: string = rawModels["gpt-5-mini"].api;
+console.log(api);
+```
+
+TypeScript 会把 `rawModels` 的外层键名推导为精确的字面量联合 `"gpt-4o-mini" | "gpt-5" | "gpt-5-mini"`，但**对象里面的字符串值会被拓宽成普通 `string`**——例如 `rawModels["gpt-5-mini"].api` 的类型是 `string`，而不是 `"openai-responses"`。
+
+为了让键名保留精确字面量、同时把每个值收窄回 `Model<"openai-responses">`，`packages/nano-pi-ai/src/providers/catalog-types.ts` 用了一个**映射类型（Mapped Type）**：
+
+```ts
+export type ProviderModelCatalog<
+	TRaw extends Record<string, object>,
+	TProvider extends string,
+	TApi extends Api,
+> = {
+	readonly [TId in keyof TRaw & string]: Model<TApi> & {
+		readonly id: TId;
+		readonly provider: TProvider;
+	};
+};
+```
+
+`[TId in keyof TRaw & string]` 会遍历 JSON 里的每一个模型键名，并把每个条目映射到精确的 `Model<TApi>`。于是 `openai.models.ts` 只需要一行就能把 JSON 包装成带完整静态类型的只读目录：
+
+```ts
+export const OPENAI_MODELS = defineProviderCatalog(
+	"openai",
+	"openai-responses",
+	rawModels,
+);
+```
+
+## 用 `typeof`、`keyof` 和泛型做二级联提示
+
+在 `packages/nano-pi-ai/src/catalog.ts` 中，我们把所有内置服务商聚合成一个只读对象：
+
+```ts
+export const BUILTIN_MODELS = {
+	deepseek: DEEPSEEK_MODELS,
+	openai: OPENAI_MODELS,
+} as const;
+```
+
+有了这份“值”，TypeScript 就能顺藤摸瓜推导出全部“类型”：
+
+1. **`typeof` 取值的类型，`keyof` 取键名联合**：
+   ```ts
+   export type BuiltinProvider = keyof typeof BUILTIN_MODELS;
+   // 推导结果："deepseek" | "openai"
+   ```
+2. **泛型 + 索引访问类型（Indexed Access Type）实现二级联**：
+   ```ts
+   export type BuiltinModelId<TProvider extends BuiltinProvider> =
+   	keyof (typeof BUILTIN_MODELS)[TProvider] & string;
+   ```
+   当 `TProvider` 是 `"openai"` 时，`BuiltinModelId<"openai">` 自动求值为 `"gpt-4o-mini" | "gpt-5" | "gpt-5-mini"`；换成 `"deepseek"` 时则变为 `"deepseek-flash" | "deepseek-reasoner"`。
+3. **函数签名上的联动与精确返回类型**：
+   ```ts
+   export function getBuiltinModel<
+   	TProvider extends BuiltinProvider,
+   	TModelId extends BuiltinModelId<TProvider>,
+   >(
+   	provider: TProvider,
+   	modelId: TModelId,
+   ): (typeof BUILTIN_MODELS)[TProvider][TModelId];
+   ```
+   调用 `getBuiltinModel("openai", "gpt-5-mini")` 时，返回值不仅是一个 `Model`，而是精确的 `Model<"openai-responses"> & { readonly id: "gpt-5-mini"; readonly provider: "openai" }`。
+
+## 用模板字面量类型拼出 `provider/modelId`
+
+命令行工具和配置文件经常把模型写成 `"openai/gpt-5-mini"` 这样的单字符串引用。用**映射类型 + 模板字面量类型**，我们可以只允许真实存在的组合：
+
+```ts
+export type BuiltinModelRef = {
+	[TProvider in BuiltinProvider]: `${TProvider}/${BuiltinModelId<TProvider>}`;
+}[BuiltinProvider];
+```
+
+先对每个 `TProvider` 映射出它对应的模板字符串联合，最后用 `[BuiltinProvider]` 索引取值把各服务商的结果合并成一个大联合类型：
+
+- `"deepseek/deepseek-flash"`
+- `"deepseek/deepseek-reasoner"`
+- `"openai/gpt-4o-mini"`
+- `"openai/gpt-5"`
+- `"openai/gpt-5-mini"`
+
+像 `"openai/deepseek-flash"` 这种跨服务商拼出来的错误组合，会在编译期直接被 TypeScript 拦下。
+
+## 怎样给“类型约束”本身写测试
+
+运行时 `expect()` 只能测程序跑起来对不对，测不到“写错模型 ID 会编译报错”。验收测试 `examples/hello-nano-pi-ai/catalog/builtin-models.test.ts` 同时演示了两种类型测试手法：
+
+- **`expectTypeOf`（来自 Vitest）**：在类型层面断言 `BuiltinProvider` 恰好等于 `"deepseek" | "openai"`，以及 `getBuiltinModel("openai", "gpt-5-mini")` 满足 `Model<"openai-responses">`；
+- **`// @ts-expect-error`**：标记“下一行代码**必须**产生 TypeScript 编译错误”。如果哪天类型约束写松了、错误调用居然通过了编译，`pnpm check` 中的 `tsc --noEmit` 会立刻报错提醒。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/3.5 3.5-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-ai/catalog/builtin-models.test.ts` 里把三条 `it.skip` 改成 `it`，运行 `pnpm test:run` 看它们失败。
+>
+> 补全 `packages/nano-pi-ai/src/catalog.ts` 中的 `BuiltinProvider`、`BuiltinModelId`、`BuiltinModelRef` 类型推导，以及 `getBuiltinModel()`、`getBuiltinModels()`、`getBuiltinModelByRef()` 的精确返回类型与实现。完成后删除 TODO 和临时的 `biome-ignore`。
+>
+> 接着回到 `examples/hello-nano-pi-ai/catalog/builtin-models.test.ts`，取消 `expectTypeOf` 和 `@ts-expect-error` 相关注释，运行 `pnpm check && pnpm test:run` 同时验证编译期类型约束与运行时行为：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> ```
+
+<LessonSolution slug="3.5-typed-catalog" tag="3.5-solution" />
