@@ -1,0 +1,8 @@
+import { Code } from "astro:components";
+import catalogSource from "../../../packages/nano-pi-ai/src/catalog.ts?raw";
+
+`BuiltinProvider` 通过 `keyof typeof BUILTIN_MODELS` 直接从值推导出 `"deepseek" | "openai"`，`BuiltinModelId<TProvider>` 再按服务商键索引出对应的模型 ID 联合。`BuiltinModelRef` 则用映射类型配合模板字面量类型生成每个服务商下的 `"provider/modelId"`，再用 `[BuiltinProvider]` 把各分支合并成一个联合类型。
+
+<Code code={catalogSource} lang="ts" />
+
+运行 `pnpm check && pnpm test:run`，既验证运行时的目录查询，也由 `tsc --noEmit` 检验测试里的 `expectTypeOf` 和 `@ts-expect-error` 负向约束。
