@@ -1,0 +1,85 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3.7 实现工具参数的 schema"
+description: "在独立子包 nano-pi-schema 中生成标准 JSON Schema、推导 Static<S> 参数类型，并实现带路径报错的运行时校验器。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在 2.4，我们只写了两行代码就声明好了库存工具的参数：
+
+```ts
+export const StockArgs = obj({ sku: str() });
+export type StockArgs = Static<typeof StockArgs>;
+```
+
+这短短两行同时完成了三件事：
+
+1. **生成标准 JSON Schema**：`StockArgs` 本身就是一个普通 JSON 对象，可以直接序列化发给大模型，告诉模型工具需要哪些参数；
+2. **推导 TypeScript 静态类型**：`Static<typeof StockArgs>` 自动推导出 `{ sku: string }`，执行工具的代码直接享有类型检查，不用把字段再手抄一遍；
+3. **运行时校验模型输出**：模型返回的工具参数属于不可信外部输入，调用工具前必须用同一个 `StockArgs` 做运行时校验，把缺字段、类型错或多余字段挡在外面。
+
+这一课我们在独立的 workspace 子包 `packages/nano-pi-schema/` 里从零实现这套“一份 schema 三用”的核心机制，为下一课（3.8 跑通工具调用）和后续 Agent 复用。
+
+## 幽灵类型标签：`Schema<T>` 与 `Static<S>`
+
+为什么 `str()` 返回的只是一个 `{ type: "string" }` 普通对象，`Static<typeof s>` 却能知道它对应 `string`？秘诀在于 TypeScript 的**幽灵类型标签（type-level brand）**：
+
+```ts
+declare const STATIC: unique symbol;
+
+export type Schema<T = unknown> = JsonSchema & {
+	readonly [STATIC]?: T;
+};
+
+export type Static<S> = S extends { readonly [STATIC]?: infer T }
+	? unknown extends T
+		? unknown
+		: T
+	: unknown;
+```
+
+- `declare const STATIC: unique symbol` 只在编译期存在，运行时**不会**向对象写入任何属性，因此 `JSON.stringify(schema)` 得到的依然是 100% 纯净的 JSON Schema；
+- `str()` 的返回类型声明为 `Schema<string>`，把 `string` 挂在 `[STATIC]` 上；
+- `Static<S>` 通过条件类型里的 `infer T` 把这层类型信息原样取出来。
+
+同理，`opt(schema)` 需要同时服务于编译期和运行期：
+
+- **编译期**：给返回类型打上 `OPTIONAL_TYPE` 幽灵标记，让 `StaticObject<P>` 把它推导出带 `?` 的可选属性；
+- **运行期**：给克隆对象挂上 `OPTIONAL_MARK` 这个真正的 `Symbol` 键。`JSON.stringify()` 会自动忽略 `Symbol` 键，而 `obj()` 可以通过 `isOptionalSchema()` 识别出哪些键不该放进 `required` 数组。
+
+## `obj()` 与递归校验器 `compile()`
+
+`packages/nano-pi-schema/src/builders.ts` 已经提供好 `str`、`num`、`int`、`bool`、`lit`、`arr` 和 `opt`。你需要补全 `obj(properties, options)`：
+
+- 遍历 `Object.entries(properties)`，收集所有未被 `isOptionalSchema()` 标记的键名组成 `required` 数组（有必填项时写入 `required`）；
+- 返回标准对象 JSON Schema：`{ type: "object", properties, additionalProperties: options.additionalProperties ?? false, ... }`。
+
+`packages/nano-pi-schema/src/validator.ts` 的 `compile(schema)` 返回 `{ parse(value): ParseResult<Static<S>> }`。校验函数按 JSON Schema 字段递归检查未知值 `value`，并用 JSON Pointer 拼接错误路径（根为 `""`，进入属性 `sku` 变为 `"/sku"`，进入数组第 2 项变为 `"/items/1"`）：
+
+- **`const`**：用 `value !== schema.const` 判断精确字面量；
+- **`type`**：分别校验 `string`、`number`（需 `Number.isFinite` 排除 `NaN`/`Infinity`）、`integer`（`Number.isInteger`）、`boolean`、`array`（`Array.isArray`）、`object`（普通对象，排除 `null` 和数组）；
+- **边界约束**：字符串的 `minLength` / `maxLength`，数值与整数的 `minimum` / `maximum`；
+- **递归容器**：数组逐项校验 `schema.items`；对象先检查 `schema.required` 缺失项，再逐个校验已提供属性对应的 `schema.properties[key]`，最后在 `schema.additionalProperties === false` 时报错指出不在 `properties` 中的多余字段。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/3.7 3.7-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `packages/nano-pi-schema/src/schema.test.ts` 里把四条 `it.skip` 改成 `it`，运行 `pnpm test:run` 看它们失败。测试覆盖 JSON Schema 序列化、`Static<typeof schema>` 类型推导、基础约束校验和嵌套路径报错。
+>
+> 补全以下两处实现：
+>
+> - `packages/nano-pi-schema/src/builders.ts` 中的 `obj()`；
+> - `packages/nano-pi-schema/src/validator.ts` 中的 `compile()`。
+>
+> 完成后删除 TODO 和临时的 `biome-ignore`，运行检查与测试确认全部通过：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> ```
+
+<LessonSolution slug="3.7-schema" tag="3.7-solution" />
