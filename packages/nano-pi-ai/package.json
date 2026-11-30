@@ -2,6 +2,10 @@
 	"name": "nano-pi-ai",
 	"private": true,
 	"type": "module",
+	"scripts": {
+		"catalog:generate": "node scripts/generate-catalog.ts",
+		"catalog:fetch": "node scripts/generate-catalog.ts --live"
+	},
 	"exports": {
 		".": "./src/index.ts"
 	}

@@ -26,6 +26,8 @@
 		"mdx:fix": "node scripts/check-mdx-code.ts --write",
 		"tags:check": "node scripts/refresh_tags.ts --check",
 		"tags:refresh": "node scripts/refresh_tags.ts --refresh",
+		"catalog:generate": "pnpm --filter nano-pi-ai catalog:generate",
+		"catalog:fetch": "pnpm --filter nano-pi-ai catalog:fetch",
 		"docs:dev": "pnpm --filter nano-pi-docs dev",
 		"docs:build": "pnpm --filter nano-pi-docs build"
 	},
