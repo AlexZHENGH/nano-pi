@@ -1,0 +1,13 @@
+import { Code } from "astro:components";
+import ollamaSource from "../../../packages/nano-pi-ai/src/api/ollama-chat.ts?raw";
+import responsesSource from "../../../packages/nano-pi-ai/src/api/openai-responses.ts?raw";
+
+`openAIResponsesApi()` 先校验 `options.apiKey`，把 `context.systemPrompt` 放进顶层 `instructions`、`context.messages` 转成 `input` 数组发往 `/responses`。收到成功响应后，遍历 `output` 中的 `reasoning` 摘要与 `message` 的 `output_text` 文本块，并按 `status` 与 `incomplete_details.reason` 映射 `stopReason`。
+
+<Code code={responsesSource} lang="ts" />
+
+`ollamaChatApi()` 复用和 Chat Completions 类似的消息数组结构，但发往 `/api/chat` 且只在提供 `options.apiKey` 时才附带 `Authorization` 请求头，响应思考与正文分别从顶层 `message.thinking` 和 `message.content` 读取。
+
+<Code code={ollamaSource} lang="ts" />
+
+运行 `pnpm test:run` 验证全部四条新测试，如已配置 DeepSeek 或本机 Ollama，再用 `pnpm dev` 试跑真实请求。

@@ -49,7 +49,7 @@ const multiTurnContext: Context = {
 	],
 };
 
-it.skip("openAIResponsesApi 把上下文转成 instructions/input 并解析多个文本块与停止原因", async () => {
+it("openAIResponsesApi 把上下文转成 instructions/input 并解析多个文本块与停止原因", async () => {
 	const fakeFetch: FetchFunction = async (input, init) => {
 		const request = new Request(input, init);
 		expect(request.url).toBe("https://api.openai.com/v1/responses");
@@ -109,7 +109,7 @@ it.skip("openAIResponsesApi 把上下文转成 instructions/input 并解析多�
 	});
 });
 
-it.skip("openAIResponsesApi 在缺少 apiKey 或服务限流时报错", async () => {
+it("openAIResponsesApi 在缺少 apiKey 或服务限流时报错", async () => {
 	const api = openAIResponsesApi();
 	await expect(
 		api.complete(responsesModel, multiTurnContext, {}),
@@ -125,7 +125,7 @@ it.skip("openAIResponsesApi 在缺少 apiKey 或服务限流时报错", async ()
 	).rejects.toThrow("429");
 });
 
-it.skip("ollamaChatApi 支持免密钥多轮请求并解析 message.content 与 done_reason", async () => {
+it("ollamaChatApi 支持免密钥多轮请求并解析 message.content 与 done_reason", async () => {
 	const fakeFetch: FetchFunction = async (input, init) => {
 		const request = new Request(input, init);
 		expect(request.url).toBe("http://localhost:11434/api/chat");
@@ -178,7 +178,7 @@ it.skip("ollamaChatApi 支持免密钥多轮请求并解析 message.content 与 
 	).rejects.toThrow("500");
 });
 
-it.skip("在同一个 Models 中同时登记混合协议 provider 与免密钥 Ollama provider", async () => {
+it("在同一个 Models 中同时登记混合协议 provider 与免密钥 Ollama provider", async () => {
 	const deepseekChat: Model<"openai-completions"> = {
 		id: "deepseek-flash",
 		api: "openai-completions",
