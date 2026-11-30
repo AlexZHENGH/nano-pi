@@ -36,7 +36,7 @@ const context: Context = {
 	],
 };
 
-it.skip("parseSSE 与 parseNDJSON 能正确处理跨 chunk 拆包和多字节中文字符", async () => {
+it("parseSSE 与 parseNDJSON 能正确处理跨 chunk 拆包和多字节中文字符", async () => {
 	// 故意把中文字符的 UTF-8 字节拆在两个 chunk 边界上，验证 TextDecoder({ stream: true })。
 	const sseBytes = encoder.encode(
 		'data: {"text":"白茶"}\r\n\r\ndata: {"text":"清甜"}\n\ndata: [DONE]\n\ndata: {"ignored":true}\n',
@@ -64,7 +64,7 @@ it.skip("parseSSE 与 parseNDJSON 能正确处理跨 chunk 拆包和多字节中
 	expect(ndItems).toEqual([{ part: "福鼎" }, { part: "白茶" }]);
 });
 
-it.skip("openAICompletionsApi().stream() 按顺序发出标准事件并在结束后返回完整消息", async () => {
+it("openAICompletionsApi().stream() 按顺序发出标准事件并在结束后返回完整消息", async () => {
 	const model: Model<"openai-completions"> = {
 		id: "deepseek-flash",
 		api: "openai-completions",
@@ -136,7 +136,7 @@ it.skip("openAICompletionsApi().stream() 按顺序发出标准事件并在结束
 	});
 });
 
-it.skip("ollamaChatApi().stream() 解析 NDJSON 流并产出标准事件序列", async () => {
+it("ollamaChatApi().stream() 解析 NDJSON 流并产出标准事件序列", async () => {
 	const model: Model<"ollama-chat"> = {
 		id: "qwen3:8b",
 		api: "ollama-chat",
@@ -191,7 +191,7 @@ it.skip("ollamaChatApi().stream() 解析 NDJSON 流并产出标准事件序列",
 	});
 });
 
-it.skip("models.stream() 支持 Responses 流式并在出错时通过 error 事件返回错误消息", async () => {
+it("models.stream() 支持 Responses 流式并在出错时通过 error 事件返回错误消息", async () => {
 	const model: Model<"openai-responses"> = {
 		id: "gpt-5-mini",
 		api: "openai-responses",
