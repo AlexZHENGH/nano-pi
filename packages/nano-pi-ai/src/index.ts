@@ -1,4 +1,6 @@
+export { ollamaChatApi } from "./api/ollama-chat.ts";
 export { openAICompletionsApi } from "./api/openai-completions.ts";
+export { openAIResponsesApi } from "./api/openai-responses.ts";
 export {
 	type CreateProviderOptions,
 	createModels,

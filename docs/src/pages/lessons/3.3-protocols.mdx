@@ -1,0 +1,178 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3.3 接入更多协议"
+description: "实现 OpenAI Responses API 与 Ollama 原生 Chat API 适配器，在同一个 Models 入口下切换多种协议。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在 3.1 和 3.2，我们搭好了 `ChatApi`、`Provider` 和 `Models` 三层骨架，但里面还只接了 `openai-completions` 一种协议。现在我们把 **OpenAI Responses API** 和 **Ollama 原生 Chat API** 接进同一套体系，亲眼验证：新增协议不需要改动 `Models` 或上层调用代码，只需要实现新的 `ChatApi` 适配器。
+
+## 三种协议怎么对照
+
+下表对比了三种非流式协议在端点、鉴权和请求/响应结构上的差异：
+
+| 维度 | Chat Completions | OpenAI Responses | Ollama 原生 Chat |
+| --- | --- | --- | --- |
+| 端点路径 | `POST /chat/completions` | `POST /responses` | `POST /api/chat` |
+| 鉴权方式 | `Authorization: Bearer` | `Authorization: Bearer` | 本机默认无需密钥 |
+| 系统提示 | 首条 `system` 消息 | 顶层 `instructions` 字段 | 首条 `system` 消息 |
+| 对话消息 | `messages` 数组 | `input` 数组 | `messages` 数组 |
+| 回复正文 | `choices[0].message.content` | `output` 中的 `output_text` 块 | `message.content` |
+| 思考内容 | `choices[0].message.reasoning_content` / `reasoning` | `output` 中的 `reasoning` 摘要块 | `message.thinking` |
+| 停止原因 | `choices[0].finish_reason` | `status` 与 `incomplete_details.reason` | `done_reason` |
+
+## 扩充 `Api` 联合与泛型 `Model<TApi>`
+
+现在 `packages/nano-pi-ai/src/types.ts` 中的 `Api` 扩展为三种协议的联合类型，同时 `Model` 升级为带默认参数的泛型：
+
+```ts
+export type Api = "openai-completions" | "openai-responses" | "ollama-chat";
+
+export type Model<TApi extends Api = Api> = {
+	id: string;
+	api: TApi;
+	provider: string;
+	baseUrl: string;
+};
+```
+
+这里的 `<TApi extends Api = Api>` 是 TypeScript 的**带默认值泛型约束**：
+
+- `extends Api` 限制类型参数只能是 `Api` 里的合法协议名；
+- `= Api` 提供默认值，所以以前直接写 `Model` 的代码完全兼容，等价于 `Model<Api>`；
+- 当你需要明确标注某个模型走特定协议时，可以写成 `Model<"openai-responses">`，编辑器会确保它的 `api` 字段只能是 `"openai-responses"`。
+
+## 免密钥本地服务怎样参与鉴权
+
+本机运行的 Ollama 默认不需要 API 密钥，因此 `CompleteOptions.apiKey` 改为可选（`apiKey?: string`）。同时 `createModels().complete()` 区分两种不同的 `resolve()` 返回值：
+
+- 返回 `undefined`：表示该 provider **尚未配置**，直接报错；
+- 返回 `{ auth: {} }`：表示该 provider **已就绪、但本次请求无需 `apiKey`**，`Models` 放行并把 `apiKey: undefined` 交给适配器。
+
+需要密钥的协议（`openAICompletionsApi()` 与 `openAIResponsesApi()`）在缺少 `options.apiKey` 时自行报错；`ollamaChatApi()` 则只在 `options.apiKey` 存在时才附带 `Authorization` 请求头。
+
+## OpenAI 与 DeepSeek 的 Responses API
+
+[OpenAI Responses 文档](https://developers.openai.com/api/reference/resources/responses/methods/create) 与 [DeepSeek Responses 文档](https://api-docs.deepseek.com/guides/responses_api/) 共用同一套请求和响应格式：系统提示放在顶层 `instructions`，对话历史放在 `input` 数组。
+
+请求示例：
+
+```text
+POST https://api.deepseek.com/v1/responses
+Authorization: Bearer <API key>
+Content-Type: application/json
+
+{
+  "model": "deepseek-flash",
+  "instructions": "回答保持在一句话以内。",
+  "input": [
+    { "role": "user", "content": "说一个欧洲国家，和它最著名的景点。" }
+  ],
+  "stream": false
+}
+```
+
+回复示例（省略用不到的字段）：
+
+```json
+{
+  "status": "completed",
+  "output": [
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        { "type": "output_text", "text": "意大利的罗马斗兽场。" }
+      ]
+    }
+  ]
+}
+```
+
+解析响应时，遍历 `output`：遇到 `type === "reasoning"` 条目时，把 `summary` 中 `type === "summary_text"` 的非空文本收集为 `ThinkingContent`；遇到 `type === "message"` 条目时，把其中所有 `type === "output_text"` 且 `text` 为字符串的块收集成 `TextContent`（最终没有有效内容块时抛出错误）。停止原因方面，当 `status === "incomplete"` 且 `incomplete_details?.reason === "max_output_tokens"` 时映射为 `"length"`，其余默认 `"stop"`。
+
+## Ollama 原生 Chat API
+
+[Ollama `/api/chat` 文档](https://docs.ollama.com/api/chat) 的请求体和 Chat Completions 很接近，但端点是 `/api/chat`，本机默认不校验密钥，回复直接放在顶层 `message.content` 里，不再包一层 `choices` 数组。
+
+请求示例：
+
+```text
+POST http://localhost:11434/api/chat
+Content-Type: application/json
+
+{
+  "model": "qwen3:8b",
+  "messages": [
+    { "role": "user", "content": "说一个欧洲国家，和它最著名的景点。" }
+  ],
+  "stream": false
+}
+```
+
+回复示例：
+
+```json
+{
+  "message": {
+    "role": "assistant",
+    "content": "意大利的罗马斗兽场。"
+  },
+  "done_reason": "stop"
+}
+```
+
+当 `done_reason === "length"` 时映射为 `"length"`，其余默认 `"stop"`；若 `message?.thinking` 是非空字符串则先追加 `ThinkingContent`，若 `message?.content` 不是字符串则抛出错误。
+
+> [!NOTE]
+>
+> **为什么 Ollama 有自己的原生 API，而不是只兼容 OpenAI？** 从公开时间线看，Ollama 在 2023 年先推出了自有原生 API，2024 年 2 月才补上 OpenAI 兼容层。仅从实现特征推测（并非官方明确表态），它早期面向个人主机的本地按需推理场景——本机常装有多个模型但显存有限，需要按需加载与自动卸载——因此把模型管理（拉取、加载、驻留时间 `keep_alive`）和本地推理参数（如在单次 `/api/chat` 的 `options` 中动态指定上下文长度 `num_ctx`、线程数 `num_thread`，以及返回加载与推理耗时）统一成了类 Docker Daemon 的原生 HTTP 风格。相比之下，vLLM 面向常驻服务端高并发场景，选择了“以 OpenAI 接口为主干、按需追加扩展字段”的路线——例如上下文上限通常在启动时用 `--max-model-len` 固定以预分配显存，单次请求的额外采样参数（如 `top_k`）再挂在 OpenAI 请求体里。两种设计在技术上都可行，只是历史路径与使用场景不同。
+
+## 在同一个 `Models` 中组合多种协议
+
+在 `examples/hello-nano-pi-ai/protocols/cli.ts` 中，同一个 `deepseek` provider 通过 `api` 映射表同时挂了 `openAICompletionsApi()` 和 `openAIResponsesApi()`，而 `ollama` provider 挂了免密钥的 `ollamaChatApi()`：
+
+```ts
+models.setProvider(
+	createProvider({
+		id: "deepseek",
+		models: [deepseekChat, deepseekResponses],
+		api: {
+			"openai-completions": openAICompletionsApi(),
+			"openai-responses": openAIResponsesApi(),
+		},
+		auth: {
+			apiKey: {
+				name: "NANO_PI_DEEPSEEK_API_KEY",
+				resolve: async () => ({ auth: { apiKey: deepseekApiKey } }),
+			},
+		},
+	}),
+);
+```
+
+在根目录 `.env` 中按需填写 `NANO_PI_DEEPSEEK_API_KEY` 或 `NANO_PI_OLLAMA_MODEL`（默认连接 `http://localhost:11434`，可用 `NANO_PI_OLLAMA_BASE_URL` 覆盖），运行 `pnpm dev` 即可依次用不同协议发出同一个问题。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/3.3 3.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-ai/protocols/protocols.test.ts` 里把四条 `it.skip` 改成 `it`，运行 `pnpm test:run` 看它们失败。测试覆盖 Responses API 解析、缺少 `apiKey` 与 HTTP 报错、Ollama 免密钥请求，以及同一个 `Models` 下的多协议混合路由。
+>
+> 分别补全以下两个适配器的 `complete()`：
+>
+> - `packages/nano-pi-ai/src/api/openai-responses.ts` 中的 `openAIResponsesApi()`；
+> - `packages/nano-pi-ai/src/api/ollama-chat.ts` 中的 `ollamaChatApi()`。
+>
+> 完成后删除两处文件的 TODO 和对应的 `biome-ignore`。测试全部通过后，如已配置 `.env` 中的 DeepSeek 或本机 Ollama，运行 `pnpm dev` 试一试真实调用。
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="3.3-protocols" tag="3.3-solution" />
