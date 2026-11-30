@@ -2,6 +2,15 @@ export { ollamaChatApi } from "./api/ollama-chat.ts";
 export { openAICompletionsApi } from "./api/openai-completions.ts";
 export { openAIResponsesApi } from "./api/openai-responses.ts";
 export {
+	BUILTIN_MODELS,
+	type BuiltinModelId,
+	type BuiltinModelRef,
+	type BuiltinProvider,
+	getBuiltinModel,
+	getBuiltinModelByRef,
+	getBuiltinModels,
+} from "./catalog.ts";
+export {
 	type CreateProviderOptions,
 	createModels,
 	createProvider,
@@ -9,6 +18,7 @@ export {
 	type ModelsCompleteOptions,
 	type Provider,
 } from "./models.ts";
+export type { ProviderModelCatalog } from "./providers/catalog-types.ts";
 export type {
 	Api,
 	ApiKeyAuth,
