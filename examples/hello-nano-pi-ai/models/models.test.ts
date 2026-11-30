@@ -2,6 +2,7 @@ import {
 	type AssistantMessage,
 	type ChatApi,
 	type Context,
+	createAssistantMessageEventStream,
 	createModels,
 	createProvider,
 	type Model,
@@ -38,6 +39,14 @@ function createRecordingApi(label: string) {
 		async complete(model, _context, options) {
 			calls.push({ modelId: model.id, apiKey: options.apiKey });
 			return makeReply(model, `${label}:${model.id}`);
+		},
+		stream(model, _context, options) {
+			calls.push({ modelId: model.id, apiKey: options.apiKey });
+			const stream = createAssistantMessageEventStream();
+			const message = makeReply(model, `${label}:${model.id}`);
+			stream.push({ type: "done", reason: "stop", message });
+			stream.end();
+			return stream;
 		},
 	};
 	return { api, calls };
