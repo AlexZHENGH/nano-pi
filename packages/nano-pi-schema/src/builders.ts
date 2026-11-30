@@ -156,13 +156,25 @@ export function isOptionalSchema(schema: JsonSchema): boolean {
  * @returns 带 `StaticObject<P>` 静态类型的对象 JSON Schema。
  */
 export function obj<P extends Properties>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	properties: P,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: ObjectOptions = {},
 ): Schema<StaticObject<P>> {
-	// 筛选出未经过 opt() 标记的键作为 required 数组（无必填项时可省略 required）；
-	// additionalProperties 默认设为 false，并保留 options 中的 description。
-	// TODO: 返回标准对象 JSON Schema。
-	throw new Error("请先在 nano-pi-schema 中完成 obj()。");
+	// 1. 筛选出未经过 opt() 标记的属性键作为 JSON Schema 的 required 列表。
+	const required: string[] = [];
+	for (const [key, propSchema] of Object.entries(properties)) {
+		if (!isOptionalSchema(propSchema)) {
+			required.push(key);
+		}
+	}
+
+	// 2. 组装标准对象 JSON Schema；additionalProperties 默认关闭以拦截多余字段。
+	const result: Record<string, unknown> = {
+		type: "object",
+		...(options.description !== undefined ? { description: options.description } : {}),
+		properties,
+		...(required.length > 0 ? { required } : {}),
+		additionalProperties: options.additionalProperties ?? false,
+	};
+
+	return result as Schema<StaticObject<P>>;
 }

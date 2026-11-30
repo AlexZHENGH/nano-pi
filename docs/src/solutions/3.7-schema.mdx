@@ -1,0 +1,13 @@
+import { Code } from "astro:components";
+import buildersSource from "../../../packages/nano-pi-schema/src/builders.ts?raw";
+import validatorSource from "../../../packages/nano-pi-schema/src/validator.ts?raw";
+
+`obj()` 用 `isOptionalSchema()` 过滤出所有未经过 `opt()` 标记的键名组成 `required` 数组，并默认把 `additionalProperties` 设为 `false`。由于 `opt()` 使用的是 `Symbol` 键，`JSON.stringify()` 序列化出来的依然是纯净的标准 JSON Schema。
+
+<Code code={buildersSource} lang="ts" />
+
+`compile()` 通过递归函数 `validateValue()` 依次检查 `const`、`type`、长度与数值边界、数组元素、对象必填键和额外字段，并逐层拼接 JSON Pointer 路径，最终以辨别联合 `ParseResult<Static<S>>` 返回结果。
+
+<Code code={validatorSource} lang="ts" />
+
+运行 `pnpm check && pnpm test:run` 同时验证 `Static<typeof schema>` 的编译期类型推导与四条运行时校验测试。

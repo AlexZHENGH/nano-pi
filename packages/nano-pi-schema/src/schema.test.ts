@@ -1,7 +1,7 @@
 import { expect, expectTypeOf, it } from "vitest";
 import { arr, bool, compile, int, lit, num, obj, opt, type Static, str } from "./index.ts";
 
-it.skip("构建器生成可序列化的标准 JSON Schema，required 仅包含必填字段", () => {
+it("构建器生成可序列化的标准 JSON Schema，required 仅包含必填字段", () => {
 	const SearchArgs = obj(
 		{
 			sku: str({ description: "商品编号", minLength: 2 }),
@@ -29,7 +29,7 @@ it.skip("构建器生成可序列化的标准 JSON Schema，required 仅包含�
 	});
 });
 
-it.skip("Static<typeof schema> 精确推导出必填、可选、数组和字面量类型", () => {
+it("Static<typeof schema> 精确推导出必填、可选、数组和字面量类型", () => {
 	const OrderArgs = obj({
 		sku: str(),
 		quantity: int(),
@@ -62,7 +62,7 @@ it.skip("Static<typeof schema> 精确推导出必填、可选、数组和字面�
 	}
 });
 
-it.skip("compile().parse() 校验缺字段、类型错误、整数与范围限制及多余字段", () => {
+it("compile().parse() 校验缺字段、类型错误、整数与范围限制及多余字段", () => {
 	const ItemArgs = obj({
 		sku: str({ minLength: 3, maxLength: 10 }),
 		count: int({ minimum: 1, maximum: 5 }),
@@ -89,7 +89,7 @@ it.skip("compile().parse() 校验缺字段、类型错误、整数与范围限�
 	}
 });
 
-it.skip("compile().parse() 对嵌套数组与对象返回精确的 JSON Pointer 错误路径", () => {
+it("compile().parse() 对嵌套数组与对象返回精确的 JSON Pointer 错误路径", () => {
 	const BatchArgs = obj({
 		items: arr(
 			obj({
