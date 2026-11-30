@@ -1,0 +1,8 @@
+import { Code } from "astro:components";
+import catalogSource from "../../../packages/nano-pi-ai/scripts/catalog.ts?raw";
+
+`buildProviderCatalogs()` 先用类型守卫 `isRecord()` 和 `isPositiveNumber()` 检查来自外部的 `unknown` 数据，跳过缺字段的脏条目，再按 `target.id` 和 `model.id` 排序，确保每次生成的键顺序完全稳定。`writeProviderCatalogs()` 用 `JSON.stringify(..., null, "\t")` 加末尾换行写出每个 `<provider>.json`，直接与仓库的 Biome 格式规则对齐。
+
+<Code code={catalogSource} lang="ts" />
+
+运行 `pnpm catalog:generate` 生成 `packages/nano-pi-ai/src/providers/data/` 下的目录文件，再用 `pnpm check && pnpm test:run` 同时校验产物格式与三条验收测试。

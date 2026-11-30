@@ -12,7 +12,7 @@ afterEach(() => {
 	}
 });
 
-it.skip("按目标 provider 提取模型、补齐协议字段并按模型 ID 字典序排序", () => {
+it("按目标 provider 提取模型、补齐协议字段并按模型 ID 字典序排序", () => {
 	const raw = {
 		openai: {
 			models: {
@@ -72,7 +72,7 @@ it.skip("按目标 provider 提取模型、补齐协议字段并按模型 ID 字
 	});
 });
 
-it.skip("遇到缺失关键字段的脏条目或未收录服务商时安全跳过", () => {
+it("遇到缺失关键字段的脏条目或未收录服务商时安全跳过", () => {
 	const raw = {
 		openai: {
 			models: {
@@ -96,7 +96,7 @@ it.skip("遇到缺失关键字段的脏条目或未收录服务商时安全跳�
 	expect(Object.keys(catalogs.openai)).toEqual(["gpt-5"]);
 });
 
-it.skip("writeProviderCatalogs 生成 Tab 缩进并带末尾换行的 JSON 文件", () => {
+it("writeProviderCatalogs 生成 Tab 缩进并带末尾换行的 JSON 文件", () => {
 	const dir = mkdtempSync(join(tmpdir(), "nano-pi-catalog-"));
 	tempDirs.push(dir);
 
