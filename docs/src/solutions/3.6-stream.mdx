@@ -1,0 +1,16 @@
+import { Code } from "astro:components";
+import ollamaSource from "../../../packages/nano-pi-ai/src/api/ollama-chat.ts?raw";
+import completionsSource from "../../../packages/nano-pi-ai/src/api/openai-completions.ts?raw";
+import parseSource from "../../../packages/nano-pi-ai/src/utils/stream-parse.ts?raw";
+
+`stream-parse.ts` 先抽出一层 `readLines()` 统一处理 `TextDecoder({ stream: true })` 与按行缓冲，再分别在 `parseSSE()` 中提取 `data:` 载荷（遇到 `[DONE]` 结束）、在 `parseNDJSON()` 中逐行 `JSON.parse()`。
+
+<Code code={parseSource} lang="ts" />
+
+`openAICompletionsApi().stream()` 与 `ollamaChatApi().stream()` 都同步返回 `AssistantMessageEventStream`，在后台按 `start` →（可选 `thinking_start` / `thinking_delta` / `thinking_end`）→ `text_start` → `text_delta` → `text_end` → `done` 的顺序推送事件；任何异常都收敛成 `error` 事件，保证调用方通过 `stream.result()` 也能拿到完整的错误消息。
+
+<Code code={completionsSource} lang="ts" />
+
+<Code code={ollamaSource} lang="ts" />
+
+运行 `pnpm test:run` 验证四条流式测试，再用 `pnpm dev` 观看真实模型的逐段输出。
