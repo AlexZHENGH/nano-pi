@@ -1,6 +1,7 @@
 import type {
 	Api,
 	AssistantMessage,
+	AssistantMessageStream,
 	ChatApi,
 	CompleteOptions,
 	Context,
@@ -8,23 +9,43 @@ import type {
 	Model,
 	ProviderAuth,
 } from "./types.ts";
+import {
+	createAssistantMessageEventStream,
+	createErrorAssistantMessage,
+} from "./utils/event-stream.ts";
 
-/** 通过 Models 发起调用时的可选参数，未传 apiKey 时由 provider.auth 解析。 */
+/**
+ * 通过 `Models` 发起调用时的可选参数。
+ * 未传 `apiKey` 时由 `Models` 自动调用 `provider.auth` 解析；显式传入时可覆盖默认密钥。
+ * 与官方 pi-ai 的差异：官方的调用选项还包含请求头改写（transformHeaders）、取消信号与采样参数。
+ */
 export type ModelsCompleteOptions = {
 	apiKey?: string;
 	fetch?: FetchFunction;
 };
 
-/** 单个模型服务商的运行时单元，管理模型列表、鉴权和协议分发。 */
+/**
+ * 单个模型服务商的运行时单元，收拢该服务商的模型列表、鉴权方式与协议适配器分发。
+ * 与官方 pi-ai 的差异：官方的 `Provider<TApi>` 带协议泛型，还支持动态刷新模型列表（refreshModels）、
+ * 按凭据过滤模型（filterModels）以及生图/分类器等非对话能力。
+ */
 export type Provider = {
 	readonly id: string;
 	readonly name: string;
 	readonly auth: ProviderAuth;
 	getModels(): readonly Model[];
 	complete(model: Model, context: Context, options: CompleteOptions): Promise<AssistantMessage>;
+	stream(model: Model, context: Context, options: CompleteOptions): AssistantMessageStream;
 };
 
-/** 创建 provider 所需的配置，api 可以是单一适配器或按协议名索引的映射表。 */
+/**
+ * 创建 provider 所需的配置对象。
+ * 类型拆解：`api` 允许两种形态——
+ * 1. 单个 `ChatApi`：该服务商下所有模型共用同一协议适配器；
+ * 2. `Partial<Record<Api, ChatApi>>`：按协议名索引的可选映射表（展开后每个 `Api` 键都带 `?`，
+ *    只需填写该服务商实际支持的协议，例如同时挂 `openai-completions` 和 `openai-responses`）。
+ * 与官方 pi-ai 的差异：官方还允许平行配置 `images` 和 `classifiers` 适配器以及动态拉模回调 `fetchModels`。
+ */
 export type CreateProviderOptions = {
 	id: string;
 	name?: string;
@@ -33,7 +54,11 @@ export type CreateProviderOptions = {
 	auth: ProviderAuth;
 };
 
-/** 统一管理多个 provider 的模型查询与调用入口。 */
+/**
+ * 统一管理多个 provider 的模型查询与调用入口（应用层只依赖 `Models` 和 `Model`，实现依赖反转）。
+ * 与官方 pi-ai 的差异：官方拆成了只读 `Models` 与可变 `MutableModels`，并由 `class ModelsImpl` 实现，
+ * 额外包含 OAuth 登录刷新、凭据持久化存储和按类型查询模型的方法；这里用闭包工厂函数保留核心路由骨架。
+ */
 export type Models = {
 	setProvider(provider: Provider): void;
 	getProvider(id: string): Provider | undefined;
@@ -45,9 +70,13 @@ export type Models = {
 		context: Context,
 		options?: ModelsCompleteOptions,
 	): Promise<AssistantMessage>;
+	stream(model: Model, context: Context, options?: ModelsCompleteOptions): AssistantMessageStream;
 };
 
-/** 判断传入的 api 是否为单个 ChatApi 实例，而非按协议名索引的映射表。 */
+/**
+ * TypeScript 类型守卫（返回类型 `api is ChatApi` 是类型谓词）：
+ * 通过检查对象上是否存在 `complete` 函数，把 `ChatApi | Partial<Record<Api, ChatApi>>` 准确收窄为单个 `ChatApi`。
+ */
 function isSingleChatApi(api: CreateProviderOptions["api"]): api is ChatApi {
 	return typeof (api as ChatApi).complete === "function";
 }
@@ -58,9 +87,11 @@ function isSingleChatApi(api: CreateProviderOptions["api"]): api is ChatApi {
  * @returns 可登记到 Models 的 provider 实例。
  */
 export function createProvider(input: CreateProviderOptions): Provider {
-	// 同时支持传入单个 ChatApi 或按 model.api 分发的映射表；空映射表在创建时直接报错。
+	// 1. 区分单适配器与协议映射表：连续用类型守卫判断，让 TS 自动把 byApi 收窄为映射表类型而无需强转。
 	const single = isSingleChatApi(input.api) ? input.api : undefined;
 	const byApi = isSingleChatApi(input.api) ? undefined : input.api;
+
+	// 2. 启动期快速失败：防止传入空映射 `{}`，把配置错误提前到创建阶段暴露。
 	const registeredCount = single
 		? 1
 		: Object.values(byApi ?? {}).filter((entry) => entry !== undefined).length;
@@ -68,6 +99,7 @@ export function createProvider(input: CreateProviderOptions): Provider {
 		throw new Error(`Provider ${input.id} 至少需要提供一个协议适配器。`);
 	}
 
+	// 复制一份数组，避免外部后续修改传入的原数组影响 provider 内部目录。
 	const models = [...input.models];
 
 	return {
@@ -76,11 +108,27 @@ export function createProvider(input: CreateProviderOptions): Provider {
 		auth: input.auth,
 		getModels: () => models,
 		async complete(model, context, options) {
+			// 单适配器通吃所有模型；映射表模式则严格按 model.api 查找对应适配器。
 			const adapter = single ?? byApi?.[model.api];
 			if (!adapter) {
 				throw new Error(`Provider ${input.id} 不支持协议 "${model.api}"。`);
 			}
 			return adapter.complete(model, context, options);
+		},
+		stream(model, context, options) {
+			const adapter = single ?? byApi?.[model.api];
+			// 流式入口遵循“不抛同步异常”约定：找不到适配器时通过 error 事件通知消费方。
+			if (!adapter) {
+				const stream = createAssistantMessageEventStream();
+				const error = createErrorAssistantMessage(
+					model,
+					new Error(`Provider ${input.id} 不支持协议 "${model.api}"。`),
+				);
+				stream.push({ type: "error", reason: "error", error });
+				stream.end();
+				return stream;
+			}
+			return adapter.stream(model, context, options);
 		},
 	};
 }
@@ -90,8 +138,32 @@ export function createProvider(input: CreateProviderOptions): Provider {
  * @returns 支持登记 provider、查找模型和按模型路由请求的入口对象。
  */
 export function createModels(): Models {
-	// 内部用 Map 按 provider.id 保存已登记的 provider，调用 complete() 时按 model.provider 路由并解析鉴权。
+	// 内部用 Map 按 provider.id 保存已登记的 provider，写入同 ID 时自动覆盖旧实现。
 	const providers = new Map<string, Provider>();
+
+	/** 公共路由逻辑：按 model.provider 找到服务商，并延迟解析本次请求所需的 apiKey。 */
+	async function resolveProviderCall(
+		model: Model,
+		options?: ModelsCompleteOptions,
+	): Promise<{ provider: Provider; apiKey?: string }> {
+		const provider = providers.get(model.provider);
+		if (!provider) {
+			throw new Error(`未找到已登记的 provider：${model.provider}。`);
+		}
+
+		// 显式传入的 options.apiKey 优先；未传时通过 provider.auth.apiKey.resolve() 延迟解析。
+		// 区分两种返回值：undefined 代表“未配置”（报错），{ auth: {} } 代表“已配置但免密钥”（如本机 Ollama，放行）。
+		let apiKey = options?.apiKey;
+		if (apiKey === undefined) {
+			const resolved = await provider.auth.apiKey?.resolve();
+			if (!resolved) {
+				throw new Error(`Provider ${model.provider} 未配置可用的鉴权信息。`);
+			}
+			apiKey = resolved.auth.apiKey;
+		}
+
+		return { provider, apiKey };
+	}
 
 	return {
 		setProvider(provider) {
@@ -104,6 +176,7 @@ export function createModels(): Models {
 			return [...providers.values()];
 		},
 		getModels(providerId) {
+			// 指定了 providerId 时只查该服务商（找不到返回空数组）；未指定时汇总全部已登记服务商的模型。
 			if (providerId !== undefined) {
 				return providers.get(providerId)?.getModels() ?? [];
 			}
@@ -120,25 +193,36 @@ export function createModels(): Models {
 				.find((model) => model.id === modelId);
 		},
 		async complete(model, context, options) {
-			const provider = providers.get(model.provider);
-			if (!provider) {
-				throw new Error(`未找到已登记的 provider：${model.provider}。`);
-			}
-
-			// 显式传入的 apiKey 优先；未传时通过 provider.auth 解析，区分未配置（undefined）和免密钥（{ auth: {} }）。
-			let apiKey = options?.apiKey;
-			if (apiKey === undefined) {
-				const resolved = await provider.auth.apiKey?.resolve();
-				if (!resolved) {
-					throw new Error(`Provider ${model.provider} 未配置可用的鉴权信息。`);
-				}
-				apiKey = resolved.auth.apiKey;
-			}
-
+			const { provider, apiKey } = await resolveProviderCall(model, options);
 			return provider.complete(model, context, {
 				apiKey,
 				fetch: options?.fetch,
 			});
+		},
+		stream(model, context, options) {
+			const outer = createAssistantMessageEventStream();
+
+			// 同步返回外层流让调用方立刻进入 for await...of；后台异步解析 provider/auth 并逐条转发底层事件。
+			void (async () => {
+				try {
+					const { provider, apiKey } = await resolveProviderCall(model, options);
+					const inner = provider.stream(model, context, {
+						apiKey,
+						fetch: options?.fetch,
+					});
+					for await (const event of inner) {
+						outer.push(event);
+					}
+					outer.end();
+				} catch (error) {
+					// 无论查无 provider、鉴权失败还是网络异常，都统一收敛成 error 事件，避免未捕获的 Promise rejection。
+					const errorMessage = createErrorAssistantMessage(model, error);
+					outer.push({ type: "error", reason: "error", error: errorMessage });
+					outer.end();
+				}
+			})();
+
+			return outer;
 		},
 	};
 }

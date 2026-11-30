@@ -3,6 +3,7 @@ export { openAICompletionsApi } from "./api/openai-completions.ts";
 export { openAIResponsesApi } from "./api/openai-responses.ts";
 export {
 	BUILTIN_MODELS,
+	type BuiltinModelForRef,
 	type BuiltinModelId,
 	type BuiltinModelRef,
 	type BuiltinProvider,
@@ -23,6 +24,8 @@ export type {
 	Api,
 	ApiKeyAuth,
 	AssistantMessage,
+	AssistantMessageEvent,
+	AssistantMessageStream,
 	AuthResult,
 	ChatApi,
 	CompleteOptions,
@@ -37,4 +40,11 @@ export type {
 	ThinkingContent,
 	UserMessage,
 } from "./types.ts";
+export {
+	AssistantMessageEventStream,
+	createAssistantMessageEventStream,
+	createErrorAssistantMessage,
+	EventStream,
+} from "./utils/event-stream.ts";
+export { parseNDJSON, parseSSE } from "./utils/stream-parse.ts";
 export { contentText } from "./utils/text.ts";

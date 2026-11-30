@@ -1,5 +1,6 @@
 import type {
 	AssistantMessage,
+	AssistantMessageStream,
 	ChatApi,
 	CompleteOptions,
 	Context,
@@ -119,6 +120,19 @@ export function openAICompletionsApi(): ChatApi {
 				stopReason: mapStopReason(choice?.finish_reason),
 				timestamp: Date.now(),
 			};
+		},
+
+		stream(
+			// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+			model: Model,
+			// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+			context: Context,
+			// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+			options: CompleteOptions,
+		): AssistantMessageStream {
+			// 发送 stream: true 请求，用 parseSSE() 读取 delta.content 并推送标准流式事件；异常时推送 error 事件。
+			// TODO: 实现 Chat Completions 的流式回复。
+			throw new Error("请先完成 openAICompletionsApi() 中的 stream()。");
 		},
 	};
 }

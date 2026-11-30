@@ -1,0 +1,130 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3.6 处理流式回复"
+description: "实现 SSE 与 NDJSON 字节流解析器，为适配器与 Models 补充 stream()，逐段推送 AssistantMessageEvent。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiStreamDemo from "../../components/PiStreamDemo.tsx";
+
+在 2.3，我们用官方 `pi-ai` 的 `models.stream()` 逐段把回复写到了终端。前面几课我们只实现了非流式的 `complete()`，用户要等到整段回答生成完毕才能看到第一个字。
+
+这一课我们给 `nano-pi-ai` 补齐整条流式链路：底层解析 **SSE** 与 **NDJSON** 字节流，中层在三个适配器里实现 `stream()`，上层由 `Models.stream()` 统一转发成标准的 `AssistantMessageEvent` 事件流。
+
+## 一次流式回复的事件状态机
+
+和 2.3 一样，无论底层协议是 OpenAI 的 SSE 还是 Ollama 的 NDJSON，对外都归一化成同一套事件序列：
+
+```mermaid
+flowchart TD
+  Start["start (初始化 partial)"] --> ThinkStart["thinking_start (可选，打开思考块)"]
+  ThinkStart --> ThinkDelta["thinking_delta (追加思考片段)"]
+  ThinkDelta --> ThinkEnd["thinking_end (思考块结束)"]
+  ThinkEnd --> TextStart["text_start (打开文本块)"]
+  Start --> TextStart
+  TextStart --> Delta["text_delta (追加增量片段)"]
+  Delta --> Delta
+  Delta --> TextEnd["text_end (文本块结束)"]
+  TextEnd --> Done["done (返回完整 AssistantMessage)"]
+  Start -. 异常 .-> Err["error (stopReason = error)"]
+  Delta -. 异常 .-> Err
+```
+
+`packages/nano-pi-ai/src/utils/event-stream.ts` 已经实现好 `AssistantMessageEventStream`：调用 `models.stream()` 会**同步**返回一个可 `for await...of` 的流对象，后台异步读取网络响应并不断 `push()` 事件；迭代结束时，调用 `await stream.result()` 就能拿到最终的 `AssistantMessage`。发生网络错误、HTTP 429 或找不到 provider 时，流不会抛出未捕获异常，而是推送一条 `error` 事件，让 `result()` 返回带 `stopReason: "error"` 与 `errorMessage` 的消息。
+
+## EventStream 怎样用 Promise 唤醒 await
+
+如果不熟悉 `Promise` 的底层用法，读 `event-stream.ts` 时最容易卡在 `this.waiting.push(resolve)` 这一行。先看一个 6 行的最小例子：
+
+```ts
+let wakeUp: (msg: string) => void = () => {};
+const promise = new Promise<string>((resolve) => {
+	// Promise 构造函数会立刻同步执行这里，把“完成开关” resolve 存到外面。
+	wakeUp = resolve;
+});
+// 此时如果有人 await promise，会原地暂停，直到别处调用 wakeUp("你好")，
+// await 就会立刻醒来，返回值就是传入的 "你好"。
+wakeUp("你好");
+console.log(await promise);
+```
+
+可以把 `resolve` 理解成一只**叫号器开关**：`await promise` 相当于“拿着号坐在原地等叫号”，外部谁调用 `resolve(值)`，就等于按响叫号器，让 `await` 醒来并拿到传进去的值（现代 Node 22+ 也有等价的 `Promise.withResolvers()` 写法）。
+
+`EventStream` 正是用一只“**货架 `queue`**”配一只“**叫号队列 `waiting`**”，把后台的 `push(event)` 和前台的 `for await...of` 接起来：
+
+1. **生产者更快（网络数据先到）**：`push(event)` 发现 `waiting` 里没人等，就把事件先摆上货架 `queue`；等消费方来读时直接从 `queue` 取走，不需要暂停。
+2. **消费者更快（`for await` 先到）**：消费方看到 `queue` 是空的但流还没结束，就通过 `new Promise((resolve) => this.waiting.push(resolve))` 把自己的叫号器放进 `waiting`，然后原地 `await` 暂停；等下一段网络数据到达，`push(event)` 从 `waiting` 取出这个 `resolve` 并调用 `waiter({ value: event, done: false })`，`await` 立刻醒来并 `yield` 出这条事件。
+3. **流结束时**：`end()` 把 `waiting` 里所有还在等的叫号器都以 `{ done: true }` 唤醒，`for await...of` 就能干净地退出循环。
+
+## SSE 和 NDJSON 长什么样
+
+非流式请求（`stream: false`）要等整段文字生成完才返回一个完整的 JSON。开启 `stream: true` 后，服务端不会立刻关闭 HTTP 连接，而是边生成边往连接里持续写入小段文本。不同模型服务最常用两种流式格式：
+
+- **SSE（Server-Sent Events，服务端推送事件）**：响应头是 `Content-Type: text/event-stream`。服务端单向持续推送纯文本，每条数据以 `data: ` 开头，事件之间用空行分隔。OpenAI 与 DeepSeek 的接口都用它，Chat Completions 在结尾还会发一条 `data: [DONE]` 表示流结束：
+
+```text
+data: {"choices":[{"delta":{"role":"assistant","content":"白茶"}}]}
+
+data: {"choices":[{"delta":{"content":"清甜。"}}]}
+
+data: [DONE]
+```
+
+- **NDJSON（Newline Delimited JSON，换行分隔的 JSON）**：响应头常见为 `Content-Type: application/x-ndjson`。它比 SSE 更直接——没有 `data: ` 前缀和空行，**每一行本身就是一条完整的 JSON**，用换行符 `\n` 分隔。Ollama 原生 `/api/chat` 使用的就是这种格式，最后一条以 `"done": true` 标明结束：
+
+```text
+{"message":{"role":"assistant","content":"白茶"},"done":false}
+{"message":{"role":"assistant","content":"清甜。"},"done":false}
+{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}
+```
+
+## 处理跨 chunk 拆包：SSE 与 NDJSON
+
+`fetch()` 返回的 `response.body` 是 `ReadableStream<Uint8Array>`。网络传输随时可能把一行 JSON、甚至一个 3 字节的 UTF-8 中文字符拆在两个相邻的 chunk 里。如果对每个 chunk 单独 `new TextDecoder().decode(chunk)` 或直接 `JSON.parse()`，就会出现乱码或截断报错。
+
+在 `packages/nano-pi-ai/src/utils/stream-parse.ts` 中，两个解析器都遵循同一个“**流式解码 + 文本行缓冲**”模式：
+
+1. 用 `const decoder = new TextDecoder()`，每次读取 chunk 时传 `{ stream: true }`，把未收完的多字节 UTF-8 字符留在解码器内部；流结束时再调一次无参 `decoder.decode()` 冲刷残余字节；
+2. 把解码出的文字拼到 `buffer`，按 `\n` 切出完整行，最后一段尚未遇到换行的留在 `buffer` 里等下一个 chunk；
+3. **SSE（`parseSSE`）**：对每行去掉尾部 `\r`，只取以 `data:` 开头的行并裁掉前缀和前后空格；遇到 `[DONE]` 立即 `return`，其余通过 `yield` 产出；
+4. **NDJSON（`parseNDJSON`）**：跳过空行，直接对每一行 `JSON.parse()` 并 `yield`；循环结束后若 `buffer.trim()` 还有内容，也做一次解析并产出。
+
+## 三种协议的流式载荷对照
+
+| 协议 | 传输格式 | 增量思考字段 | 增量文本字段 | 停止原因字段 |
+| --- | --- | --- | --- | --- |
+| Chat Completions | SSE（`data: ...` + `[DONE]`） | `choices[0].delta.reasoning_content` / `reasoning` | `choices[0].delta.content` | `choices[0].finish_reason` |
+| OpenAI Responses | SSE（`data: ...`） | `response.reasoning_summary_text.delta` | `response.output_text.delta` | `response.completed` / `response.incomplete` |
+| Ollama 原生 Chat | NDJSON（每行一条 JSON） | `message.thinking` | `message.content` | `done: true` 时的 `done_reason` |
+
+`packages/nano-pi-ai/src/api/openai-responses.ts` 已经写好了 `stream()` 作为参考。你可以对照它的事件推送顺序，完成 `openAICompletionsApi().stream()` 和 `ollamaChatApi().stream()`。
+
+## 在本地运行
+
+`examples/hello-nano-pi-ai/stream/cli.ts` 沿用 `.env` 中的兼容模型配置，调用 `models.stream()` 逐段打印回复，运行效果如下：
+
+<PiStreamDemo client:load />
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/3.6 3.6-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-ai/stream/stream.test.ts` 里把四条 `it.skip` 改成 `it`，运行 `pnpm test:run` 看它们失败。测试覆盖跨 chunk 中文拆包、Chat Completions SSE 事件序列、Ollama NDJSON 事件序列，以及 `models.stream()` 的正常流与 `error` 错误流。
+>
+> 依次补全以下三处实现（可对照 `packages/nano-pi-ai/src/api/openai-responses.ts` 中的 `stream()`）：
+>
+> - `packages/nano-pi-ai/src/utils/stream-parse.ts` 中的 `parseSSE()` 与 `parseNDJSON()`；
+> - `packages/nano-pi-ai/src/api/openai-completions.ts` 中的 `stream()`；
+> - `packages/nano-pi-ai/src/api/ollama-chat.ts` 中的 `stream()`。
+>
+> 完成后删除 TODO 和对应的 `biome-ignore`。测试全部通过后，用 `pnpm dev` 观察终端里逐段出现的回复：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="3.6-stream" tag="3.6-solution" />
