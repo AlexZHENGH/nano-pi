@@ -1,10 +1,10 @@
-/** 模型服务采用的 HTTP 协议标识，后续会扩展为多协议联合类型。 */
-export type Api = "openai-completions";
+/** 模型服务采用的 HTTP 协议标识。 */
+export type Api = "openai-completions" | "openai-responses" | "ollama-chat";
 
 /** 发请求时使用的模型元信息，同时记录所属服务商、协议和根地址。 */
-export type Model = {
+export type Model<TApi extends Api = Api> = {
 	id: string;
-	api: Api;
+	api: TApi;
 	provider: string;
 	baseUrl: string;
 };
@@ -54,9 +54,9 @@ export type Context = {
 /** 可注入的 HTTP 请求实现，默认使用全局 fetch。 */
 export type FetchFunction = typeof globalThis.fetch;
 
-/** 单次模型调用的选项，支持覆盖 fetch 便于离线测试。 */
+/** 单次模型调用的选项；本地免密钥服务可省略 apiKey，fetch 可用于离线测试注入。 */
 export type CompleteOptions = {
-	apiKey: string;
+	apiKey?: string;
 	fetch?: FetchFunction;
 };
 

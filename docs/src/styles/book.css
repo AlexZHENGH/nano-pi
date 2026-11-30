@@ -88,6 +88,26 @@ li + li {
 	margin-block-start: 0.35rem;
 }
 
+table {
+	width: 100%;
+	margin-block: 1.25rem;
+	border-collapse: collapse;
+	font-size: 0.94rem;
+}
+
+th,
+td {
+	padding: 0.5rem 0.7rem;
+	border: 1px solid var(--line);
+	text-align: left;
+	vertical-align: top;
+}
+
+th {
+	background: var(--panel);
+	font-weight: 700;
+}
+
 code {
 	font: 0.86em var(--mono);
 }

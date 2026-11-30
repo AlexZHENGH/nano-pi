@@ -226,6 +226,9 @@ importers:
       mermaid:
         specifier: ^12.3.0
         version: 12.3.0
+      remark-gfm:
+        specifier: ^4.0.1
+        version: 4.0.1(supports-color@10.2.2)
       solid-js:
         specifier: 1.9.20
         version: 1.9.20

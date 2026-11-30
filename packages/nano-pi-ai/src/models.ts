@@ -125,14 +125,14 @@ export function createModels(): Models {
 				throw new Error(`未找到已登记的 provider：${model.provider}。`);
 			}
 
-			// 显式传入的 apiKey 优先；未传时再通过 provider.auth 延迟解析。
+			// 显式传入的 apiKey 优先；未传时通过 provider.auth 解析，区分未配置（undefined）和免密钥（{ auth: {} }）。
 			let apiKey = options?.apiKey;
-			if (!apiKey) {
+			if (apiKey === undefined) {
 				const resolved = await provider.auth.apiKey?.resolve();
-				apiKey = resolved?.auth.apiKey;
-			}
-			if (!apiKey) {
-				throw new Error(`Provider ${model.provider} 未配置可用的 API 密钥。`);
+				if (!resolved) {
+					throw new Error(`Provider ${model.provider} 未配置可用的鉴权信息。`);
+				}
+				apiKey = resolved.auth.apiKey;
 			}
 
 			return provider.complete(model, context, {

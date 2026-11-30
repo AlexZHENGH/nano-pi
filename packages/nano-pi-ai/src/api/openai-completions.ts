@@ -68,6 +68,9 @@ export function openAICompletionsApi(): ChatApi {
 			context: Context,
 			options: CompleteOptions,
 		): Promise<AssistantMessage> {
+			if (!options.apiKey) {
+				throw new Error("Chat Completions 请求需要提供 apiKey。");
+			}
 			// 把库内统一的 Context 转成 Chat Completions 消息数组，并用 options.fetch ?? fetch 发起请求。
 			const fetchFn = options.fetch ?? globalThis.fetch;
 			const messages = convertMessages(context);

@@ -3,8 +3,9 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:complete",
+		"dev": "pnpm run dev:protocols",
 		"dev:complete": "node --env-file-if-exists=../../.env complete/cli.ts",
+		"dev:protocols": "node --env-file-if-exists=../../.env protocols/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {

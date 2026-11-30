@@ -33,7 +33,7 @@ function makeReply(model: Model, text: string): AssistantMessage {
 
 /** 构造只记录收到的模型与密钥的假适配器，避免测试发真实网络请求。 */
 function createRecordingApi(label: string) {
-	const calls: { modelId: string; apiKey: string }[] = [];
+	const calls: { modelId: string; apiKey: string | undefined }[] = [];
 	const api: ChatApi = {
 		async complete(model, _context, options) {
 			calls.push({ modelId: model.id, apiKey: options.apiKey });
