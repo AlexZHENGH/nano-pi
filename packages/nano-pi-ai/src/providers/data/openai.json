@@ -1,0 +1,29 @@
+{
+	"gpt-4o-mini": {
+		"id": "gpt-4o-mini",
+		"name": "GPT-4o Mini",
+		"api": "openai-responses",
+		"provider": "openai",
+		"baseUrl": "https://api.openai.com/v1",
+		"contextWindow": 128000,
+		"maxTokens": 16384
+	},
+	"gpt-5": {
+		"id": "gpt-5",
+		"name": "GPT-5",
+		"api": "openai-responses",
+		"provider": "openai",
+		"baseUrl": "https://api.openai.com/v1",
+		"contextWindow": 400000,
+		"maxTokens": 128000
+	},
+	"gpt-5-mini": {
+		"id": "gpt-5-mini",
+		"name": "GPT-5 Mini",
+		"api": "openai-responses",
+		"provider": "openai",
+		"baseUrl": "https://api.openai.com/v1",
+		"contextWindow": 400000,
+		"maxTokens": 128000
+	}
+}

@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Api, Model } from "../src/types.ts";
 
 /**
@@ -41,6 +43,47 @@ export const CATALOG_PROVIDERS: readonly CatalogProviderConfig[] = [
 	},
 ];
 
+/** 运行时类型守卫：判断未知值是否为非空普通对象（排除 null 和数组）。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 运行时类型守卫：判断未知值是否为大于 0 的有限数字，用来过滤非法上下文/输出上限。 */
+function isPositiveNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * 尝试把 models.dev 的单条模型对象清洗为 CatalogModel。
+ * 外部数据源偶有缺字段或类型不符的脏条目，校验不通过时返回 undefined 由调用方跳过。
+ */
+function normalizeModel(
+	rawModel: unknown,
+	target: CatalogProviderConfig,
+): CatalogModel | undefined {
+	if (!isRecord(rawModel)) return undefined;
+
+	// 逐项校验必需字段，确保所有外部 unknown 值在进入 CatalogModel 前都已完成运行时检查。
+	const { id, name, limit } = rawModel;
+	if (typeof id !== "string" || id.trim().length === 0) return undefined;
+	if (typeof name !== "string" || name.trim().length === 0) return undefined;
+	if (!isRecord(limit)) return undefined;
+	if (!isPositiveNumber(limit.context) || !isPositiveNumber(limit.output)) {
+		return undefined;
+	}
+
+	// 合并服务商级别的协议与根地址，并把 limit 映射为库内统一的规格字段名。
+	return {
+		id,
+		name,
+		api: target.api,
+		provider: target.id,
+		baseUrl: target.baseUrl,
+		contextWindow: limit.context,
+		maxTokens: limit.output,
+	};
+}
+
 /**
  * 从 models.dev 原始 JSON 中提取目标 provider 的模型目录。
  * @param rawData 解析自 models.dev/api.json 或离线快照的原始对象。
@@ -48,14 +91,39 @@ export const CATALOG_PROVIDERS: readonly CatalogProviderConfig[] = [
  * @returns 按 provider ID 和模型 ID 字典序排列的目录映射。
  */
 export function buildProviderCatalogs(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	rawData: unknown,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	targets: readonly CatalogProviderConfig[] = CATALOG_PROVIDERS,
 ): ProviderCatalogMap {
 	// 只提取 targets 中指定的 provider，跳过缺字段的脏条目，并按模型 ID 字典序排序以保证产物稳定。
-	// TODO: 校验 rawData 结构、清洗每个模型条目并按模型 ID 排序返回。
-	throw new Error("请先在 packages/nano-pi-ai/scripts/catalog.ts 中完成 buildProviderCatalogs()。");
+	if (!isRecord(rawData)) {
+		throw new Error("models.dev 源数据必须是 JSON 对象。");
+	}
+
+	const catalogs: ProviderCatalogMap = {};
+	// 先按 provider ID 排序，避免目标数组顺序变化影响外层键顺序。
+	const sortedTargets = [...targets].sort((a, b) => a.id.localeCompare(b.id));
+
+	for (const target of sortedTargets) {
+		const rawProvider = rawData[target.id];
+		const rawModels = isRecord(rawProvider) ? rawProvider.models : undefined;
+		const entries: [string, CatalogModel][] = [];
+
+		// 逐条清洗当前服务商下的模型，跳过不合法的脏数据。
+		if (isRecord(rawModels)) {
+			for (const candidate of Object.values(rawModels)) {
+				const model = normalizeModel(candidate, target);
+				if (model) {
+					entries.push([model.id, model]);
+				}
+			}
+		}
+
+		// 按模型 ID 字典序固定键顺序，保证同一份输入每次生成的 JSON 字节级一致。
+		entries.sort(([idA], [idB]) => (idA < idB ? -1 : idA > idB ? 1 : 0));
+		catalogs[target.id] = Object.fromEntries(entries);
+	}
+
+	return catalogs;
 }
 
 /**
@@ -64,13 +132,18 @@ export function buildProviderCatalogs(
  * @param outputDir 输出目录的绝对路径。
  * @returns 写入的 JSON 文件路径列表（按 provider ID 排序）。
  */
-export function writeProviderCatalogs(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	catalogs: ProviderCatalogMap,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	outputDir: string,
-): string[] {
+export function writeProviderCatalogs(catalogs: ProviderCatalogMap, outputDir: string): string[] {
 	// 用 Tab 缩进并保留末尾换行，使生成出的 JSON 直接通过 Biome 格式检查。
-	// TODO: 创建输出目录并把每个 provider 的目录写入 <provider>.json。
-	throw new Error("请先在 packages/nano-pi-ai/scripts/catalog.ts 中完成 writeProviderCatalogs()。");
+	mkdirSync(outputDir, { recursive: true });
+	const writtenFiles: string[] = [];
+
+	// 按 provider ID 字典序依次写入 <provider>.json，保持返回值和产物顺序稳定。
+	for (const providerId of Object.keys(catalogs).sort()) {
+		const filePath = join(outputDir, `${providerId}.json`);
+		const content = `${JSON.stringify(catalogs[providerId], null, "\t")}\n`;
+		writeFileSync(filePath, content, "utf8");
+		writtenFiles.push(filePath);
+	}
+
+	return writtenFiles;
 }
