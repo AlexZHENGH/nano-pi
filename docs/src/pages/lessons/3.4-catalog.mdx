@@ -1,0 +1,94 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3.4 生成内置模型目录"
+description: "从 models.dev 数据清洗出按 provider 划分的内置模型目录 JSON，并用 Biome 检查生成产物。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+前面几课里，每次调用模型都要手写 `id`、`api`、`provider`、`baseUrl` 这些配置。如果每次用 `gpt-5-mini` 或 `deepseek-flash` 都靠人工背参数，既容易写错，也不方便编辑器提示可用模型。
+
+在 3.0 我们看到官方 `pi-ai` 随包附带了一份按 provider 拆分的内置模型目录（放在 `src/providers/data/<provider>.json`），构建时从外部数据源统一生成并提交进仓库。这一课我们先写目录生成脚本，把外部数据洗成干净、确定性的 JSON；下一课再基于这些 JSON 用 TypeScript 推导 `getBuiltinModel()` 的参数和返回类型。
+
+## 为什么离线生成，而不是运行时拉取
+
+把目录生成做成构建期脚本，有两个直接好处：
+
+1. **产物确定、可复现**：模型目录决定了下一课 TypeScript 能推导出的模型 ID 联合类型。`packages/nano-pi-ai/scripts/fixtures/models-dev.json` 内置了一份精简离线快照，根目录的 `pnpm catalog:generate` 会通过 `pnpm --filter nano-pi-ai` 转发给子包脚本默认读取它，避免外部接口每天变动导致练习和类型检查漂移。
+2. **随时可切换到实时源**：同一个入口脚本支持 `--live`（`pnpm catalog:fetch`），想看 `https://models.dev/api.json` 的最新数据时随时可以联网拉取。
+
+## `models.dev` 的数据结构与清洗规则
+
+[models.dev](https://models.dev/api.json) 返回一个以服务商 ID 为键的大 JSON 对象，每个服务商下用 `models` 保存各个模型的规格：
+
+```json
+{
+  "openai": {
+    "id": "openai",
+    "name": "OpenAI",
+    "models": {
+      "gpt-5-mini": {
+        "id": "gpt-5-mini",
+        "name": "GPT-5 Mini",
+        "limit": { "context": 400000, "output": 128000 }
+      }
+    }
+  }
+}
+```
+
+我们需要把它清洗成 `packages/nano-pi-ai/src/types.ts` 中 `Model` 的统一结构（本课在 `Model` 上补充了可选的 `name`、`contextWindow`、`maxTokens` 字段）。在 `packages/nano-pi-ai/scripts/catalog.ts` 中，每个目标服务商都声明了对应的协议和根地址：
+
+```ts
+export const CATALOG_PROVIDERS: readonly CatalogProviderConfig[] = [
+	{
+		id: "deepseek",
+		api: "openai-completions",
+		baseUrl: "https://api.deepseek.com/v1",
+	},
+	{
+		id: "openai",
+		api: "openai-responses",
+		baseUrl: "https://api.openai.com/v1",
+	},
+];
+```
+
+`buildProviderCatalogs(rawData, targets)` 需要完成四件事：
+
+1. 校验 `rawData` 是普通对象，仅处理 `targets` 中列出的服务商（按 `target.id` 字典序排列）；
+2. 遍历该服务商的 `models` 对象，逐条检查外部数据：`id` 与 `name` 必须是非空字符串，`limit.context` 和 `limit.output` 必须是大于 `0` 的有限数字，不合法的脏条目安全跳过；
+3. 为每条合法模型补齐 `api`、`provider`、`baseUrl`，把 `limit.context` 映射成 `contextWindow`，`limit.output` 映射成 `maxTokens`；
+4. 按模型 ID 的字典序重新排列每个 provider 下的条目，保证同一份输入每次都生成字节级一致的 JSON。
+
+## 生成产物也要通过 Biome 检查
+
+`writeProviderCatalogs(catalogs, outputDir)` 负责把每个 provider 写入 `outputDir/<provider>.json`（实际输出目录是 `packages/nano-pi-ai/src/providers/data/`）。
+
+本仓库的 `biome.json` 使用 Tab 缩进并要求文件末尾换行。如果生成脚本随手写成 `JSON.stringify(models, null, 2)`，生成的 JSON 提交前就会被 Biome 拦下。直接在写入时使用：
+
+```ts
+`${JSON.stringify(models, null, "\t")}\n`;
+```
+
+生成的 JSON 就能原样通过 `pnpm check` 的格式与 lint 检查，不需要手工再格式化一遍。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/3.4 3.4-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `packages/nano-pi-ai/scripts/catalog.test.ts` 里把三条 `it.skip` 改成 `it`，运行 `pnpm test:run` 看它们失败。测试覆盖目标服务商过滤、字典序排序、脏条目容错，以及 Tab 缩进和末尾换行检查。
+>
+> 补全 `packages/nano-pi-ai/scripts/catalog.ts` 中的 `buildProviderCatalogs()` 和 `writeProviderCatalogs()`，完成后删除 TODO 和临时的 `biome-ignore`。测试通过后，运行目录生成脚本并用 `pnpm check` 校验生成出的 JSON 产物：
+>
+> ```sh
+> pnpm catalog:generate
+> pnpm format && pnpm check && pnpm test:run
+> ```
+>
+> 如果想体验从真实 `models.dev` 拉取，也可以运行 `pnpm catalog:fetch` 看看输出目录的变化（对比后记得用 `pnpm catalog:generate` 还原到离线快照）。
+
+<LessonSolution slug="3.4-catalog" tag="3.4-solution" />

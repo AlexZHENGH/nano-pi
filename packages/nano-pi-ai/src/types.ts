@@ -1,12 +1,15 @@
 /** 模型服务采用的 HTTP 协议标识。 */
 export type Api = "openai-completions" | "openai-responses" | "ollama-chat";
 
-/** 发请求时使用的模型元信息，同时记录所属服务商、协议和根地址。 */
+/** 发请求时使用的模型元信息，同时记录所属服务商、协议、根地址和可选规格。 */
 export type Model<TApi extends Api = Api> = {
 	id: string;
 	api: TApi;
 	provider: string;
 	baseUrl: string;
+	name?: string;
+	contextWindow?: number;
+	maxTokens?: number;
 };
 
 /** 助手回复中的文本内容块，后续可扩展工具调用等内容块。 */
