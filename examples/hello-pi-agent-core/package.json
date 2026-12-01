@@ -3,9 +3,10 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:inventory",
+		"dev": "pnpm run dev:control",
 		"dev:prompt": "node --env-file-if-exists=../../.env prompt/cli.ts",
 		"dev:inventory": "node --env-file-if-exists=../../.env inventory/cli.ts",
+		"dev:control": "node --env-file-if-exists=../../.env control/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {
