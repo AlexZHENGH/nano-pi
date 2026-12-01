@@ -41,10 +41,13 @@ function convertMessages(context: Context): OllamaChatMessage[] {
 			messages.push({ role: "user", content: message.content });
 			continue;
 		}
-		messages.push({
-			role: "assistant",
-			content: contentText(message.content),
-		});
+		if (message.role === "assistant") {
+			messages.push({
+				role: "assistant",
+				content: contentText(message.content),
+			});
+		}
+		// 本适配器暂未实现工具结果协议转换，跳过 toolResult 消息。
 	}
 	return messages;
 }

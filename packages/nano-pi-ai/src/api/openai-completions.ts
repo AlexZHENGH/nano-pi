@@ -14,11 +14,26 @@ import {
 import { parseSSE } from "../utils/stream-parse.ts";
 import { contentText } from "../utils/text.ts";
 
-/** Chat Completions 请求体 `messages` 数组中的单条消息。 */
-type ChatCompletionMessage = {
-	role: "system" | "user" | "assistant";
-	content: string;
+/** Chat Completions 协议中的单个工具调用对象（`arguments` 在协议层是 JSON 字符串）。 */
+type ChatCompletionToolCall = {
+	id: string;
+	type: "function";
+	function: {
+		name: string;
+		arguments: string;
+	};
 };
+
+/** Chat Completions 请求体 `messages` 数组中的单条消息。 */
+type ChatCompletionMessage =
+	| { role: "system"; content: string }
+	| { role: "user"; content: string }
+	| {
+			role: "assistant";
+			content: string | null;
+			tool_calls?: ChatCompletionToolCall[];
+	  }
+	| { role: "tool"; tool_call_id: string; content: string };
 
 /**
  * Chat Completions 非流式回复中本适配器关心的最小字段子集。
@@ -30,6 +45,14 @@ type ChatCompletionResponse = {
 			content?: string | null;
 			reasoning_content?: string | null;
 			reasoning?: string | null;
+			tool_calls?: {
+				id?: string;
+				type?: string;
+				function?: {
+					name?: string;
+					arguments?: string;
+				};
+			}[];
 		};
 		finish_reason?: string | null;
 	}[];
@@ -55,15 +78,22 @@ function convertMessages(context: Context): ChatCompletionMessage[] {
 		messages.push({ role: "system", content: context.systemPrompt });
 	}
 	for (const message of context.messages) {
-		// 通过 message.role 辨别联合收窄：user 直接取文本，assistant 用 contentText 合并内容块，时间戳留在应用层。
+		// 通过 message.role 辨别联合收窄：user 直接取文本，assistant 需同时处理文本和工具调用，toolResult 转成 role: "tool"。
 		if (message.role === "user") {
 			messages.push({ role: "user", content: message.content });
 			continue;
 		}
-		messages.push({
-			role: "assistant",
-			content: contentText(message.content),
-		});
+		if (message.role === "assistant") {
+			// 如果助手消息里包含 ToolCall 块，需要附带 tool_calls 数组（其中 function.arguments 序列化为 JSON 字符串），
+			// 且没有文本时把 content 设为 null。
+			// TODO: 支持把 AssistantMessage 中的 ToolCall 块转换为 tool_calls
+			messages.push({
+				role: "assistant",
+				content: contentText(message.content),
+			});
+		}
+		// Chat Completions 用 role: "tool" 与 tool_call_id 把工具执行结果回传给模型。
+		// TODO: 把 ToolResultMessage 转换为 { role: "tool", tool_call_id, content }
 	}
 	return messages;
 }
@@ -93,20 +123,26 @@ export function openAICompletionsApi(): ChatApi {
 			context: Context,
 			options: CompleteOptions,
 		): Promise<AssistantMessage> {
-			// 1. 校验密钥并向 /chat/completions 发起非流式 POST 请求。
+			// 1. 校验密钥并向 /chat/completions 发起非流式 POST 请求；如果 context.tools 非空，还要转换成协议要求的 tools 字段。
 			if (!options.apiKey) {
 				throw new Error("Chat Completions 请求需要提供 apiKey。");
 			}
 			const fetchFn = options.fetch ?? globalThis.fetch;
 			const messages = convertMessages(context);
 			const baseUrl = model.baseUrl.replace(/\/$/, "");
+			// TODO: 当 context.tools 非空时，把每个工具包装为 { type: "function", function: { name, description, parameters } } 放进请求体
+			const body: Record<string, unknown> = {
+				model: model.id,
+				messages,
+				stream: false,
+			};
 			const response = await fetchFn(`${baseUrl}/chat/completions`, {
 				method: "POST",
 				headers: {
 					Authorization: `Bearer ${options.apiKey}`,
 					"Content-Type": "application/json",
 				},
-				body: JSON.stringify({ model: model.id, messages, stream: false }),
+				body: JSON.stringify(body),
 			});
 
 			// 2. 先检查 response.ok：HTTP 429/500 等错误响应可能没有 JSON 正文，先向调用方报告状态码。
@@ -114,7 +150,8 @@ export function openAICompletionsApi(): ChatApi {
 				throw new Error(`Chat Completions 请求失败（HTTP ${response.status}）。`);
 			}
 
-			// 3. 解析 JSON 并做运行时文本校验，确保返回合法的 AssistantMessage。
+			// 3. 解析 JSON：模型可能只返回文本、只返回 tool_calls，或同时返回两者。
+			// TODO: 解析 choice?.message?.tool_calls，把每个工具调用的 function.arguments JSON 解析成对象后生成 ToolCall 块
 			const completion: ChatCompletionResponse = await response.json();
 			const choice = completion?.choices?.[0];
 			const message = choice?.message;
