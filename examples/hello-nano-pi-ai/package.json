@@ -3,14 +3,16 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:stream",
+		"dev": "pnpm run dev:inventory",
 		"dev:complete": "node --env-file-if-exists=../../.env complete/cli.ts",
 		"dev:protocols": "node --env-file-if-exists=../../.env protocols/cli.ts",
 		"dev:stream": "node --env-file-if-exists=../../.env stream/cli.ts",
+		"dev:inventory": "node --env-file-if-exists=../../.env inventory/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {
-		"nano-pi-ai": "workspace:*"
+		"nano-pi-ai": "workspace:*",
+		"nano-pi-schema": "workspace:*"
 	},
 	"devDependencies": {
 		"vitest": "5.1.0"

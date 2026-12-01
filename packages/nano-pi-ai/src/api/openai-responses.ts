@@ -42,13 +42,19 @@ type ResponsesStreamEvent = {
 
 /** 把库内统一消息转换成 Responses API 的 `input` 数组（系统提示单独放 `instructions`，不放这里）。 */
 function convertInput(context: Context): ResponsesInputMessage[] {
-	return context.messages.map((message) => {
+	const input: ResponsesInputMessage[] = [];
+	for (const message of context.messages) {
 		// 通过 message.role 辨别联合收窄：user 直接取文本，assistant 用 contentText 合并内容块。
 		if (message.role === "user") {
-			return { role: "user", content: message.content };
+			input.push({ role: "user", content: message.content });
+			continue;
 		}
-		return { role: "assistant", content: contentText(message.content) };
-	});
+		if (message.role === "assistant") {
+			input.push({ role: "assistant", content: contentText(message.content) });
+		}
+		// 本适配器暂未实现工具结果协议转换，跳过 toolResult 消息。
+	}
+	return input;
 }
 
 /** 从 Responses API 的 `output` 数组中按顺序收集思考摘要与 `output_text` 文本块。 */

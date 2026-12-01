@@ -1,0 +1,206 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3.8 跑通工具调用"
+description: "把 nano-pi-schema 接入 nano-pi-ai，实现工具参数校验与 Chat Completions 工具调用协议，用自己的代码跑通库存查询。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiToolDemo from "../../components/PiToolDemo.tsx";
+
+上一课我们在独立子包 `nano-pi-schema` 里实现了 JSON Schema 构建器和 `compile().parse()` 运行时校验。现在把最后一块拼图装上：让 `nano-pi-ai` 支持工具声明、参数校验和 Chat Completions 的工具调用协议，用我们自己写的库重跑第 2.4 课的库存查询示例。
+
+## 工具调用的完整闭环
+
+一轮带工具的对话并不是“一次请求拿答案”，而是下面这个由应用驱动的循环：
+
+```mermaid
+flowchart TD
+    Start["发起请求：messages + tools"] --> Call["openAICompletionsApi().complete()"]
+    Call --> HasTools{"回复包含 ToolCall？"}
+    HasTools -- "否" --> Done["输出最终文本回复并结束"]
+    HasTools -- "是" --> Save["将 AssistantMessage 加入上下文"]
+    Save --> Validate["validateToolCall(tools, call)"]
+    Validate --> Valid{"参数合法？"}
+    Valid -- "否" --> Abort["输出字段错误路径并中止"]
+    Valid -- "是" --> Run["应用执行工具并生成 ToolResultMessage"]
+    Run --> Append["将 ToolResultMessage 加入上下文"]
+    Append --> Call
+```
+
+和第 2.4 课一样，下面的演示展示了应用与模型之间“声明工具 → 收到调用 → 回传结果 → 生成回答”的完整过程。展开详情可以看到每次调用与结果的 ID 对应关系：
+
+<PiToolDemo client:load />
+
+打开 `examples/hello-nano-pi-ai/inventory/tool.ts`，你会发现它的业务循环几乎原封不动地沿用了第 2.4 课的代码，唯一的变化是把导入来源从 `@earendil-works/pi-ai` 和 `@earendil-works/pi-schema` 换成了 `nano-pi-ai` 与 `nano-pi-schema`。
+
+## 扩展消息与上下文类型
+
+为了表达工具调用的完整生命周期，`packages/nano-pi-ai/src/types.ts` 新增了三个类型，并把它们接进了原有联合类型里：
+
+- `Tool`：描述一个可供模型调用的工具，包含 `name`、`description` 和来自 `nano-pi-schema` 的 `parameters: JsonSchema`。
+- `ToolCall`：助手消息内容块的新成员（`type: "toolCall"`），保存调用 `id`、工具名 `name` 和已解析成对象的 `arguments: Record<string, unknown>`。
+- `ToolResultMessage`：应用执行工具后回传的消息（`role: "toolResult"`），通过 `toolCallId` 指向对应的 `ToolCall.id`，并携带文本结果块和 `isError` 标记。
+
+随着这三个类型的加入，原有类型也同步扩展：
+
+```ts
+import type { JsonSchema } from "nano-pi-schema";
+
+export type TextContent = { type: "text"; text: string };
+export type ToolCall = {
+	type: "toolCall";
+	id: string;
+	name: string;
+	arguments: Record<string, unknown>;
+};
+export type Tool = {
+	name: string;
+	description: string;
+	parameters: JsonSchema;
+};
+export type ToolResultMessage = {
+	role: "toolResult";
+	toolCallId: string;
+	toolName: string;
+	content: TextContent[];
+	isError: boolean;
+	timestamp: number;
+};
+
+export type AssistantContent = (TextContent | ToolCall)[];
+export type ContextTools = Tool[] | undefined;
+```
+
+`AssistantMessage.content` 变成了 `(TextContent | ToolCall)[]`，`Message` 变成了 `UserMessage | AssistantMessage | ToolResultMessage`，`Context` 新增了可选的 `tools?: Tool[]`。同时 `contentText()` 也放宽了入参类型，继续只提取 `type === "text"` 的文本块，自动忽略 `ToolCall`。
+
+> [!NOTE]
+> 本课先在 `openai-completions` 的非流式 `complete()` 接口上实现工具调用，方便直观对照请求与响应的完整 JSON 结构；流式工具调用以及将 `complete()` 重构为 `stream().result()` 薄封装留到下一课（3.9）完成。`openai-responses` 和 `ollama-chat` 两个适配器已同步兼容扩展后的 `Message` 与 `AssistantMessage.content` 类型，保持编译和既有测试通过。
+
+## 用 `validateToolCall()` 守住工具入口
+
+模型传回的 `arguments` 虽然经过了 `JSON.parse()`，但仍然可能缺少必填字段、类型写错，或者调用了一个根本没声明过的工具名。`packages/nano-pi-ai/src/utils/validation.ts` 里的 `validateToolCall(tools, toolCall)` 负责在真正执行业务代码之前拦下这些错误：
+
+1. 按 `toolCall.name` 在 `tools` 数组中查找对应工具；找不到时直接抛出错误。
+2. 调用 `compile(tool.parameters).parse(toolCall.arguments)` 做运行时校验。
+3. 校验失败时，把 `result.errors` 里的每一项格式化成带字段路径的说明（`err.path || "root"`），拼成清晰的错误消息抛出。
+4. 校验通过时返回 `result.value`。
+
+与官方 `pi-ai` 一致，`validateToolCall()` 的返回类型标注为 `any`，方便应用代码直接把结果赋给 `Static<typeof StockArgs>` 推导出来的具名类型（`const args: StockArgs = validateToolCall(tools, call)`）。
+
+## Chat Completions 工具协议的三个环节
+
+OpenAI Chat Completions 协议（`/chat/completions`）把工具交互拆成三处结构转换，全部收拢在 `packages/nano-pi-ai/src/api/openai-completions.ts`：
+
+### 1. 请求时声明 `tools`
+
+当 `context.tools` 非空时，把每个 `Tool` 包装一层 `{ type: "function", function: { name, description, parameters } }` 放进请求体：
+
+```json
+{
+	"model": "deepseek-flash",
+	"messages": [{ "role": "user", "content": "查一下 KB-75 库存" }],
+	"tools": [
+		{
+			"type": "function",
+			"function": {
+				"name": "lookup_stock",
+				"description": "按 SKU 查询商品的可用库存件数。",
+				"parameters": {
+					"type": "object",
+					"properties": { "sku": { "type": "string" } },
+					"required": ["sku"],
+					"additionalProperties": false
+				}
+			}
+		}
+	],
+	"stream": false
+}
+```
+
+### 2. 解析响应里的 `tool_calls`
+
+模型决定调用工具时，响应里的 `choices[0].message.content` 常常是 `null`（或空字符串），调用信息放在 `choices[0].message.tool_calls` 数组里，且 `finish_reason` 为 `"tool_calls"`：
+
+```json
+{
+	"choices": [
+		{
+			"message": {
+				"role": "assistant",
+				"content": null,
+				"tool_calls": [
+					{
+						"id": "call_kb",
+						"type": "function",
+						"function": {
+							"name": "lookup_stock",
+							"arguments": "{\"sku\":\"KB-75\"}"
+						}
+					}
+				]
+			},
+			"finish_reason": "tool_calls"
+		}
+	]
+}
+```
+
+注意协议层的一个细节：`function.arguments` 是一个 **JSON 字符串**，而不是已经展开的对象。适配器需要用 `JSON.parse()` 把它解析成普通对象（校验它确实是非空、非数组对象），再组装成库内统一的 `ToolCall` 块。只要回复里至少包含文本或工具调用中的一项，就视为合法回复。
+
+### 3. 多轮对话回传历史消息
+
+下一轮请求要把上一轮的 `AssistantMessage` 和所有 `ToolResultMessage` 原样放进 `messages` 数组，让模型知道“刚才自己请求了什么、应用返回了什么”：
+
+```json
+[
+	{ "role": "user", "content": "查一下 KB-75 库存" },
+	{
+		"role": "assistant",
+		"content": null,
+		"tool_calls": [
+			{
+				"id": "call_kb",
+				"type": "function",
+				"function": {
+					"name": "lookup_stock",
+					"arguments": "{\"sku\":\"KB-75\"}"
+				}
+			}
+		]
+	},
+	{
+		"role": "tool",
+		"tool_call_id": "call_kb",
+		"content": "{\"sku\":\"KB-75\",\"quantity\":7}"
+	}
+]
+```
+
+这里有两个容易踩坑的协议约束：
+
+- 回传带工具调用的 `assistant` 消息时，要把 `ToolCall.arguments` 重新 `JSON.stringify()` 变回字符串；如果这条消息没有文字内容，`content` 应填 `null`。
+- 回传 `ToolResultMessage` 时，角色固定是 `"tool"`，并且必须用 `tool_call_id` 精确对应上一次助手消息里的调用 `id`。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/3.8 3.8-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-ai/inventory/tool.test.ts` 中启用四条测试（把 `it.skip` 改成 `it`），先运行 `pnpm test:run` 确认失败，再补全下面两个文件中的 TODO：
+>
+> 1. `packages/nano-pi-ai/src/utils/validation.ts`：实现 `validateToolCall(tools, toolCall)`，按名称查找工具并用 `compile(tool.parameters).parse(toolCall.arguments)` 校验参数；失败时把每条错误按路径格式化后抛出，通过时返回 `result.value`，并删除临时 `biome-ignore` 注释。
+> 2. `packages/nano-pi-ai/src/api/openai-completions.ts`：
+>    - 在 `convertMessages()` 中支持把 `AssistantMessage` 里的 `ToolCall` 块序列化为 `tool_calls`，把 `ToolResultMessage` 转成 `{ role: "tool", tool_call_id, content }`。
+>    - 在 `complete()` 中：当 `context.tools` 非空时发送 `tools` 字段；解析 `choice?.message?.tool_calls`（把 `function.arguments` 解析为对象）生成 `ToolCall` 块，并允许仅返回工具调用而不含文本的回复。
+>
+> 完成后运行格式、静态检查和离线测试；配好 `.env` 后运行 `pnpm dev`，用真实模型跑通自实现的库存查询：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="3.8-tools" tag="3.8-solution" />

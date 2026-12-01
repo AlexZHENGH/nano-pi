@@ -38,6 +38,9 @@ export type {
 	StopReason,
 	TextContent,
 	ThinkingContent,
+	Tool,
+	ToolCall,
+	ToolResultMessage,
 	UserMessage,
 } from "./types.ts";
 export {
@@ -48,3 +51,4 @@ export {
 } from "./utils/event-stream.ts";
 export { parseNDJSON, parseSSE } from "./utils/stream-parse.ts";
 export { contentText } from "./utils/text.ts";
+export { validateToolCall } from "./utils/validation.ts";
