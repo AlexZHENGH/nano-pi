@@ -36,9 +36,7 @@ export type ConversationResult = {
  * @returns 包含事件记录、回复列表和 `unsubscribe()` 的观察器对象。
  */
 export function observeAgent(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	agent: Agent,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	onDelta?: (delta: string) => void,
 ): AgentObserver {
 	// 1. 准备 eventTypes、replies 与当前正在生成的 currentReply，调用 agent.subscribe() 注册一次监听器：
@@ -47,9 +45,27 @@ export function observeAgent(
 	//      把 delta 累加进 currentReply，并调用 onDelta?.(delta)；
 	//    - 当 event.type === "message_end" 且 event.message.role === "assistant" 时，
 	//      把 currentReply 推入 replies，并把 currentReply 重置为空字符串。
+	const eventTypes: AgentEvent["type"][] = [];
+	const replies: string[] = [];
+	let currentReply = "";
+
+	const unsubscribe = agent.subscribe((event) => {
+		eventTypes.push(event.type);
+		if (
+			event.type === "message_update" &&
+			event.assistantMessageEvent.type === "text_delta"
+		) {
+			currentReply += event.assistantMessageEvent.delta;
+			onDelta?.(event.assistantMessageEvent.delta);
+		}
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			replies.push(currentReply);
+			currentReply = "";
+		}
+	});
+
 	// 2. 返回 { eventTypes, replies, unsubscribe }。
-	// TODO: 实现长期订阅 Agent 事件流的观察器
-	throw new Error("尚未实现 observeAgent()");
+	return { eventTypes, replies, unsubscribe };
 }
 
 /**

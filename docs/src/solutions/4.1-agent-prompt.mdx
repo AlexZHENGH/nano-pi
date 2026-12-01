@@ -1,0 +1,11 @@
+本课的改动集中在 `examples/hello-pi-agent-core/prompt/prompt.ts` 的 `observeAgent()` 和启用 `prompt/prompt.test.ts` 中的两条测试。
+
+## 1. 实现 `observeAgent()`
+
+- 用 `agent.subscribe()` 注册一次长期监听器：按顺序记录所有 `event.type`；遇到 `message_update` 且内部 `assistantMessageEvent.type === "text_delta"` 时，把增量累加到 `currentReply` 并交给 `onDelta?.(delta)`；遇到 `message_end` 且 `event.message.role === "assistant"` 时，把当前回复推入 `replies` 并重置 `currentReply`。
+- 把 `{ eventTypes, replies, unsubscribe }` 返回给调用方，由调用方在整段会话结束时统一调用 `unsubscribe()`，与单次 `agent.prompt()` 解耦。
+- 删除两条临时的 `biome-ignore` 注释。
+
+## 2. 启用验收测试
+
+把 `examples/hello-pi-agent-core/prompt/prompt.test.ts` 中的两条 `it.skip` 改为 `it`，运行 `pnpm format && pnpm check && pnpm test:run`，确认 43 条测试全部通过。

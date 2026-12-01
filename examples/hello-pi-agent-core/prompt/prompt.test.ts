@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { observeAgent, runConversation } from "./prompt.ts";
 
 describe("pi-agent-core 对话与事件订阅", () => {
-	it.skip("observeAgent 订阅一次即可记录完整生命周期事件，并在 unsubscribe 后停止接收", async () => {
+	it("observeAgent 订阅一次即可记录完整生命周期事件，并在 unsubscribe 后停止接收", async () => {
 		const faux = fauxProvider();
 		faux.setResponses([
 			fauxAssistantMessage("白茶工艺自然，茶汤清甜。"),
@@ -49,7 +49,7 @@ describe("pi-agent-core 对话与事件订阅", () => {
 		expect(chunks).toHaveLength(chunkCount);
 	});
 
-	it.skip("runConversation 在一次订阅下完成两轮对话并自动携带第一轮历史", async () => {
+	it("runConversation 在一次订阅下完成两轮对话并自动携带第一轮历史", async () => {
 		const receivedContexts: Context[] = [];
 		const faux = fauxProvider();
 		faux.setResponses([
