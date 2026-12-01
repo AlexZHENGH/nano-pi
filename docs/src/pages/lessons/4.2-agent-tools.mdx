@@ -1,0 +1,114 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "4.2 把工具交给 Agent 自动执行"
+description: "用 AgentTool 包装库存查询，告别手写 while 工具循环，逐事件对照 pi-agent-core 与 pi-ai 两层视角下的多 Turn 执行。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiAgentToolDemo from "../../components/PiAgentToolDemo.tsx";
+
+在第 2.4 和 3.8 课里，为了跑通库存查询，我们在业务代码里手写了一整套 `while (true)` 循环：发请求 → 筛选 `toolCall` → 调 `validateToolCall()` → 本地执行查询 → 手动组装 `ToolResultMessage` → 塞回 `context.messages` → 再发一次请求。
+
+用上 `pi-agent-core` 之后，这套循环整个交给 `Agent` 接管：你只需要把查询函数包装成一个 `AgentTool` 放进 `agent.state.tools`，然后调用一次 `agent.prompt()`。
+
+## 用 `AgentTool` 定义可执行工具
+
+和 `pi-ai` 里只描述接口契约的 `Tool` 不同，`pi-agent-core` 的 `AgentTool` 多了面向界面的 `label` 和真正干活的 `execute()` 方法（详见官方 [Tools 文档](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/README.md#tools)）：
+
+```ts
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { obj, str } from "@earendil-works/pi-schema";
+
+const StockArgs = obj({
+	sku: str({ description: "要查询库存的商品编号" }),
+});
+
+export function makeStockTool(
+	lookupStock: (sku: string) => number | undefined,
+): AgentTool<typeof StockArgs> {
+	return {
+		name: "lookup_stock",
+		label: "查询库存",
+		description: "按 SKU 查询商品的可用库存件数。",
+		parameters: StockArgs,
+		execute: async (_toolCallId, params) => {
+			// params 自动推导为 { sku: string }，且进入 execute 前已由 Agent 完成 schema 校验。
+			const quantity = lookupStock(params.sku);
+			if (quantity === undefined) {
+				throw new Error(`未找到商品编号 ${params.sku}`);
+			}
+			const text = JSON.stringify({ sku: params.sku, quantity });
+			return {
+				content: [{ type: "text", text }],
+				details: { sku: params.sku, quantity },
+			};
+		},
+	};
+}
+```
+
+这里有三个值得注意的细节：
+
+1. **类型自动推导 + 运行时自动校验**：传入 `AgentTool<typeof StockArgs>` 后，TypeScript 会通过 `pi-schema` 的 `Static<T>` 把 `execute` 的第二个参数 `params` 自动推导为 `{ sku: string }`（见 [`types.ts#L469`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/src/types.ts#L469)）；运行时 `Agent` 循环会在调用 `execute()` 之前自动用 `pi-schema` 校验模型参数（见 [`agent-loop.ts#L734-L736`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/src/agent-loop.ts#L734-L736) 与 [`validation.ts#L54-L69`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/ai/src/utils/validation.ts#L54-L69)），不合法时直接把带字段路径的错误文本回传模型。
+2. **`content` 与 `details` 分离**：`content` 发给底层模型阅读；`details` 留给界面或日志展示结构化信息，不会占用模型的上下文 token。
+3. **工具失败直接 `throw`**：官方约定工具出错时不要手动拼一段错误文字当作正常结果返回，而是直接 `throw new Error(...)`。`Agent` 会自动捕获异常，生成一条 `isError: true` 的 `toolResult` 消息回传给模型，让模型决定重试、换参数还是告知用户（详见官方 [Error Handling](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/README.md#error-handling) 与源码 [`agent-loop.ts#L848-L856`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/src/agent-loop.ts#L848-L856)、[`#L915-L920`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/src/agent-loop.ts#L915-L920)）。
+
+## 观察单次 `prompt()` 下的两个 Turn
+
+下面的演示只调用了 **1 次** `agent.prompt("请帮我查一下 KB-75 的可用库存。")`，但 `Agent` 内部自动完成了“请求模型 → 执行工具 → 回传结果 → 再次请求模型”的完整闭环。点击“运行示例”，再展开下方折叠区核对真实触发的每一条事件：
+
+<PiAgentToolDemo client:load />
+
+## 逐事件对照：`pi-agent-core` 与 `pi-ai` 双层视角
+
+结合上面这个固定的单次查询（`"请帮我查一下 KB-75 的可用库存。"`），和 4.1 的纯聊天事件流对照，下面这棵扁平事件树完整标出了每个事件在 `agent.state` 中的作用，以及底层 `pi-ai`（`streamFn`）两次发起请求的精确位置（详见官方 [Event Flow](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/README.md#event-flow)）：
+
+```text
+agent.prompt("请帮我查一下 KB-75 的可用库存。")
+├─ agent_start               // state: isStreaming = true
+│
+├─ turn_start                // Turn 1 开始
+├─ message_start / end       // user 消息写入 state.messages
+├─ message_start             // [pi-ai 第 1 次 streamFn] 发送 [system, user] + tools
+├─ message_update ...        // 透传 toolcall_* 增量，更新 state.streamingMessage
+├─ message_end               // assistant(toolCall, stopReason: "toolUse") 写入 state.messages
+├─ tool_execution_start      // pendingToolCalls 加入 stock-1，校验参数后执行 lookup_stock
+├─ tool_execution_update     // （可选）工具调用 onUpdate() 时推送进度，本例未触发
+├─ tool_execution_end        // 执行完成（若抛错则标记 isError: true），移出 pendingToolCalls
+├─ message_start / end       // toolResult({"sku":"KB-75","quantity":7}) 写入 state.messages
+├─ turn_end                  // Turn 1 结算（携带 toolResults）
+│
+├─ turn_start                // Turn 2 开始（无新 user 消息，因上轮有 toolResult）
+├─ message_start             // [pi-ai 第 2 次 streamFn] 发送 [system, user, assistant, toolResult]
+├─ message_update ...        // 透传 text_delta 增量，更新 state.streamingMessage
+├─ message_end               // assistant(最终文本, stopReason: "stop") 写入 state.messages
+├─ turn_end                  // Turn 2 结算（toolResults: []，循环终止）
+│
+└─ agent_end                 // state: isStreaming = false，prompt() 返回
+```
+
+读完这棵事件树，两个关键点就彻底清晰了：
+
+- **一个 `turn` 包含“一次模型请求 + 本次回复触发的工具执行”**：Turn 1 里完成了工具执行并把 `toolResult` 写进 `agent.state.messages`；Turn 2 拿着这份最新历史发起第二次 `streamFn` 请求，由模型组织出最终回答。
+- **如果同一轮模型返回多个 `ToolCall`**：`Agent` 默认以 `toolExecution: "parallel"` 并发执行这些工具，但最终写入 `messages` 和 `turn_end.toolResults` 时仍严格按模型调用的原始顺序排列；也可以在 `Agent` 配置或单个 `AgentTool` 上设为 `executionMode: "sequential"` 改为串行执行。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/4.2 4.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-agent-core/inventory/tool.test.ts` 中启用三条测试（把 `it.skip` 改成 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-agent-core/inventory/tool.ts` 补全两处 TODO：
+>
+> 1. `createStockTool(lookupStock)`：返回 `AgentTool<typeof StockArgs>`；查到库存时返回序列化后的 `content` 和 `{ sku, quantity }` 的 `details`，未登记的 SKU 直接 `throw new Error(...)`。
+> 2. `observeToolAgent(agent, callbacks)`：调用一次 `agent.subscribe()`，记录 `eventTypes`，监听 `message_update`（`text_delta`）、`message_end`（收集非空助手回复）、`tool_execution_start` 和 `tool_execution_end`（记录 `executions`），返回 `{ eventTypes, executions, replies, unsubscribe }`。
+>
+> 完成后删掉临时的 `biome-ignore` 注释并运行检查与测试；配好 `.env` 后运行 `pnpm dev`，在命令行中试着问 `KB-75`、`MOUSE-02` 以及一个不存在的编号（如 `BAD-99`），观察工具自动执行与错误回传：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="4.2-agent-tools" tag="4.2-solution" />
