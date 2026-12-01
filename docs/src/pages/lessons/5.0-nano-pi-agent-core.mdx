@@ -1,0 +1,31 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "5. 实现 nano-pi-agent-core"
+description: "基于 nano-pi-ai 与 nano-pi-schema 从零实现无状态 agentLoop、有状态 Agent、AgentTool 循环与运行期控制。"
+---
+
+第 4 章我们用官方 `@earendil-works/pi-agent-core` 跑通了多轮对话、自动工具循环和运行期控制。本章在独立的 workspace 子包 `packages/nano-pi-agent-core/` 中从零实现这套核心机制，并在 `examples/hello-nano-pi-agent-core/` 里用同样的场景与断言逐项验证。
+
+## 两层架构：无状态循环与有状态外壳
+
+参考官方 `pi-agent-core` 的拆分方式，我们把库划分为职责清晰的两层：
+
+```mermaid
+flowchart TD
+    Caller["应用层 / CLI / 测试"] --> Agent["Agent（有状态外壳：state / subscribe / 队列 / 重入守卫）"]
+    Agent --> Loop["agentLoop / agentLoopContinue（无状态事件循环）"]
+    Loop --> Transform["transformContext → convertToLlm"]
+    Transform --> StreamFn["StreamFn（nano-pi-ai 的 models.streamSimple）"]
+    Loop --> Tools["AgentTool 校验、执行与前后钩子"]
+    Loop -. "AgentEvent 事件流" .-> Agent
+```
+
+- **底层 `agent-loop.ts`（无状态循环）**：接收输入消息、上下文快照和配置，返回复用自 `nano-pi-ai` 的 `EventStream<AgentEvent, AgentMessage[]>`。它不持有任何跨运行的持久化状态，只专注把每一次 Turn 的模型调用、工具执行、钩子拦截与队列轮询变成标准事件流。
+- **上层 `agent.ts`（有状态外壳）**：在无状态循环之上维护 `agent.state`、订阅者集合、运行中重入守卫、`AbortController` 以及 `steering` / `followUp` 双队列，对外提供 `prompt()`、`continue()`、`steer()`、`followUp()`、`abort()` 和 `reset()` 等应用级入口。
+
+## 本章路线
+
+- **5.1 实现无状态 `agentLoop()` 与事件流**。定义 `AgentMessage`（含 `interface CustomAgentMessages` 声明合并）、`AgentEvent`、`AgentContext` 和 `StreamFn`，接入第 3 章实现的 `models.streamSimple` 与取消信号，跑通单轮无状态流式循环。
+- **5.2 封装有状态 `Agent` 类**。基于 `agentLoop()` 实现 `Agent` 的状态同步、`subscribe()`、`prompt()`（含重入守卫与配置快照）、`abort()` 与 `reset()`，重跑 4.1 的多轮对话示例。
+- **5.3 实现 `AgentTool` 与多 Turn 工具循环**。复用 `nano-pi-ai` 的 `ToolResultMessage.details` 与 `validateToolCall()`，在循环中实现工具查找、参数校验、`execute()`、`onUpdate`、异常自动转 `isError: true` 与多轮续跑，重跑 4.2 的库存查询示例。
+- **5.4 实现工具钩子、双消息队列与 `continue()`**。补齐 `beforeToolCall` / `afterToolCall`、`steer()` / `followUp()`（含 `one-at-a-time` / `all` 模式与 Turn 边界轮询）以及 `agentLoopContinue()` / `agent.continue()`，重跑 4.3 的受控库存示例。
