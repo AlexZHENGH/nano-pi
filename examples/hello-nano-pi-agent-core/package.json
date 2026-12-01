@@ -1,0 +1,14 @@
+{
+	"name": "hello-nano-pi-agent-core",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:loop",
+		"dev:loop": "node --env-file=../../.env loop/cli.ts"
+	},
+	"dependencies": {
+		"nano-pi-agent-core": "workspace:*",
+		"nano-pi-ai": "workspace:*",
+		"nano-pi-schema": "workspace:*"
+	}
+}

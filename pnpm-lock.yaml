@@ -246,6 +246,18 @@ importers:
         specifier: 7.3.8
         version: 7.3.8(@types/node@24.10.0)
 
+  examples/hello-nano-pi-agent-core:
+    dependencies:
+      nano-pi-agent-core:
+        specifier: workspace:*
+        version: link:../../packages/nano-pi-agent-core
+      nano-pi-ai:
+        specifier: workspace:*
+        version: link:../../packages/nano-pi-ai
+      nano-pi-schema:
+        specifier: workspace:*
+        version: link:../../packages/nano-pi-schema
+
   examples/hello-nano-pi-ai:
     dependencies:
       nano-pi-ai:
@@ -287,6 +299,15 @@ importers:
       vitest:
         specifier: 5.1.0
         version: 5.1.0(@types/node@24.10.0)(vite@7.3.8(@types/node@24.10.0))
+
+  packages/nano-pi-agent-core:
+    dependencies:
+      nano-pi-ai:
+        specifier: workspace:*
+        version: link:../nano-pi-ai
+      nano-pi-schema:
+        specifier: workspace:*
+        version: link:../nano-pi-schema
 
   packages/nano-pi-ai:
     dependencies:

@@ -13,7 +13,7 @@
 	"packageManager": "pnpm@12.21.0",
 	"scripts": {
 		"prepare": "husky",
-		"dev": "pnpm --filter hello-pi-agent-core dev",
+		"dev": "pnpm --filter hello-nano-pi-agent-core dev",
 		"format": "biome format --write .",
 		"format:check": "biome format .",
 		"lint": "biome lint .",
