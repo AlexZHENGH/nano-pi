@@ -1,0 +1,14 @@
+本课的改动集中在 `examples/hello-pi-agent-core/control/control.ts` 的三处实现和启用 `control/control.test.ts` 中的三条测试。
+
+## 1. 实现 `createToolHooks()`
+
+- `beforeToolCall`：检查 `toolCall.name === "adjust_stock" && options.isReadOnly()`，满足时返回 `{ block: true, reason: "当前处于只读模式，禁止修改库存。" }` 直接阻断执行；其余情况返回 `undefined` 放行。
+- `afterToolCall`：若 `isError` 为 `true` 则直接返回 `undefined` 保留原错误；否则在原有 `result.details` 基础上合并 `{ audited: true }`，触发 `options.onAudit?.(toolCall.name, details)` 并返回 `{ details }`。
+
+## 2. 实现 `queueSteer()` 与 `queueFollowUp()`
+
+分别构造一条标准 `UserMessage`（`{ role: "user", content: text, timestamp: Date.now() }`），调用 `agent.steer(...)` 和 `agent.followUp(...)` 入队。
+
+## 3. 启用验收测试
+
+把 `examples/hello-pi-agent-core/control/control.test.ts` 中的三条 `it.skip` 改为 `it`，运行 `pnpm format && pnpm check && pnpm test:run`，确认 49 条测试全部通过。

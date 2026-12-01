@@ -74,18 +74,31 @@ export function createAdjustStockTool(
  * @param options 只读状态判断与审计回调配置。
  * @returns 包含 `beforeToolCall` 与 `afterToolCall` 的钩子对象。
  */
-export function createToolHooks(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	options: ToolHookOptions,
-): ToolHooks {
+export function createToolHooks(options: ToolHookOptions): ToolHooks {
 	// 1. beforeToolCall({ toolCall }):
 	//    若 toolCall.name === "adjust_stock" 且 options.isReadOnly() 为 true，
 	//    返回 { block: true, reason: "当前处于只读模式，禁止修改库存。" }；否则返回 undefined 放行。
 	// 2. afterToolCall({ toolCall, result, isError }):
 	//    若 isError 为 true，返回 undefined 保持原错误；
 	//    否则把原有 details（若为普通对象）与 { audited: true } 合并，调用 options.onAudit?.(toolCall.name, details)，并返回 { details }。
-	// TODO: 实现 beforeToolCall 拦截与 afterToolCall 审计钩子
-	throw new Error("尚未实现 createToolHooks()");
+	return {
+		beforeToolCall: async ({ toolCall }) => {
+			if (toolCall.name === "adjust_stock" && options.isReadOnly()) {
+				return { block: true, reason: "当前处于只读模式，禁止修改库存。" };
+			}
+			return undefined;
+		},
+		afterToolCall: async ({ toolCall, result, isError }) => {
+			if (isError) return undefined;
+			const base =
+				typeof result.details === "object" && result.details !== null
+					? (result.details as Record<string, unknown>)
+					: {};
+			const details = { ...base, audited: true };
+			options.onAudit?.(toolCall.name, details);
+			return { details };
+		},
+	};
 }
 
 /**
@@ -94,15 +107,9 @@ export function createToolHooks(
  * @param agent 目标 `Agent` 实例。
  * @param text 要插入的用户指令文本。
  */
-export function queueSteer(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	agent: Agent,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	text: string,
-): void {
+export function queueSteer(agent: Agent, text: string): void {
 	// 构造一条标准 UserMessage（role: "user", content: text, timestamp: Date.now()）并调用 agent.steer(...)。
-	// TODO: 调用 agent.steer() 排入插话消息
-	throw new Error("尚未实现 queueSteer()");
+	agent.steer({ role: "user", content: text, timestamp: Date.now() });
 }
 
 /**
@@ -111,13 +118,7 @@ export function queueSteer(
  * @param agent 目标 `Agent` 实例。
  * @param text 追问的用户文本。
  */
-export function queueFollowUp(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	agent: Agent,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	text: string,
-): void {
+export function queueFollowUp(agent: Agent, text: string): void {
 	// 构造一条标准 UserMessage（role: "user", content: text, timestamp: Date.now()）并调用 agent.followUp(...)。
-	// TODO: 调用 agent.followUp() 排入追问消息
-	throw new Error("尚未实现 queueFollowUp()");
+	agent.followUp({ role: "user", content: text, timestamp: Date.now() });
 }
