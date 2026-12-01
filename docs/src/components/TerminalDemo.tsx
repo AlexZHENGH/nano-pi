@@ -5,6 +5,8 @@ import { type Accessor, createSignal, type JSX, onCleanup, onMount, Show } from 
 /** 网页终端的标签、交互和附加内容。 */
 type Props = {
 	label: string;
+	/** 可选的终端显示高度（CSS 长度值，如 `"15rem"`），省略时沿用默认高度。 */
+	height?: string;
 	run: (writeLine: (line: string) => void, write: (text: string) => void) => Promise<void>;
 	/** 终端下方的附加内容，可读取运行状态。 */
 	children?: (isRunning: Accessor<boolean>) => JSX.Element;
@@ -80,7 +82,12 @@ export default function TerminalDemo(props: Props) {
 			<button type="button" disabled={!isReady() || isRunning()} onClick={() => void run()}>
 				{isRunning() ? "运行中…" : "运行示例"}
 			</button>
-			<section class="terminal-screen" ref={host} aria-label="终端输出" />
+			<section
+				class="terminal-screen"
+				style={props.height ? { height: props.height } : undefined}
+				ref={host}
+				aria-label="终端输出"
+			/>
 			{props.children?.(isRunning)}
 			<Show when={error()}>
 				<p role="alert">{error()}</p>

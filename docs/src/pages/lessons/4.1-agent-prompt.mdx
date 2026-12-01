@@ -1,0 +1,141 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "4.1 用 Agent.prompt() 对话并订阅事件"
+description: "认识有状态的 AgentState 与 AgentMessage，通过 subscribe() 长期订阅流式事件，在多轮交互中自动维护对话历史。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiAgentDemo from "../../components/PiAgentDemo.tsx";
+
+在第 2 章使用 `pi-ai` 时，每次调用 `models.stream(model, context)` 都是**无状态**的——模型接口只接收一份临时传入的 `Context`，用完即忘；想连续追问，应用代码必须自己维护消息数组，手动把上一轮的助手回复和新一轮问题 `push` 进去。
+
+`@earendil-works/pi-agent-core` 的 `Agent` 是一个**有状态会话对象**：它把对话历史、当前模型、流式中间态和工具配置统一托管在 `agent.state` 里。你只需要在会话开始时订阅一次事件流，随后反复调用 `agent.prompt()` 即可进行多轮对话。
+
+## 认识 `agent.state` 与 `AgentMessage`
+
+上手代码前，先理清 `pi-agent-core` 在 `pi-ai` 之上新增的两个核心抽象（更多细节见官方 [`pi-agent-core` README 的 Core Concepts](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/README.md#core-concepts)）：
+
+### 1. 有状态的 `agent.state`
+
+可以通过 `agent.state` 读取当前会话的实时状态（节选自官方 [`AgentState`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/README.md#agent-state)）：
+
+```ts
+import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import type { Api, Model } from "@earendil-works/pi-ai";
+
+export type AgentStateSummary = {
+	model: Model<Api>;
+	tools: AgentTool[];
+	messages: AgentMessage[];
+	readonly isStreaming: boolean;
+	readonly streamingMessage?: AgentMessage;
+	readonly pendingToolCalls: ReadonlySet<string>;
+	readonly errorMessage?: string;
+};
+```
+
+- `messages` 持久保存整段会话的历史记录。每次 `agent.prompt()` 都会自动把用户消息和助手回复追加进来，下一次请求时自动带上完整历史。
+- `isStreaming`、`streamingMessage` 和 `pendingToolCalls` 实时反映当前运行中的中间态，方便界面展示“正在生成”或“正在执行工具”。
+- 需要重新开始一段对话时，调用 `agent.reset()` 即可清空历史。
+
+### 2. `AgentMessage` 与 `pi-ai` 的 `Message`（发给模型前的消息转换）
+
+你可能会注意到，`agent.state.messages` 的元素类型是 `AgentMessage`，而不是 `pi-ai` 里的 `Message`：
+
+- **`pi-ai` 的 `Message`**：只包含底层 LLM 协议能理解的标准角色（`user`、`assistant`、`toolResult`）。
+- **`pi-agent-core` 的 `AgentMessage`**：除了标准消息外，还允许应用通过 TypeScript 的接口声明合并（`interface CustomAgentMessages`，见 [Custom Message Types](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/README.md#custom-message-types)）塞入自定义消息类型，例如界面通知、审批记录或上下文摘要标记。
+
+正因为会话历史里可能混有模型看不懂的自定义消息，而且长对话在发给模型前常常需要裁剪或注入外部上下文，`pi-agent-core` 在每次调用 `streamFn` 之前都会依次经过两步消息转换：
+
+```mermaid
+flowchart TD
+    In["AgentMessage[]（会话历史）"] --> Transform["transformContext()（可选）"]
+    Transform --> Mid["AgentMessage[]"]
+    Mid --> Convert["convertToLlm()（必需）"]
+    Convert --> Out["Message[]（标准模型消息）"]
+    Out --> LLM["LLM（通过 streamFn 发送）"]
+```
+
+1. `transformContext(messages, signal)`（可选）：对 `AgentMessage[]` 做预处理，比如裁剪过旧的历史或注入外部上下文，输出仍是 `AgentMessage[]`。
+2. `convertToLlm(messages)`：过滤掉纯界面消息，把自定义消息转换成 `pi-ai` 能发送的标准 `Message[]`（默认提供只保留标准角色的基础实现）。
+
+## 观察一次两轮对话的事件流
+
+在没有工具调用的情况下，单次 `agent.prompt()` 触发的是下面这条扁平事件流（详见官方 [Event Flow](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/README.md#event-flow)）：
+
+```text
+agent.prompt("用一句话介绍白茶。")
+├─ agent_start          // state: isStreaming = true
+│
+├─ turn_start           // Turn 1 开始
+├─ message_start / end  // user 消息写入 state.messages
+├─ message_start        // assistant 开始生成回复
+├─ message_update ...   // 携带 text_delta 增量，更新 state.streamingMessage
+├─ message_end          // 完整 assistant 消息写入 state.messages
+├─ turn_end             // Turn 1 结算（toolResults: []）
+│
+└─ agent_end            // state: isStreaming = false，prompt() 返回
+```
+
+点击“运行示例”，观察一个模拟的两轮交互式命令行对话（包含用户输入间隔、逐段流式输出以及 `/quit` 退出）。运行结束后展开下方折叠区，可以核对两轮分别触发的事件序列以及自动累积的 `agent.state.messages`（关于带工具调用的多 `turn` 事件流，会在下一课结合真实调用展开）：
+
+<PiAgentDemo client:load />
+
+## 创建 `Agent` 并接入模型
+
+在 `examples/hello-pi-agent-core/prompt/cli.ts` 中，创建 `Agent` 只需要两项核心配置：
+
+```ts
+import { Agent } from "@earendil-works/pi-agent-core";
+import { createModels, type Model } from "@earendil-works/pi-ai";
+
+export function createChatAgent(model: Model<"openai-completions">) {
+	const models = createModels();
+	return new Agent({
+		initialState: {
+			systemPrompt: "你是简洁友好的中文助手，回答尽量保持在两句话以内。",
+			model,
+		},
+		streamFn: models.streamSimple.bind(models),
+	});
+}
+```
+
+- `initialState`：设置初始的系统提示词 `systemPrompt` 和当前使用的 `model`。
+- `streamFn`：告诉 `Agent` 底层用哪个流式函数向模型发请求。这里传入 `models.streamSimple.bind(models)`（`streamSimple` 是 `pi-ai` 在 `stream` 之上封装的便捷入口，可直接接收思考级别等选项）：
+  - 官方 `models` 是一个类实例，`streamSimple` 方法内部靠 `this` 读取已登记的 provider 表；
+  - 在 ES Module（严格模式）下，如果直接写 `streamFn: models.streamSimple`，函数被单独传进 `Agent` 后直接调用时会丢掉前面的 `models.`，`this` 变成 `undefined`，运行时会直接报 `Cannot read properties of undefined`；
+  - 用 `.bind(models)`（或等价的箭头函数 `(m, ctx, opts) => models.streamSimple(m, ctx, opts)`）把接收者固定成 `models`，就能避免 `this` 丢失。
+
+> [!NOTE]
+> `Agent` 与底层推理库是松耦合的——它只依赖 `streamFn` 这一个函数契约（输入模型、上下文和选项，返回标准事件流）。只要满足同样的签名，底层可以自由替换成后端代理（`streamProxy`）、离线测试桩，或第 3 章我们自己实现的 `nano-pi-ai`。
+
+## 把“订阅事件”与“发送 `prompt`”解耦
+
+在真实应用（如聊天界面或常驻命令行）里，**不需要**每发一次 `prompt()` 就重新 `subscribe()` 再 `unsubscribe()`。更自然的写法是把两件事拆开：
+
+- **订阅观察（会话级）**：在会话启动时调用一次 `observeAgent(agent, onDelta)`，内部只注册一次 `agent.subscribe()`，持续监听整个会话期间的所有事件和文本增量，返回一个带 `unsubscribe()` 的对象。
+- **推进对话（按轮调用）**：在 `prompt/cli.ts` 的交互循环里，用户输入普通问题就直接调用 `await agent.prompt(input)`，输入 `/history` 查看 `agent.state.messages`，输入 `/reset` 调用 `agent.reset()`，直到输入 `/quit` 退出时再在 `finally` 里调用一次 `observer.unsubscribe()`。
+
+需要注意 `agent.prompt()` 的异步语义：它返回的 `Promise` 会在**本次运行彻底结束后**（涵盖后续所有工具调用 Turn 及运行期间消费的队列消息，直到 `agent_end` 发出、`agent.state.isStreaming` 变回 `false`）才 resolve，而不是消息发出或入队后立刻返回（见 [`agent.ts#L382-L390`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/src/agent.ts#L382-L390)）。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/4.1 4.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-agent-core/prompt/prompt.test.ts` 中启用两条测试（把 `it.skip` 改成 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-agent-core/prompt/prompt.ts` 补全 `observeAgent()`：
+>
+> - 调用 `agent.subscribe()` 注册一次监听器：把每个事件的 `event.type` 记入 `eventTypes`；遇到 `message_update` 且内部 `assistantMessageEvent.type === "text_delta"` 时，把 `delta` 累加到 `currentReply` 并调用 `onDelta?.(delta)`；遇到 `message_end` 且 `event.message.role === "assistant"` 时，把 `currentReply` 推入 `replies` 并重置为空字符串。
+> - 返回 `{ eventTypes, replies, unsubscribe }`，并删掉两条临时的 `biome-ignore` 注释。
+>
+> 完成后运行检查与离线测试；配好根目录 `.env` 后运行 `pnpm dev`，亲自和 Agent 聊两轮，再用 `/history`、`/reset` 和 `/quit` 体验有状态会话：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="4.1-agent-prompt" tag="4.1-solution" />
