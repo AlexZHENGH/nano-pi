@@ -1,0 +1,107 @@
+在 `packages/nano-pi-agent-core/src/agent-loop.ts` 中，完整实现 `runSingleTurnLoop()` 的四个阶段：
+
+```ts
+import {
+	type AssistantMessage,
+	type Context,
+	createErrorAssistantMessage,
+	type EventStream,
+} from "nano-pi-ai";
+import type {
+	AgentContext,
+	AgentEvent,
+	AgentLoopConfig,
+	AgentMessage,
+	StreamFn,
+} from "nano-pi-agent-core";
+
+export async function runSingleTurnLoop(
+	prompts: AgentMessage[],
+	context: AgentContext,
+	config: AgentLoopConfig,
+	signal: AbortSignal | undefined,
+	streamFn: StreamFn,
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+): Promise<void> {
+	const currentContext: AgentContext = {
+		...context,
+		messages: [...context.messages],
+	};
+	const newMessages: AgentMessage[] = [...prompts];
+
+	stream.push({ type: "agent_start" });
+	stream.push({ type: "turn_start" });
+	for (const prompt of prompts) {
+		stream.push({ type: "message_start", message: prompt });
+		stream.push({ type: "message_end", message: prompt });
+		currentContext.messages.push(prompt);
+	}
+
+	let messages = currentContext.messages;
+	if (config.transformContext) {
+		messages = await config.transformContext(messages, signal);
+	}
+	const llmMessages = await config.convertToLlm(messages);
+	const llmContext: Context = {
+		systemPrompt: currentContext.systemPrompt,
+		messages: llmMessages,
+	};
+
+	let finalMessage: AssistantMessage | undefined;
+	let addedPartial = false;
+
+	const responseStream = await streamFn(config.model, llmContext, { signal });
+	for await (const event of responseStream) {
+		switch (event.type) {
+			case "start":
+				addedPartial = true;
+				stream.push({ type: "message_start", message: event.partial });
+				break;
+			case "text_start":
+			case "text_delta":
+			case "text_end":
+			case "toolcall_start":
+			case "toolcall_delta":
+			case "toolcall_end":
+				stream.push({
+					type: "message_update",
+					message: event.partial,
+					assistantMessageEvent: event,
+				});
+				break;
+			case "done":
+			case "error": {
+				finalMessage = event.type === "done" ? event.message : event.error;
+				if (!addedPartial) {
+					stream.push({ type: "message_start", message: finalMessage });
+				}
+				currentContext.messages.push(finalMessage);
+				newMessages.push(finalMessage);
+				stream.push({ type: "message_end", message: finalMessage });
+				break;
+			}
+		}
+	}
+
+	if (!finalMessage) {
+		finalMessage = createErrorAssistantMessage(
+			config.model,
+			new Error("底层事件流未产出 done 或 error 终结事件。"),
+			signal?.aborted ? "aborted" : "error",
+		);
+		currentContext.messages.push(finalMessage);
+		newMessages.push(finalMessage);
+		stream.push({ type: "message_end", message: finalMessage });
+	}
+
+	stream.push({ type: "turn_end", message: finalMessage, toolResults: [] });
+	stream.push({ type: "agent_end", messages: newMessages });
+	stream.end(newMessages);
+}
+```
+
+几点实现细节：
+
+- **浅拷贝 `context.messages`**：`agentLoop()` 是无状态函数，复制后再追加 `prompts` 与 `finalMessage`，保证外部传入的上下文快照不被原地修改。
+- **补发缺失的 `message_start`**：如果底层 `streamFn` 在推送 `start` 之前就发生错误（例如网络断开直接发出 `error` 事件），`addedPartial` 为 `false`，此时在 `message_end` 之前补发一条 `message_start`，确保消费方看到的事件始终成对闭合。
+- **兜底 `finalMessage`**：即便自定义测试桩异常提前结束流，也能构造一条标准的错误 `AssistantMessage` 完成 `turn_end` 与 `agent_end`，避免 `await stream.result()` 永久挂起。

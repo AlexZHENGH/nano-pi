@@ -1,4 +1,10 @@
-import { EventStream, type Message } from "nano-pi-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	createErrorAssistantMessage,
+	EventStream,
+	type Message,
+} from "nano-pi-ai";
 import type { AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, StreamFn } from "./types.ts";
 
 /**
@@ -55,30 +61,94 @@ export function agentLoop(
  * 执行单轮无状态模型调用并按生命周期顺序向 `stream` 推送事件。
  */
 async function runSingleTurnLoop(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	prompts: AgentMessage[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	context: AgentContext,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	config: AgentLoopConfig,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	signal: AbortSignal | undefined,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	streamFn: StreamFn,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 ): Promise<void> {
 	// 1. 复制一份 context.messages 避免修改调用方原数组，准备 newMessages 列表；
 	//    依次发出 agent_start、turn_start，并为 prompts 中的每条消息发出 message_start / message_end。
-	// TODO: 初始化 currentContext 与 newMessages，推送 agent_start、turn_start 和起始 prompts 的消息事件
+	const currentContext: AgentContext = {
+		...context,
+		messages: [...context.messages],
+	};
+	const newMessages: AgentMessage[] = [...prompts];
+
+	stream.push({ type: "agent_start" });
+	stream.push({ type: "turn_start" });
+	for (const prompt of prompts) {
+		stream.push({ type: "message_start", message: prompt });
+		stream.push({ type: "message_end", message: prompt });
+		currentContext.messages.push(prompt);
+	}
+
 	// 2. 按顺序运行可选的 config.transformContext(messages, signal) 与必需的 config.convertToLlm(messages)，
 	//    组装发给底层模型的 Context（包含 systemPrompt 与标准 Message[]）。
-	// TODO: 转换消息并构造 llmContext
+	let messages = currentContext.messages;
+	if (config.transformContext) {
+		messages = await config.transformContext(messages, signal);
+	}
+	const llmMessages = await config.convertToLlm(messages);
+	const llmContext: Context = {
+		systemPrompt: currentContext.systemPrompt,
+		messages: llmMessages,
+	};
+
 	// 3. 调用 streamFn(config.model, llmContext, { signal }) 获取底层流并遍历每条 AssistantMessageEvent：
 	//    - start：推送 message_start（event.partial）
 	//    - text_* / toolcall_*：推送 message_update（message: event.partial, assistantMessageEvent: event）
 	//    - done / error：取出最终消息，写入 currentContext.messages 与 newMessages，推送 message_end
-	// TODO: 消费 responseStream 并转发为 AgentEvent，记录本轮最终助手消息 finalMessage
+	let finalMessage: AssistantMessage | undefined;
+	let addedPartial = false;
+
+	const responseStream = await streamFn(config.model, llmContext, { signal });
+	for await (const event of responseStream) {
+		switch (event.type) {
+			case "start":
+				addedPartial = true;
+				stream.push({ type: "message_start", message: event.partial });
+				break;
+			case "text_start":
+			case "text_delta":
+			case "text_end":
+			case "toolcall_start":
+			case "toolcall_delta":
+			case "toolcall_end":
+				stream.push({
+					type: "message_update",
+					message: event.partial,
+					assistantMessageEvent: event,
+				});
+				break;
+			case "done":
+			case "error": {
+				finalMessage = event.type === "done" ? event.message : event.error;
+				if (!addedPartial) {
+					stream.push({ type: "message_start", message: finalMessage });
+				}
+				currentContext.messages.push(finalMessage);
+				newMessages.push(finalMessage);
+				stream.push({ type: "message_end", message: finalMessage });
+				break;
+			}
+		}
+	}
+
+	if (!finalMessage) {
+		finalMessage = createErrorAssistantMessage(
+			config.model,
+			new Error("底层事件流未产出 done 或 error 终结事件。"),
+			signal?.aborted ? "aborted" : "error",
+		);
+		currentContext.messages.push(finalMessage);
+		newMessages.push(finalMessage);
+		stream.push({ type: "message_end", message: finalMessage });
+	}
+
 	// 4. 依次推送 turn_end（toolResults: []）和 agent_end（messages: newMessages），并调用 stream.end(newMessages)。
-	// TODO: 发出 turn_end、agent_end 并结束事件流
+	stream.push({ type: "turn_end", message: finalMessage, toolResults: [] });
+	stream.push({ type: "agent_end", messages: newMessages });
+	stream.end(newMessages);
 }
