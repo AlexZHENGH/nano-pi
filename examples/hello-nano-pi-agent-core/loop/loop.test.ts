@@ -100,7 +100,7 @@ function createScriptedStreamFn(chunks: string[]) {
 }
 
 describe("nano-pi-agent-core 无状态 agentLoop()", () => {
-	it.skip("按完整生命周期顺序发出事件、累加文本增量，且不修改外部传入的 context.messages", async () => {
+	it("按完整生命周期顺序发出事件、累加文本增量，且不修改外部传入的 context.messages", async () => {
 		const { streamFn } = createScriptedStreamFn([
 			"白茶",
 			"是不炒不揉的微发酵茶。",
@@ -160,7 +160,7 @@ describe("nano-pi-agent-core 无状态 agentLoop()", () => {
 		expect(context.messages).toEqual(originalHistory);
 	});
 
-	it.skip("先执行 transformContext 裁剪历史，再由 convertToLlm 过滤自定义消息并透传 AbortSignal", async () => {
+	it("先执行 transformContext 裁剪历史，再由 convertToLlm 过滤自定义消息并透传 AbortSignal", async () => {
 		const { streamFn, capturedContexts, capturedSignals } =
 			createScriptedStreamFn(["收到"]);
 		const controller = new AbortController();
