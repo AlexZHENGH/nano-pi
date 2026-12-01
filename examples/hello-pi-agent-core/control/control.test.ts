@@ -17,7 +17,7 @@ import {
 } from "./control.ts";
 
 describe("pi-agent-core 工具拦截钩子与消息队列", () => {
-	it.skip("beforeToolCall 在只读模式下拦截 adjust_stock 且不调用 execute()，关闭只读后正常放行", async () => {
+	it("beforeToolCall 在只读模式下拦截 adjust_stock 且不调用 execute()，关闭只读后正常放行", async () => {
 		let executeCalls = 0;
 		let stockCount = 7;
 		let readOnly = true;
@@ -85,7 +85,7 @@ describe("pi-agent-core 工具拦截钩子与消息队列", () => {
 		expect(stockCount).toBe(12);
 	});
 
-	it.skip("afterToolCall 为成功的工具结果追加 audited: true 详情", async () => {
+	it("afterToolCall 为成功的工具结果追加 audited: true 详情", async () => {
 		const audited: { toolName: string; details: Record<string, unknown> }[] =
 			[];
 		let endDetails: unknown;
@@ -137,7 +137,7 @@ describe("pi-agent-core 工具拦截钩子与消息队列", () => {
 		expect(endDetails).toEqual({ sku: "KB-75", quantity: 7, audited: true });
 	});
 
-	it.skip("queueSteer 在工具 Turn 后立刻插入，queueFollowUp 等到原本要结束时才续跑", async () => {
+	it("queueSteer 在工具 Turn 后立刻插入，queueFollowUp 等到原本要结束时才续跑", async () => {
 		const turnInputs: string[][] = [];
 		const faux = fauxProvider();
 		faux.setResponses([
