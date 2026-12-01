@@ -36,10 +36,6 @@ function makeReply(model: Model, text: string): AssistantMessage {
 function createRecordingApi(label: string) {
 	const calls: { modelId: string; apiKey: string | undefined }[] = [];
 	const api: ChatApi = {
-		async complete(model, _context, options) {
-			calls.push({ modelId: model.id, apiKey: options.apiKey });
-			return makeReply(model, `${label}:${model.id}`);
-		},
 		stream(model, _context, options) {
 			calls.push({ modelId: model.id, apiKey: options.apiKey });
 			const stream = createAssistantMessageEventStream();
@@ -197,13 +193,13 @@ it("支持按 model.api 映射分发，并在缺少 provider 或密钥时报错"
 	const reply = await models.complete(model, context);
 	expect(reply.content).toEqual([{ type: "text", text: "mapped:mapped-1" }]);
 
-	// 未登记的 provider 应抛出明确错误。
+	// 未登记的 provider 应返回 stopReason: "error" 并包含缺失的 provider ID。
 	const unknownModel: Model = { ...model, provider: "unknown" };
-	await expect(models.complete(unknownModel, context)).rejects.toThrow(
-		"unknown",
-	);
+	const unknownReply = await models.complete(unknownModel, context);
+	expect(unknownReply.stopReason).toBe("error");
+	expect(unknownReply.errorMessage).toContain("unknown");
 
-	// provider 存在但 auth.resolve() 返回 undefined 时应报错。
+	// provider 存在但 auth.resolve() 返回 undefined 时应返回错误消息。
 	const unconfiguredModel: Model = { ...model, provider: "empty-auth" };
 	models.setProvider(
 		createProvider({
@@ -218,9 +214,9 @@ it("支持按 model.api 映射分发，并在缺少 provider 或密钥时报错"
 			},
 		}),
 	);
-	await expect(models.complete(unconfiguredModel, context)).rejects.toThrow(
-		"empty-auth",
-	);
+	const unconfiguredReply = await models.complete(unconfiguredModel, context);
+	expect(unconfiguredReply.stopReason).toBe("error");
+	expect(unconfiguredReply.errorMessage).toContain("empty-auth");
 });
 
 it("createProvider 传入空的 api 映射时立即抛出错误", () => {

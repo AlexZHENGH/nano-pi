@@ -20,17 +20,12 @@ type ResponsesInputMessage = {
 };
 
 /**
- * Responses API 非流式回复（或流式终结事件内嵌 `response`）中本适配器关心的最小字段子集。
+ * Responses API 流式终结事件内嵌 `response` 中本适配器关心的最小字段子集。
  * 按“宽进严出”原则，其余无关字段不在此声明，避免上游新增字段时破坏兼容。
  */
 type ResponsesBody = {
 	status?: string | null;
 	incomplete_details?: { reason?: string | null } | null;
-	output?: {
-		type?: string;
-		summary?: { type?: string; text?: string | null }[];
-		content?: { type?: string; text?: string | null }[];
-	}[];
 };
 
 /** Responses API SSE 事件 JSON 中本适配器关心的最小字段子集。 */
@@ -57,28 +52,6 @@ function convertInput(context: Context): ResponsesInputMessage[] {
 	return input;
 }
 
-/** 从 Responses API 的 `output` 数组中按顺序收集思考摘要与 `output_text` 文本块。 */
-function extractContentBlocks(output: ResponsesBody["output"]): AssistantMessage["content"] {
-	const blocks: AssistantMessage["content"] = [];
-	for (const item of output ?? []) {
-		if (item.type === "reasoning") {
-			for (const part of item.summary ?? []) {
-				if (part.type === "summary_text" && typeof part.text === "string" && part.text.length > 0) {
-					blocks.push({ type: "thinking", thinking: part.text });
-				}
-			}
-			continue;
-		}
-		if (item.type !== "message") continue;
-		for (const part of item.content ?? []) {
-			if (part.type === "output_text" && typeof part.text === "string") {
-				blocks.push({ type: "text", text: part.text });
-			}
-		}
-	}
-	return blocks;
-}
-
 /** 把 Responses API 的 `status` 与 `incomplete_details.reason` 映射为库内统一的 `StopReason`。 */
 function mapStopReason(body: ResponsesBody): StopReason {
 	if (body.status === "incomplete" && body.incomplete_details?.reason === "max_output_tokens") {
@@ -87,12 +60,12 @@ function mapStopReason(body: ResponsesBody): StopReason {
 	return "stop";
 }
 
-/** 构造发往 `/responses` 的 JSON 请求体，`stream` 决定是否开启 SSE 流式返回。 */
-function buildPayload(model: Model, context: Context, stream: boolean): Record<string, unknown> {
+/** 构造发往 `/responses` 的流式 JSON 请求体。 */
+function buildPayload(model: Model, context: Context): Record<string, unknown> {
 	const payload: Record<string, unknown> = {
 		model: model.id,
 		input: convertInput(context),
-		stream,
+		stream: true,
 	};
 	if (context.systemPrompt) {
 		payload.instructions = context.systemPrompt;
@@ -102,56 +75,13 @@ function buildPayload(model: Model, context: Context, stream: boolean): Record<s
 
 /**
  * 创建兼容 OpenAI Responses 协议的适配器。
- * 与官方 pi-ai 的差异：官方通过 OpenAI SDK 处理流式、工具调用与思考摘要；
+ * 与官方 pi-ai 对齐：底层只实现流式 `stream()`，非流式调用由 `Models.complete()` 封装在 `stream().result()` 上。
+ * 与官方 pi-ai 的差异：官方通过 OpenAI SDK 处理工具调用与思考摘要；
  * 这里直接基于标准 `fetch()` 与 `parseSSE()` 手写核心协议转换，便于看清底层 HTTP 细节。
- * @returns 按 `/responses` 协议收发消息的适配器。
+ * @returns 按 `/responses` 协议收发流式消息的适配器。
  */
 export function openAIResponsesApi(): ChatApi {
 	return {
-		async complete(
-			model: Model,
-			context: Context,
-			options: CompleteOptions,
-		): Promise<AssistantMessage> {
-			// 1. 校验密钥并向 /responses 发起非流式 POST 请求。
-			if (!options.apiKey) {
-				throw new Error("OpenAI Responses 请求需要提供 apiKey。");
-			}
-
-			const fetchFn = options.fetch ?? globalThis.fetch;
-			const baseUrl = model.baseUrl.replace(/\/$/, "");
-			const response = await fetchFn(`${baseUrl}/responses`, {
-				method: "POST",
-				headers: {
-					Authorization: `Bearer ${options.apiKey}`,
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify(buildPayload(model, context, false)),
-			});
-
-			// 2. 先检查 response.ok：错误响应可能没有 JSON 正文，先向调用方报告状态码。
-			if (!response.ok) {
-				throw new Error(`OpenAI Responses 请求失败（HTTP ${response.status}）。`);
-			}
-
-			// 3. 解析 JSON 并提取所有文本块，至少要有 1 个文本块才视为成功。
-			const body: ResponsesBody = await response.json();
-			const content = extractContentBlocks(body.output);
-			if (content.length === 0) {
-				throw new Error("OpenAI Responses 的回复中没有文本。");
-			}
-
-			return {
-				role: "assistant",
-				content,
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				stopReason: mapStopReason(body),
-				timestamp: Date.now(),
-			};
-		},
-
 		stream(model: Model, context: Context, options: CompleteOptions) {
 			const stream = createAssistantMessageEventStream();
 
@@ -171,7 +101,8 @@ export function openAIResponsesApi(): ChatApi {
 							Authorization: `Bearer ${options.apiKey}`,
 							"Content-Type": "application/json",
 						},
-						body: JSON.stringify(buildPayload(model, context, true)),
+						body: JSON.stringify(buildPayload(model, context)),
+						signal: options.signal,
 					});
 
 					if (!response.ok) {
@@ -271,13 +202,17 @@ export function openAIResponsesApi(): ChatApi {
 						});
 					}
 
-					const reason = partial.stopReason === "error" ? "stop" : partial.stopReason;
+					const reason =
+						partial.stopReason === "error" || partial.stopReason === "aborted"
+							? "stop"
+							: partial.stopReason;
 					stream.push({ type: "done", reason, message: partial });
 					stream.end();
 				} catch (error) {
 					// 任何异常都收敛为 error 事件，确保调用方的 for await 与 stream.result() 都能正常收尾。
-					const errorMessage = createErrorAssistantMessage(model, error);
-					stream.push({ type: "error", reason: "error", error: errorMessage });
+					const reason = options.signal?.aborted ? "aborted" : "error";
+					const errorMessage = createErrorAssistantMessage(model, error, reason);
+					stream.push({ type: "error", reason, error: errorMessage });
 					stream.end();
 				}
 			})();

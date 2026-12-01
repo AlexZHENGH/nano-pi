@@ -38,7 +38,27 @@ const context: Context = {
 	],
 };
 
-it("把多轮上下文转成 Chat Completions 请求并还原完整助手消息", async () => {
+/** 构造返回 SSE 字节流的本地 Response。 */
+function sseResponse(events: unknown[]): Response {
+	const encoder = new TextEncoder();
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const event of events) {
+				controller.enqueue(
+					encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
+				);
+			}
+			controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+			controller.close();
+		},
+	});
+	return new Response(body, {
+		status: 200,
+		headers: { "Content-Type": "text/event-stream" },
+	});
+}
+
+it("把多轮上下文转成 Chat Completions 流式请求并还原完整助手消息", async () => {
 	// 通过 options.fetch 注入本地实现，直接检查适配器发出的 HTTP Request。
 	const fakeFetch: FetchFunction = async (input, init) => {
 		const request = new Request(input, init);
@@ -54,24 +74,19 @@ it("把多轮上下文转成 Chat Completions 请求并还原完整助手消息"
 				{ role: "assistant", content: "白茶工艺自然，茶汤清甜。" },
 				{ role: "user", content: "主要产自哪里？" },
 			],
-			stream: false,
+			stream: true,
 		});
 
-		return Response.json({
-			choices: [
-				{
-					message: { role: "assistant", content: "主要产自福建福鼎一带。" },
-					finish_reason: "stop",
-				},
-			],
-		});
+		return sseResponse([
+			{ choices: [{ delta: { content: "主要产自福建福鼎一带。" } }] },
+			{ choices: [{ delta: {}, finish_reason: "stop" }] },
+		]);
 	};
 
 	const api = openAICompletionsApi();
-	const reply = await api.complete(model, context, {
-		apiKey: "test-key",
-		fetch: fakeFetch,
-	});
+	const reply = await api
+		.stream(model, context, { apiKey: "test-key", fetch: fakeFetch })
+		.result();
 	expect(reply).toEqual({
 		role: "assistant",
 		content: [{ type: "text", text: "主要产自福建福鼎一带。" }],
@@ -83,37 +98,38 @@ it("把多轮上下文转成 Chat Completions 请求并还原完整助手消息"
 	});
 });
 
-it("服务限流时报告 HTTP 状态码", async () => {
-	// fetch 收到 HTTP 错误时仍会给出 Response，这里模拟没有正文的 429。
+it("服务限流时通过 error 结果报告 HTTP 状态码", async () => {
+	// 统一走 stream().result() 后，HTTP 429 收敛为 stopReason: "error" 的助手消息。
 	const fakeFetch: FetchFunction = async () =>
 		new Response(null, { status: 429 });
 
 	const api = openAICompletionsApi();
-	await expect(
-		api.complete(model, context, { apiKey: "test-key", fetch: fakeFetch }),
-	).rejects.toThrow("429");
+	const reply = await api
+		.stream(model, context, { apiKey: "test-key", fetch: fakeFetch })
+		.result();
+	expect(reply.stopReason).toBe("error");
+	expect(reply.errorMessage).toContain("429");
 });
 
 it("把 reasoning_content 解析为 thinking 内容块", async () => {
-	const fakeFetch: FetchFunction = async () =>
-		Response.json({
-			choices: [
-				{
-					message: {
-						role: "assistant",
-						reasoning_content: "白茶的核心产区在福建福鼎。",
-						content: "主要产自福建福鼎一带。",
-					},
-					finish_reason: "stop",
-				},
-			],
+	const fakeFetch: FetchFunction = async () => {
+		const payload = [
+			'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"白茶的核心产区在福建福鼎。"}}]}\n\n',
+			'data: {"choices":[{"delta":{"content":"主要产自福建福鼎一带。"},"finish_reason":"stop"}]}\n\n',
+			"data: [DONE]\n\n",
+		].join("");
+		return new Response(payload, {
+			headers: { "Content-Type": "text/event-stream" },
 		});
+	};
 
 	const api = openAICompletionsApi();
-	const reply = await api.complete(model, context, {
-		apiKey: "test-key",
-		fetch: fakeFetch,
-	});
+	const reply = await api
+		.stream(model, context, {
+			apiKey: "test-key",
+			fetch: fakeFetch,
+		})
+		.result();
 	expect(reply.content).toEqual([
 		{ type: "thinking", thinking: "白茶的核心产区在福建福鼎。" },
 		{ type: "text", text: "主要产自福建福鼎一带。" },

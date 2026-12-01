@@ -17,11 +17,13 @@ import {
 /**
  * 通过 `Models` 发起调用时的可选参数。
  * 未传 `apiKey` 时由 `Models` 自动调用 `provider.auth` 解析；显式传入时可覆盖默认密钥。
- * 与官方 pi-ai 的差异：官方的调用选项还包含请求头改写（transformHeaders）、取消信号与采样参数。
+ * `signal` 透传给底层 `fetch`，支持上层 Agent 在运行中途取消请求。
+ * 与官方 pi-ai 的差异：官方的调用选项还包含请求头改写（transformHeaders）、思考级别（reasoning）与采样参数。
  */
 export type ModelsCompleteOptions = {
 	apiKey?: string;
 	fetch?: FetchFunction;
+	signal?: AbortSignal;
 };
 
 /**
@@ -34,7 +36,6 @@ export type Provider = {
 	readonly name: string;
 	readonly auth: ProviderAuth;
 	getModels(): readonly Model[];
-	complete(model: Model, context: Context, options: CompleteOptions): Promise<AssistantMessage>;
 	stream(model: Model, context: Context, options: CompleteOptions): AssistantMessageStream;
 };
 
@@ -71,14 +72,25 @@ export type Models = {
 		options?: ModelsCompleteOptions,
 	): Promise<AssistantMessage>;
 	stream(model: Model, context: Context, options?: ModelsCompleteOptions): AssistantMessageStream;
+	/**
+	 * 简化流式入口：与官方 `pi-ai` 对齐的薄封装，方便上层 `nano-pi-agent-core` 直接以
+	 * `models.streamSimple.bind(models)` 注入为 `streamFn`。
+	 * 与官方 pi-ai 的差异：官方的 `streamSimple()` 额外负责把 `reasoning`（如 `"medium"`）映射成各服务商协议的推理参数；
+	 * 这里直接透传给 `stream()`，保持接口名称与签名一致。
+	 */
+	streamSimple(
+		model: Model,
+		context: Context,
+		options?: ModelsCompleteOptions,
+	): AssistantMessageStream;
 };
 
 /**
  * TypeScript 类型守卫（返回类型 `api is ChatApi` 是类型谓词）：
- * 通过检查对象上是否存在 `complete` 函数，把 `ChatApi | Partial<Record<Api, ChatApi>>` 准确收窄为单个 `ChatApi`。
+ * 通过检查对象上是否存在 `stream` 函数，把 `ChatApi | Partial<Record<Api, ChatApi>>` 准确收窄为单个 `ChatApi`。
  */
 function isSingleChatApi(api: CreateProviderOptions["api"]): api is ChatApi {
-	return typeof (api as ChatApi).complete === "function";
+	return typeof (api as ChatApi).stream === "function";
 }
 
 /**
@@ -107,14 +119,6 @@ export function createProvider(input: CreateProviderOptions): Provider {
 		name: input.name ?? input.id,
 		auth: input.auth,
 		getModels: () => models,
-		async complete(model, context, options) {
-			// 单适配器通吃所有模型；映射表模式则严格按 model.api 查找对应适配器。
-			const adapter = single ?? byApi?.[model.api];
-			if (!adapter) {
-				throw new Error(`Provider ${input.id} 不支持协议 "${model.api}"。`);
-			}
-			return adapter.complete(model, context, options);
-		},
 		stream(model, context, options) {
 			const adapter = single ?? byApi?.[model.api];
 			// 流式入口遵循“不抛同步异常”约定：找不到适配器时通过 error 事件通知消费方。
@@ -193,11 +197,8 @@ export function createModels(): Models {
 				.find((model) => model.id === modelId);
 		},
 		async complete(model, context, options) {
-			const { provider, apiKey } = await resolveProviderCall(model, options);
-			return provider.complete(model, context, {
-				apiKey,
-				fetch: options?.fetch,
-			});
+			// 与官方 pi-ai 保持一致：complete() 只是 stream().result() 的薄封装，不再维护第二套非流式通道。
+			return this.stream(model, context, options).result();
 		},
 		stream(model, context, options) {
 			const outer = createAssistantMessageEventStream();
@@ -209,20 +210,25 @@ export function createModels(): Models {
 					const inner = provider.stream(model, context, {
 						apiKey,
 						fetch: options?.fetch,
+						signal: options?.signal,
 					});
 					for await (const event of inner) {
 						outer.push(event);
 					}
 					outer.end();
 				} catch (error) {
-					// 无论查无 provider、鉴权失败还是网络异常，都统一收敛成 error 事件，避免未捕获的 Promise rejection。
-					const errorMessage = createErrorAssistantMessage(model, error);
-					outer.push({ type: "error", reason: "error", error: errorMessage });
+					// 无论查无 provider、鉴权失败、主动取消还是网络异常，都统一收敛成 error 事件。
+					const reason = options?.signal?.aborted ? "aborted" : "error";
+					const errorMessage = createErrorAssistantMessage(model, error, reason);
+					outer.push({ type: "error", reason, error: errorMessage });
 					outer.end();
 				}
 			})();
 
 			return outer;
+		},
+		streamSimple(model, context, options) {
+			return this.stream(model, context, options);
 		},
 	};
 }
