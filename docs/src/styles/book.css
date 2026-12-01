@@ -219,6 +219,15 @@ pre.mermaid svg .edgeLabel p {
 	cursor: pointer;
 }
 
+/* 展开时把收起入口吸在视口顶部，滚出演示卡片后随卡片离开。 */
+.terminal-details[open] > summary {
+	position: sticky;
+	top: 0;
+	z-index: 1;
+	background: var(--panel);
+	border-block-end: 1px solid var(--line);
+}
+
 .callout {
 	--callout-accent: #23634c;
 	--callout-bg: #f2f7f3;
