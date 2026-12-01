@@ -1,0 +1,32 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "4. 使用 @earendil-works/pi-agent-core"
+description: "用 pi-agent-core 的 Agent 管理多轮状态、订阅流式事件、自动执行工具，并控制运行中的 Agent。"
+---
+
+前两章我们用 `pi-ai` 完成了单次请求、流式读取和手动工具循环，也亲手实现了简化版 `nano-pi-ai`。但只要进入多轮对话或连续工具调用，应用层就不得不反复手写两件事：维护 `messages` 历史数组，以及编写“调用模型 → 校验并执行工具 → 回传 `toolResult` → 再次调用模型”的 `while` 循环。
+
+`@earendil-works/pi-agent-core` 把这套状态管理、事件流和工具循环封装进了 `Agent` 类里。进入具体用法前，先看清它在整个 Pi 架构里的职责边界，有助于理解后续接口的设计取舍。
+
+## 职责边界：它做什么，刻意不做什么
+
+**相对于 `pi-ai`，它封装了四类通用能力：**
+
+- **有状态会话与自动 Turn 循环**：在 `agent.state` 中统一维护模型、系统提示词、工具表和消息历史，自动驱动多轮 Turn 直至不再产生工具调用。
+- **可执行工具抽象（`AgentTool`）**：将工具的 schema 定义与 `execute()` 实现合二为一，自动推导参数静态类型；运行时统一处理参数校验、进度上报（`onUpdate`），并将校验失败或执行异常自动转为 `isError: true` 的 `toolResult` 回传给模型，免去手写分发、异常捕获与拼装返回值。
+- **统一的生命周期事件流**：将模型流式增量、Turn 切换和工具执行过程汇成一条 `AgentEvent` 事件流，让界面渲染、日志记录与审计逻辑可以解耦订阅。
+- **运行期控制与上下文切入点**：提供工具执行前后的拦截钩子（`beforeToolCall` / `afterToolCall`）、转向与追问双队列（`steer()` / `followUp()`），以及请求前与 Turn 间的上下文钩子（`transformContext` / `prepareNextTurnWithContext`）。
+
+**为了不被某一种产品形态绑死，它刻意不做三件事，而是只留出可组合的底层原语：**
+
+- **不内置上下文压缩（compaction）与会话持久化**：何时压缩、用什么提示词摘要、旧历史直接丢弃还是保留在会话树中回溯，都强依赖具体产品。`pi-agent-core` 如实透传每条 `AssistantMessage` 的 `usage`、`stopReason` 与 `errorMessage`，并留出 `transformContext`、`prepareNextTurnWithContext` 和 `continue()`，由上层按需组合压缩策略。
+- **不预设运行中的交互路由**：当 `Agent` 正在运行时，再次调用 `prompt()` 会直接抛出错误，而不会替上层猜测新消息应立即介入（`steer`）还是排队追问（`followUp`）。面向终端产品的 `pi-coding-agent` 才在此之上按快捷键封装路由。
+- **不内置插件注册表与多钩子编排**：`beforeToolCall` 与 `afterToolCall` 各自只保留单一函数槽位，不写死多钩子之间的短路、链式传递或异常隔离规则，把插件调度协议留给上层容器（例如 `pi-coding-agent` 的 `ExtensionRunner`）自由定义。
+
+## 本章路线
+
+这一章我们先用官方 API 跑通三个场景，为第 5 章从零实现 `nano-pi-agent-core` 建立完整对照：
+
+- **4.1 用 `Agent.prompt()` 对话并订阅事件**。创建有状态的 `Agent`，通过 `agent.subscribe()` 接收流式文本增量与生命周期事件，在多轮交互中观察 `agent.state.messages` 如何自动累积历史。
+- **4.2 把工具交给 `Agent` 自动执行**。用 `AgentTool` 包装第 2.4 课的库存查询，告别手写 `while` 循环，观察 `tool_execution_*` 事件以及工具抛出异常时如何自动转为 `isError: true`。
+- **4.3 控制运行中的 Agent**。认识 `steer()` 转向队列、`followUp()` 追问队列，以及 `beforeToolCall` / `afterToolCall` 工具执行前后的拦截钩子。
