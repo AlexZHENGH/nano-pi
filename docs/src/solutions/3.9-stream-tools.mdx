@@ -1,0 +1,32 @@
+本课的核心实现全部集中在 `packages/nano-pi-ai/src/api/openai-completions.ts` 的 `stream()` 中，外加启用两组流式工具调用测试。
+
+## 1. 请求体附带 `tools`
+
+在发起 `stream: true` 请求前，当 `context.tools && context.tools.length > 0` 时，把 `convertTools(context.tools)` 写入 `body.tools`，并删掉 `convertTools` 上方的临时 `biome-ignore`。
+
+## 2. 按 `index` 累积流式工具调用并推送 `toolcall_start` / `toolcall_delta`
+
+在 `stream()` 内部用 `toolCallsByIndex = new Map<number, { contentIndex: number; block: ToolCall; rawArgs: string }>()` 维护每个并发工具调用的状态：
+
+- 收到 `choice?.delta?.tool_calls` 时，若前面有尚未结束的文本块（`textBlock && !textClosed`），先推送 `text_end` 关闭文本块。
+- 首次见到某个 `callDelta.index ?? 0` 时，创建一个 `ToolCall` 占位对象推入 `partial.content`，记录它的 `contentIndex`，并推送 `toolcall_start`。
+- 后续分片补齐 `id` / `name`，遇到非空 `function.arguments` 碎片时累加到 `entry.rawArgs` 并推送 `toolcall_delta`。
+
+## 3. 流结束后解析参数并推送 `toolcall_end`
+
+等 `for await (const data of parseSSE(response.body))` 消费完毕后，遍历 `toolCallsByIndex.values()`：
+
+- 校验 `id` 和 `name` 非空，对 `entry.rawArgs || "{}"` 调用 `JSON.parse()` 并确认结果是非空、非数组的普通对象；若不合法则抛出错误，由外层 `catch` 收敛为 `error` 事件。
+- 将解析结果写回 `entry.block.arguments`，推送 `{ type: "toolcall_end", contentIndex: entry.contentIndex, toolCall: entry.block, partial }`。
+
+## 4. 补齐 Ollama 原生流式工具调用
+
+在 `packages/nano-pi-ai/src/api/ollama-chat.ts` 中处理好与 OpenAI Chat Completions 的三处协议差异：
+
+- `convertTools()` 与 OpenAI 一致；`convertMessages()` 中回传 `assistant.tool_calls` 时 `function.arguments` 直接传对象，`ToolResultMessage` 转为 `{ role: "tool", tool_name, content }`。
+- 在 `stream()` 收到 `chunk.message?.tool_calls` 时，先关闭未结束的文本块，直接读取对象形式的 `arguments`（缺失 `id` 时以 `ollama_call_${toolCallCount}` 兜底），依次推送 `toolcall_start` / `toolcall_delta` / `toolcall_end`。
+- 收到 `chunk.done` 时，只要本轮出现过工具调用（`toolCallCount > 0`），就将 `partial.stopReason` 设为 `"toolUse"`。
+
+## 5. 启用全部测试
+
+启用 `examples/hello-nano-pi-ai/stream/stream-tools.test.ts` 与 `examples/hello-nano-pi-ai/inventory/tool.test.ts` 中的全部 `it.skip` 测试，运行 `pnpm format && pnpm check && pnpm test:run`，确认 41 条测试全部通过。
