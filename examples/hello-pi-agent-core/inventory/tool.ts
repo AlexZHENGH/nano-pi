@@ -2,10 +2,8 @@ import type {
 	Agent,
 	AgentEvent,
 	AgentTool,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	AgentToolResult,
 } from "@earendil-works/pi-agent-core";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { contentText } from "@earendil-works/pi-ai";
 import { obj, str } from "@earendil-works/pi-schema";
 
@@ -48,7 +46,6 @@ export type ToolAgentObserver = {
  * @returns 可挂入 `agent.state.tools` 的工具定义。
  */
 export function createStockTool(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	lookupStock: (sku: string) => number | undefined,
 ): AgentTool<typeof StockArgs> {
 	// 1. 返回一个 AgentTool<typeof StockArgs> 对象，name 为 "lookup_stock"，label 为 "查询库存"，
@@ -56,8 +53,23 @@ export function createStockTool(
 	// 2. 在 execute(_toolCallId, params) 中调用 lookupStock(params.sku)：
 	//    - 若结果为 undefined，直接 throw new Error(`未找到商品编号 ${params.sku}`)（由 Agent 捕获并转为 isError: true）；
 	//    - 否则返回 { content: [{ type: "text", text: JSON.stringify({ sku: params.sku, quantity }) }], details: { sku: params.sku, quantity } }。
-	// TODO: 返回包装了库存查询的 AgentTool
-	throw new Error("尚未实现 createStockTool()");
+	return {
+		name: "lookup_stock",
+		label: "查询库存",
+		description: "按 SKU 查询商品的可用库存件数。",
+		parameters: StockArgs,
+		execute: async (_toolCallId, params) => {
+			const quantity = lookupStock(params.sku);
+			if (quantity === undefined) {
+				throw new Error(`未找到商品编号 ${params.sku}`);
+			}
+			const text = JSON.stringify({ sku: params.sku, quantity });
+			return {
+				content: [{ type: "text", text }],
+				details: { sku: params.sku, quantity },
+			};
+		},
+	};
 }
 
 /**
@@ -68,12 +80,16 @@ export function createStockTool(
  * @returns 包含事件记录、工具执行列表、文本回复列表与 `unsubscribe()` 的观察器。
  */
 export function observeToolAgent(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	agent: Agent,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	callbacks: ToolAgentCallbacks = {},
 ): ToolAgentObserver {
 	// 1. 准备 eventTypes、executions、replies、currentReply，以及按 toolCallId 暂存 args 的 Map。
+	const eventTypes: AgentEvent["type"][] = [];
+	const executions: ToolExecutionRecord[] = [];
+	const replies: string[] = [];
+	const pendingArgs = new Map<string, unknown>();
+	let currentReply = "";
+
 	// 2. 调用 agent.subscribe() 注册一次监听器：
 	//    - 每收到事件就把 event.type 写入 eventTypes；
 	//    - message_update 且 text_delta 时累加 currentReply 并调用 callbacks.onTextDelta?.(delta)；
@@ -82,7 +98,45 @@ export function observeToolAgent(
 	//    - tool_execution_end 时先把 any 类型的 event.result 显式标为 AgentToolResult<unknown> | undefined，
 	//      再用 contentText(result?.content ?? []) 提取工具结果或错误文本，
 	//      写入 executions（含 toolCallId、toolName、args、isError）并调用 callbacks.onToolEnd?.(event.toolName, event.isError, resultText)。
+	const unsubscribe = agent.subscribe((event) => {
+		eventTypes.push(event.type);
+		if (
+			event.type === "message_update" &&
+			event.assistantMessageEvent.type === "text_delta"
+		) {
+			currentReply += event.assistantMessageEvent.delta;
+			callbacks.onTextDelta?.(event.assistantMessageEvent.delta);
+			return;
+		}
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			if (currentReply) {
+				replies.push(currentReply);
+				currentReply = "";
+			}
+			return;
+		}
+		if (event.type === "tool_execution_start") {
+			pendingArgs.set(event.toolCallId, event.args);
+			callbacks.onToolStart?.(event.toolName, event.args);
+			return;
+		}
+		if (event.type === "tool_execution_end") {
+			const args = pendingArgs.get(event.toolCallId);
+			pendingArgs.delete(event.toolCallId);
+			// 官方 AgentEvent 将 tool_execution_end.result 标为 any，运行时实际始终是 AgentToolResult；
+			// 这里显式标出类型，既说明真实结构，也让后续访问 content 重新获得 TypeScript 类型检查。
+			const result: AgentToolResult<unknown> | undefined = event.result;
+			const resultText = contentText(result?.content ?? []);
+			executions.push({
+				toolCallId: event.toolCallId,
+				toolName: event.toolName,
+				args,
+				isError: event.isError,
+			});
+			callbacks.onToolEnd?.(event.toolName, event.isError, resultText);
+		}
+	});
+
 	// 3. 返回 { eventTypes, executions, replies, unsubscribe }。
-	// TODO: 实现监听文本增量与 tool_execution_* 事件的长期观察器
-	throw new Error("尚未实现 observeToolAgent()");
+	return { eventTypes, executions, replies, unsubscribe };
 }
