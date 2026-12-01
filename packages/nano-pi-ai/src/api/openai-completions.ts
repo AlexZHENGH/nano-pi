@@ -6,6 +6,8 @@ import type {
 	Context,
 	Model,
 	StopReason,
+	Tool,
+	ToolCall,
 } from "../types.ts";
 import {
 	createAssistantMessageEventStream,
@@ -70,6 +72,28 @@ type ChatCompletionChunk = {
 	}[];
 };
 
+/** Chat Completions 请求体 `tools` 数组中的单个函数工具声明。 */
+type ChatCompletionTool = {
+	type: "function";
+	function: {
+		name: string;
+		description: string;
+		parameters: Tool["parameters"];
+	};
+};
+
+/** 把库内 `Tool[]` 转换成 Chat Completions 请求体所需的 `tools` 数组。 */
+function convertTools(tools: Tool[]): ChatCompletionTool[] {
+	return tools.map((tool) => ({
+		type: "function",
+		function: {
+			name: tool.name,
+			description: tool.description,
+			parameters: tool.parameters,
+		},
+	}));
+}
+
 /** 把库内统一的 `Context` 转换成 Chat Completions 请求体所需的 `messages` 数组。 */
 function convertMessages(context: Context): ChatCompletionMessage[] {
 	const messages: ChatCompletionMessage[] = [];
@@ -86,14 +110,35 @@ function convertMessages(context: Context): ChatCompletionMessage[] {
 		if (message.role === "assistant") {
 			// 如果助手消息里包含 ToolCall 块，需要附带 tool_calls 数组（其中 function.arguments 序列化为 JSON 字符串），
 			// 且没有文本时把 content 设为 null。
-			// TODO: 支持把 AssistantMessage 中的 ToolCall 块转换为 tool_calls
-			messages.push({
-				role: "assistant",
-				content: contentText(message.content),
-			});
+			const text = contentText(message.content);
+			const toolCalls = message.content.filter((block) => block.type === "toolCall");
+			if (toolCalls.length > 0) {
+				messages.push({
+					role: "assistant",
+					content: text || null,
+					tool_calls: toolCalls.map((call) => ({
+						id: call.id,
+						type: "function",
+						function: {
+							name: call.name,
+							arguments: JSON.stringify(call.arguments),
+						},
+					})),
+				});
+			} else {
+				messages.push({
+					role: "assistant",
+					content: text,
+				});
+			}
+			continue;
 		}
 		// Chat Completions 用 role: "tool" 与 tool_call_id 把工具执行结果回传给模型。
-		// TODO: 把 ToolResultMessage 转换为 { role: "tool", tool_call_id, content }
+		messages.push({
+			role: "tool",
+			tool_call_id: message.toolCallId,
+			content: contentText(message.content),
+		});
 	}
 	return messages;
 }
@@ -130,12 +175,14 @@ export function openAICompletionsApi(): ChatApi {
 			const fetchFn = options.fetch ?? globalThis.fetch;
 			const messages = convertMessages(context);
 			const baseUrl = model.baseUrl.replace(/\/$/, "");
-			// TODO: 当 context.tools 非空时，把每个工具包装为 { type: "function", function: { name, description, parameters } } 放进请求体
 			const body: Record<string, unknown> = {
 				model: model.id,
 				messages,
 				stream: false,
 			};
+			if (context.tools && context.tools.length > 0) {
+				body.tools = convertTools(context.tools);
+			}
 			const response = await fetchFn(`${baseUrl}/chat/completions`, {
 				method: "POST",
 				headers: {
@@ -151,17 +198,11 @@ export function openAICompletionsApi(): ChatApi {
 			}
 
 			// 3. 解析 JSON：模型可能只返回文本、只返回 tool_calls，或同时返回两者。
-			// TODO: 解析 choice?.message?.tool_calls，把每个工具调用的 function.arguments JSON 解析成对象后生成 ToolCall 块
 			const completion: ChatCompletionResponse = await response.json();
 			const choice = completion?.choices?.[0];
 			const message = choice?.message;
-			const text = message?.content;
-			if (typeof text !== "string") {
-				throw new Error("Chat Completions 的回复中没有文本。");
-			}
-
-			// 推理模型可能通过 reasoning_content 或 reasoning 返回思考过程，按出现顺序放在文本之前。
 			const content: AssistantMessage["content"] = [];
+			// 推理模型可能通过 reasoning_content 或 reasoning 返回思考过程，按出现顺序放在文本之前。
 			const thinking =
 				typeof message?.reasoning_content === "string"
 					? message.reasoning_content
@@ -171,7 +212,34 @@ export function openAICompletionsApi(): ChatApi {
 			if (thinking) {
 				content.push({ type: "thinking", thinking });
 			}
-			content.push({ type: "text", text });
+			const text = message?.content;
+			if (typeof text === "string" && text.length > 0) {
+				content.push({ type: "text", text });
+			}
+			for (const call of message?.tool_calls ?? []) {
+				if (!call.id || !call.function?.name) {
+					throw new Error("Chat Completions 返回了不完整的工具调用。");
+				}
+				const rawArgs = call.function.arguments ?? "{}";
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(rawArgs);
+				} catch {
+					throw new Error(`工具 "${call.function.name}" 的参数不是合法 JSON：${rawArgs}`);
+				}
+				if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+					throw new Error(`工具 "${call.function.name}" 的参数必须是 JSON 对象。`);
+				}
+				content.push({
+					type: "toolCall",
+					id: call.id,
+					name: call.function.name,
+					arguments: parsed as Record<string, unknown>,
+				});
+			}
+			if (content.length === 0) {
+				throw new Error("Chat Completions 的回复中没有文本或工具调用。");
+			}
 
 			return {
 				role: "assistant",

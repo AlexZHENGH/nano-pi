@@ -1,0 +1,21 @@
+本课的改动集中在两个核心文件，外加启用四条离线验收测试。
+
+## 1. 实现 `validateToolCall()`
+
+在 `packages/nano-pi-ai/src/utils/validation.ts` 中，按 `toolCall.name` 查找工具定义，再用 `nano-pi-schema` 的 `compile(tool.parameters).parse(toolCall.arguments)` 校验参数：
+
+- 工具不存在时直接抛出错误，避免模型编造未声明的工具名。
+- 校验失败时把 `result.errors` 按 `err.path || "root"` 拼成多行诊断信息抛出，让上层能直接打印或回传给模型。
+- 校验通过时返回 `result.value`，并删除临时的 `biome-ignore` 注释。
+
+## 2. 补齐 Chat Completions 工具协议
+
+在 `packages/nano-pi-ai/src/api/openai-completions.ts` 中补全三个环节：
+
+1. **发送工具列表**：新增 `convertTools()`，当 `context.tools` 非空时，把每个工具包装为 `{ type: "function", function: { name, description, parameters } }` 放进请求体。
+2. **解析 `tool_calls` 响应**：在 `complete()` 中不再要求 `choice.message.content` 必须是字符串，而是把非空文本和 `choice.message.tool_calls` 依次收集进 `content` 数组；每个工具调用的 `function.arguments` 先经 `JSON.parse()` 解析并确认是非空、非数组对象，再生成 `ToolCall` 块。
+3. **回传多轮历史**：在 `convertMessages()` 中，若 `AssistantMessage` 含有 `ToolCall` 块，则附带 `tool_calls` 数组（重新把 `arguments` 序列化为 JSON 字符串，无文本时 `content` 置为 `null`）；遇到 `ToolResultMessage` 时，转换为 `{ role: "tool", tool_call_id: message.toolCallId, content: contentText(message.content) }`。
+
+## 3. 启用验收测试
+
+把 `examples/hello-nano-pi-ai/inventory/tool.test.ts` 中的四条 `it.skip` 改为 `it`，运行 `pnpm format && pnpm check && pnpm test:run`，确认 37 条测试全部通过。
