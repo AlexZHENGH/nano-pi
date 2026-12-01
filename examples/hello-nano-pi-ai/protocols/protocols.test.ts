@@ -49,7 +49,46 @@ const multiTurnContext: Context = {
 	],
 };
 
-it("openAIResponsesApi 把上下文转成 instructions/input 并解析多个文本块与停止原因", async () => {
+/** 构造 SSE 流响应。 */
+function sseResponse(events: unknown[], withDone = true): Response {
+	const encoder = new TextEncoder();
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const event of events) {
+				controller.enqueue(
+					encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
+				);
+			}
+			if (withDone) {
+				controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+			}
+			controller.close();
+		},
+	});
+	return new Response(body, {
+		status: 200,
+		headers: { "Content-Type": "text/event-stream" },
+	});
+}
+
+/** 构造 NDJSON 流响应。 */
+function ndjsonResponse(lines: unknown[]): Response {
+	const encoder = new TextEncoder();
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const line of lines) {
+				controller.enqueue(encoder.encode(`${JSON.stringify(line)}\n`));
+			}
+			controller.close();
+		},
+	});
+	return new Response(body, {
+		status: 200,
+		headers: { "Content-Type": "application/x-ndjson" },
+	});
+}
+
+it("openAIResponsesApi 把上下文转成 instructions/input 并解析流式文本与停止原因", async () => {
 	const fakeFetch: FetchFunction = async (input, init) => {
 		const request = new Request(input, init);
 		expect(request.url).toBe("https://api.openai.com/v1/responses");
@@ -64,42 +103,41 @@ it("openAIResponsesApi 把上下文转成 instructions/input 并解析多个文�
 				{ role: "assistant", content: "白茶工艺自然，茶汤清甜。" },
 				{ role: "user", content: "主要产自哪里？" },
 			],
-			stream: false,
+			stream: true,
 		});
 
-		return Response.json({
-			status: "incomplete",
-			incomplete_details: { reason: "max_output_tokens" },
-			output: [
+		return sseResponse(
+			[
 				{
-					type: "reasoning",
-					summary: [
-						{ type: "summary_text", text: "白茶产区以福鼎和政和为主。" },
-					],
+					type: "response.reasoning_summary_text.delta",
+					delta: "白茶产区以福鼎和政和为主。",
 				},
+				{ type: "response.output_text.delta", delta: "主要产自福建福鼎，" },
+				{ type: "response.output_text.delta", delta: "以及政和一带。" },
 				{
-					type: "message",
-					role: "assistant",
-					content: [
-						{ type: "output_text", text: "主要产自福建福鼎，" },
-						{ type: "output_text", text: "以及政和一带。" },
-					],
+					type: "response.incomplete",
+					response: {
+						status: "incomplete",
+						incomplete_details: { reason: "max_output_tokens" },
+					},
 				},
 			],
-		});
+			false,
+		);
 	};
 
 	const api = openAIResponsesApi();
-	const reply = await api.complete(responsesModel, multiTurnContext, {
-		apiKey: "resp-key",
-		fetch: fakeFetch,
-	});
+	const reply = await api
+		.stream(responsesModel, multiTurnContext, {
+			apiKey: "resp-key",
+			fetch: fakeFetch,
+		})
+		.result();
 	expect(reply).toEqual({
 		role: "assistant",
 		content: [
 			{ type: "thinking", thinking: "白茶产区以福鼎和政和为主。" },
-			{ type: "text", text: "主要产自福建福鼎，" },
-			{ type: "text", text: "以及政和一带。" },
+			{ type: "text", text: "主要产自福建福鼎，以及政和一带。" },
 		],
 		api: "openai-responses",
 		provider: "openai",
@@ -109,23 +147,25 @@ it("openAIResponsesApi 把上下文转成 instructions/input 并解析多个文�
 	});
 });
 
-it("openAIResponsesApi 在缺少 apiKey 或服务限流时报错", async () => {
+it("openAIResponsesApi 在缺少 apiKey 或服务限流时返回 error 消息", async () => {
 	const api = openAIResponsesApi();
-	await expect(
-		api.complete(responsesModel, multiTurnContext, {}),
-	).rejects.toThrow("apiKey");
+	const noKey = await api.stream(responsesModel, multiTurnContext, {}).result();
+	expect(noKey.stopReason).toBe("error");
+	expect(noKey.errorMessage).toContain("apiKey");
 
 	const fakeFetch: FetchFunction = async () =>
 		new Response(null, { status: 429 });
-	await expect(
-		api.complete(responsesModel, multiTurnContext, {
+	const rateLimited = await api
+		.stream(responsesModel, multiTurnContext, {
 			apiKey: "resp-key",
 			fetch: fakeFetch,
-		}),
-	).rejects.toThrow("429");
+		})
+		.result();
+	expect(rateLimited.stopReason).toBe("error");
+	expect(rateLimited.errorMessage).toContain("429");
 });
 
-it("ollamaChatApi 支持免密钥多轮请求并解析 message.content 与 done_reason", async () => {
+it("ollamaChatApi 支持免密钥多轮请求并解析 NDJSON 与 done_reason", async () => {
 	const fakeFetch: FetchFunction = async (input, init) => {
 		const request = new Request(input, init);
 		expect(request.url).toBe("http://localhost:11434/api/chat");
@@ -141,23 +181,34 @@ it("ollamaChatApi 支持免密钥多轮请求并解析 message.content 与 done_
 				{ role: "assistant", content: "白茶工艺自然，茶汤清甜。" },
 				{ role: "user", content: "主要产自哪里？" },
 			],
-			stream: false,
+			stream: true,
 		});
 
-		return Response.json({
-			message: {
-				role: "assistant",
-				thinking: "回忆福建白茶产区。",
-				content: "主要产自福建福鼎一带。",
+		return ndjsonResponse([
+			{
+				message: {
+					role: "assistant",
+					thinking: "回忆福建白茶产区。",
+					content: "",
+				},
+				done: false,
 			},
-			done_reason: "stop",
-		});
+			{
+				message: { role: "assistant", content: "主要产自福建福鼎一带。" },
+				done: false,
+			},
+			{
+				message: { role: "assistant", content: "" },
+				done: true,
+				done_reason: "stop",
+			},
+		]);
 	};
 
 	const api = ollamaChatApi();
-	const reply = await api.complete(ollamaModel, multiTurnContext, {
-		fetch: fakeFetch,
-	});
+	const reply = await api
+		.stream(ollamaModel, multiTurnContext, { fetch: fakeFetch })
+		.result();
 	expect(reply).toEqual({
 		role: "assistant",
 		content: [
@@ -173,9 +224,11 @@ it("ollamaChatApi 支持免密钥多轮请求并解析 message.content 与 done_
 
 	const errorFetch: FetchFunction = async () =>
 		new Response(null, { status: 500 });
-	await expect(
-		api.complete(ollamaModel, multiTurnContext, { fetch: errorFetch }),
-	).rejects.toThrow("500");
+	const failed = await api
+		.stream(ollamaModel, multiTurnContext, { fetch: errorFetch })
+		.result();
+	expect(failed.stopReason).toBe("error");
+	expect(failed.errorMessage).toContain("500");
 });
 
 it("在同一个 Models 中同时登记混合协议 provider 与免密钥 Ollama provider", async () => {
@@ -228,28 +281,28 @@ it("在同一个 Models 中同时登记混合协议 provider 与免密钥 Ollama
 		const request = new Request(input, init);
 		visitedUrls.push(request.url);
 		if (request.url.endsWith("/chat/completions")) {
-			return Response.json({
-				choices: [
-					{ message: { role: "assistant", content: "来自 Completions" } },
-				],
-			});
+			return sseResponse([
+				{ choices: [{ delta: { content: "来自 Completions" } }] },
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+			]);
 		}
 		if (request.url.endsWith("/responses")) {
-			return Response.json({
-				status: "completed",
-				output: [
-					{
-						type: "message",
-						role: "assistant",
-						content: [{ type: "output_text", text: "来自 Responses" }],
-					},
+			return sseResponse(
+				[
+					{ type: "response.output_text.delta", delta: "来自 Responses" },
+					{ type: "response.completed", response: { status: "completed" } },
 				],
-			});
+				false,
+			);
 		}
-		return Response.json({
-			message: { role: "assistant", content: "来自 Ollama" },
-			done_reason: "stop",
-		});
+		return ndjsonResponse([
+			{ message: { role: "assistant", content: "来自 Ollama" }, done: false },
+			{
+				message: { role: "assistant", content: "" },
+				done: true,
+				done_reason: "stop",
+			},
+		]);
 	};
 
 	const simpleContext: Context = {

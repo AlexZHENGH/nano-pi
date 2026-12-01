@@ -1,0 +1,122 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "3.9 流式工具调用与 complete() 重构"
+description: "在流式协议中按 index 增量拼接工具调用参数，并将 complete() 重构为 stream().result() 的薄封装，彻底消除协议层的双份实现。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+上一课我们在 `openAICompletionsApi().complete()` 里用普通 JSON 跑通了工具调用。但你可能已经注意到两个问题：
+
+1. 每个协议适配器里同时维护着 `complete()` 和 `stream()` 两套几乎一样的 HTTP 请求逻辑；如果工具调用也要在流式模式下工作，就得把同一套协议转换写两遍。
+2. 真实模型在流式模式下并不是“等整个工具调用生成完再发”，而是像正文一样把 `function.arguments` 拆成 JSON 碎片逐段推送。
+
+这一课我们把 `nano-pi-ai` 收敛成与官方 `pi-ai` 一致的**单流式内核**：删掉协议层重复的 `complete()`，让 `Models.complete()` 变成 `stream().result()` 的一行薄封装，再在 `openAICompletionsApi().stream()` 中实现完整的流式工具调用。
+
+## 先看清楚重构删除了哪些代码
+
+为了让你在切到 `3.9-learn` 时清楚知道哪些旧代码被删掉了、为什么删掉，我们先逐项对照本次重构：
+
+```mermaid
+flowchart TD
+    CallerComplete["应用调用 models.complete()"] --> ModelsComplete["Models.complete()：一行委托给 stream().result()"]
+    CallerStream["应用调用 models.stream()"] --> ModelsStream["Models.stream()：解析 provider 与鉴权"]
+    ModelsComplete --> ModelsStream
+    ModelsStream --> ProviderStream["Provider.stream()：按 model.api 选择适配器"]
+    ProviderStream --> AdapterStream["ChatApi.stream()：唯一的底层 HTTP 流式实现"]
+```
+
+本次重构在 `3.9-learn` 中已经完成以下删减与对齐：
+
+1. **精简适配器接口与 `Provider`**：
+   - `packages/nano-pi-ai/src/types.ts`：`ChatApi` 删除 `complete()`，只保留 `stream()`。
+   - `packages/nano-pi-ai/src/models.ts`：`Provider` 删除 `complete()`，类型守卫 `isSingleChatApi()` 改为检查 `stream` 方法。
+2. **把 `Models.complete()` 变成薄封装**：
+   - `packages/nano-pi-ai/src/models.ts`：删掉原本在 `complete()` 里重复写的鉴权解析和转发逻辑，直接改为一行：
+     ```ts
+     import type { AssistantMessageStream } from "nano-pi-ai";
+
+     export async function completeFromStream(stream: AssistantMessageStream) {
+     	return stream.result();
+     }
+     ```
+     在 `createModels()` 内部对应的写法就是 `return this.stream(model, context, options).result();`，与官方 `pi-ai` 完全一致。
+3. **删除三个适配器的重复 `complete()` 实现**：
+   - `packages/nano-pi-ai/src/api/openai-completions.ts`：删除 `complete()` 和仅供非流式使用的 `ChatCompletionResponse`。
+   - `packages/nano-pi-ai/src/api/openai-responses.ts`：删除 `complete()` 与辅助函数 `extractTextBlocks()`，`buildPayload()` 固定发送 `stream: true`。
+   - `packages/nano-pi-ai/src/api/ollama-chat.ts`：删除 `complete()`，保留 `stream()`。
+4. **错误处理语义与官方 `pi-ai` 对齐**：
+   - 过去非流式 `complete()` 遇到缺密钥或 HTTP 429/500 会直接 reject（抛出异常）；改为 `stream().result()` 后，所有错误都会收敛成流里的 `error` 事件，最终 resolve 一条 `stopReason: "error"`、带有 `errorMessage` 的 `AssistantMessage`。这也是第 2.4 和 3.8 课库存示例里 `if (reply.stopReason === "error") throw ...` 真正发挥作用的原因。
+5. **既有测试同步迁移到流式响应**：
+   - `complete.test.ts`、`models.test.ts`、`protocols.test.ts` 和 `inventory-tool.test.ts` 已把非流式 JSON 模拟响应换成 SSE / NDJSON 流，并把错误断言更新为检查 `stopReason === "error"`。
+6. **补齐面向 Agent 层的两个最小接口**：
+   - `CompleteOptions` 与 `ModelsCompleteOptions` 增加 `signal?: AbortSignal` 并透传给底层 `fetch()`，请求因取消中止时标记 `stopReason: "aborted"`；同时在 `Models` 上提供与官方同名的薄封装 `streamSimple()`，便于后续第 5 章直接以 `models.streamSimple.bind(models)` 接入 `nano-pi-agent-core`。
+
+> [!NOTE]
+> 重构后，`examples/hello-nano-pi-ai/inventory/tool.ts` 的业务代码一行都不用改——它继续调用 `models.complete()`，只是底层已经自动经由 `openAICompletionsApi().stream().result()` 执行。
+
+## 流式工具调用的协议格式
+
+在 Chat Completions 的 SSE 流中，模型调用工具时并不会等完整 JSON 拼好才发，而是通过 `choices[0].delta.tool_calls` 逐片推送。下面是一次流式调用的典型分片序列：
+
+```json
+{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup_stock","arguments":"{\"sku\":"}}]}}]}
+{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"KB-75\"}"}}]}}]}
+{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"lookup_stock","arguments":"{\"sku\":\"MOUSE-02\"}"}}]},"finish_reason":"tool_calls"}]}
+```
+
+注意三个关键细节：
+
+- **按 `index` 关联同一个工具调用**：首个分片带 `index`、`id`、`function.name` 和开头的一段 `arguments`；后续分片可能只带 `index` 和下一截 `function.arguments` 字符串。同一轮并发调用多个工具时，用 `index: 0`、`index: 1` 区分。
+- **参数必须等全部碎片收齐再 `JSON.parse()`**：中途收到的 `arguments` 只是不完整的 JSON 片段，只能先按 `index` 拼成原始字符串 `rawArgs`，等 SSE 流结束后再解析为对象并校验。
+- **可能先输出文字再调用工具**：如果模型先推了几段 `delta.content`，接着又推 `delta.tool_calls`，适配器需要先结束前面的文本块（发出 `text_end`），再按新的 `contentIndex` 往 `partial.content` 追加 `ToolCall` 块。
+
+## 新增三段 `toolcall_*` 事件
+
+和文本块的 `text_start` → `text_delta` → `text_end` 对称，`packages/nano-pi-ai/src/types.ts` 在 `AssistantMessageEvent` 中加入了工具调用的三段事件：
+
+```ts
+import type { AssistantMessage, ToolCall } from "nano-pi-ai";
+
+export type ToolCallStreamEvent =
+	| { type: "toolcall_start"; contentIndex: number; partial: AssistantMessage }
+	| {
+			type: "toolcall_delta";
+			contentIndex: number;
+			delta: string;
+			partial: AssistantMessage;
+	  }
+	| {
+			type: "toolcall_end";
+			contentIndex: number;
+			toolCall: ToolCall;
+			partial: AssistantMessage;
+	  };
+```
+
+- `toolcall_start`：首次见到某个 `index` 时发出，同时在 `partial.content` 占位一个 `ToolCall` 块。
+- `toolcall_delta`：每收到一段非空 `function.arguments` 碎片时发出，供界面实时展示参数生成进度。
+- `toolcall_end`：流结束、`JSON.parse(rawArgs)` 校验通过并写回 `block.arguments` 后发出，携带最终完整的 `toolCall`。如果解析失败或结果不是普通 JSON 对象，抛出错误交给外层 `catch` 收敛为 `error` 事件。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/3.9 3.9-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-ai/stream/stream-tools.test.ts` 和 `examples/hello-nano-pi-ai/inventory/tool.test.ts` 中启用所有 `it.skip` 测试，先运行 `pnpm test:run` 确认失败，再补全 `packages/nano-pi-ai/src/api/openai-completions.ts` 中的三处 TODO：
+>
+> 1. **发送 `tools`**：当 `context.tools` 非空时，把 `convertTools(context.tools)` 放进请求体 `body.tools`，并删除 `convertTools` 上方的临时 `biome-ignore`。
+> 2. **增量累积 `delta.tool_calls`**：用 `Map<number, { contentIndex: number; block: ToolCall; rawArgs: string }>` 按 `call.index ?? 0` 跟踪每个工具调用；遇到 `delta.tool_calls` 时先关闭尚未结束的文本块（发出 `text_end`）；首次见到某个 `index` 时追加 `ToolCall` 块并发出 `toolcall_start`，后续分片补齐 `id`/`name` 并累加 `rawArgs` 发出 `toolcall_delta`。
+> 3. **收尾解析并推送 `toolcall_end`**：SSE 循环结束后，遍历所有工具调用条目，校验 `id` 和 `name` 非空，用 `JSON.parse(rawArgs || "{}")` 解析并确认为非空、非数组对象，写入 `block.arguments` 后推送 `toolcall_end`，并删除顶部 `ToolCall` 导入的临时 `biome-ignore`。
+> 4. **顺手补齐 Ollama 流式工具调用**：按同样思路完成 `packages/nano-pi-ai/src/api/ollama-chat.ts` 中的 TODO（Ollama 原生 `/api/chat` 的三处协议差异已在文件注释里标明），并启用 `stream-tools.test.ts` 中的 Ollama 测试。
+>
+> 完成后运行检查与全部离线测试；配好 `.env` 后运行 `pnpm dev`，验证库存查询已经通过统一流式内核跑通：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="3.9-stream-tools" tag="3.9-solution" />

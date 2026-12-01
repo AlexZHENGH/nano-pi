@@ -89,10 +89,11 @@ export type UserMessage = {
  * - `"stop"`：正常说完；
  * - `"length"`：达到输出长度上限被截断；
  * - `"toolUse"`：模型请求调用工具；
- * - `"error"`：请求或流式读取过程中发生错误。
- * 与官方 pi-ai 的差异：官方还包含 `"aborted"`（用户主动取消）和 `"deferred"`（异步批处理）。
+ * - `"error"`：请求或流式读取过程中发生错误；
+ * - `"aborted"`：调用方通过 `AbortSignal` 主动取消本次请求。
+ * 与官方 pi-ai 的差异：官方还包含 `"deferred"`（异步批处理）。
  */
-export type StopReason = "stop" | "length" | "toolUse" | "error";
+export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
 
 /**
  * 模型返回的完整助手消息，附带产生它的模型与协议元信息。
@@ -161,19 +162,21 @@ export type FetchFunction = typeof globalThis.fetch;
 /**
  * 单次模型调用的选项。
  * `apiKey` 为可选，因为本机 Ollama 等免密钥服务不需要它；需要密钥的适配器会自行校验。
- * 与官方 pi-ai 的差异：官方的 `ProviderRequestOptions` / `StreamOptions` 还包含取消信号（signal）、超时、重试、
+ * `signal` 用于透传 `AbortSignal`，支持上层 Agent 在运行中途取消底层 HTTP 请求。
+ * 与官方 pi-ai 的差异：官方的 `ProviderRequestOptions` / `StreamOptions` 还包含超时、重试、
  * 自定义请求头（headers）和采样参数（temperature / maxTokens）等。
  */
 export type CompleteOptions = {
 	apiKey?: string;
 	fetch?: FetchFunction;
+	signal?: AbortSignal;
 };
 
 /**
  * 流式回复过程中按顺序发出的事件辨别联合（以 `type` 字段区分事件种类）。
- * 类型拆解：`Exclude<StopReason, "error">` 表示从 `StopReason` 联合中剔除 `"error"`，
- * 展开结果为 `"stop" | "length" | "toolUse"`——保证 `done` 事件只表示正常结束，错误一律走 `error` 事件。
- * 与官方 pi-ai 的差异：官方还包含工具调用增量（`toolcall_*`）事件，会在后续工具调用课补齐。
+ * 类型拆解：`Exclude<StopReason, "error" | "aborted">` 表示从 `StopReason` 联合中剔除失败与取消分支，
+ * 展开结果为 `"stop" | "length" | "toolUse"`——保证 `done` 事件只表示正常结束，错误与取消一律走 `error` 事件。
+ * 包含思考（`thinking_*`）、文本（`text_*`）与工具调用（`toolcall_*`）三类完整生命周期事件。
  */
 export type AssistantMessageEvent =
 	| { type: "start"; partial: AssistantMessage }
@@ -203,12 +206,25 @@ export type AssistantMessageEvent =
 			content: string;
 			partial: AssistantMessage;
 	  }
+	| { type: "toolcall_start"; contentIndex: number; partial: AssistantMessage }
+	| {
+			type: "toolcall_delta";
+			contentIndex: number;
+			delta: string;
+			partial: AssistantMessage;
+	  }
+	| {
+			type: "toolcall_end";
+			contentIndex: number;
+			toolCall: ToolCall;
+			partial: AssistantMessage;
+	  }
 	| {
 			type: "done";
-			reason: Exclude<StopReason, "error">;
+			reason: Exclude<StopReason, "error" | "aborted">;
 			message: AssistantMessage;
 	  }
-	| { type: "error"; reason: "error"; error: AssistantMessage };
+	| { type: "error"; reason: "error" | "aborted"; error: AssistantMessage };
 
 /**
  * 面向调用方的只读事件流接口：支持 `for await...of` 逐条读取事件，并用 `result()` 获取最终完整消息。
@@ -222,13 +238,12 @@ export type AssistantMessageStream = AsyncIterable<AssistantMessageEvent> & {
 };
 
 /**
- * 对话协议适配器接口，负责把库内统一的 `Context` / `AssistantMessage` 与具体服务的 HTTP 协议互转。
- * 与官方 pi-ai 的差异：官方将这一层命名为 `ProviderStreams`，底层只提供流式 `stream()` / `streamSimple()`
- * （非流式 `complete()` 由上层包在 `stream().result()` 上）；这里同时保留 `complete()` 和 `stream()`，
- * 方便前期先独立学习非流式请求，再平滑过渡到流式解析。
+ * 对话协议适配器接口，负责把库内统一的 `Context` 转成具体服务的流式 HTTP 请求，并把增量分片还原为标准事件流。
+ * 与官方 pi-ai 对齐：底层协议层只维护一套 `stream()` 实现，非流式 `complete()` 由上层 `Models` 统一封装在 `stream().result()` 之上，
+ * 避免每个协议适配器重复维护两套几乎相同的请求与解析逻辑。
+ * 与官方 pi-ai 的差异：官方将这一层命名为 `ProviderStreams`，并额外提供带简化推理参数的 `streamSimple()`。
  */
 export type ChatApi = {
-	complete(model: Model, context: Context, options: CompleteOptions): Promise<AssistantMessage>;
 	stream(model: Model, context: Context, options: CompleteOptions): AssistantMessageStream;
 };
 

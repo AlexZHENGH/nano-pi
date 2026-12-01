@@ -6,6 +6,11 @@ import type {
 	Context,
 	Model,
 	StopReason,
+	TextContent,
+	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
+	Tool,
+	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
+	ToolCall,
 } from "../types.ts";
 import {
 	createAssistantMessageEventStream,
@@ -14,18 +19,32 @@ import {
 import { parseNDJSON } from "../utils/stream-parse.ts";
 import { contentText } from "../utils/text.ts";
 
-/** Ollama 原生 `/api/chat` 请求体 `messages` 数组中的单条消息。 */
-type OllamaChatMessage = {
-	role: "system" | "user" | "assistant";
-	content: string;
+/** Ollama 原生 `/api/chat` 中的单个工具调用对象（`function.arguments` 直接是 JSON 对象而非字符串）。 */
+type OllamaToolCall = {
+	id?: string;
+	function?: {
+		name?: string;
+		arguments?: Record<string, unknown>;
+	};
 };
 
+/** Ollama 原生 `/api/chat` 请求体 `messages` 数组中的单条消息。 */
+type OllamaChatMessage =
+	| { role: "system"; content: string }
+	| { role: "user"; content: string }
+	| { role: "assistant"; content: string; tool_calls?: OllamaToolCall[] }
+	| { role: "tool"; tool_name: string; content: string };
+
 /**
- * Ollama `/api/chat` 非流式回复或 NDJSON 单行分片中本适配器关心的最小字段子集。
+ * Ollama `/api/chat` NDJSON 单行分片中本适配器关心的最小字段子集。
  * 流式模式下每行附带 `done: false`，最后一行以 `done: true` 和 `done_reason` 标明结束。
  */
 type OllamaChatResponse = {
-	message?: { content?: string | null; thinking?: string | null };
+	message?: {
+		content?: string | null;
+		thinking?: string | null;
+		tool_calls?: OllamaToolCall[];
+	};
 	done?: boolean;
 	done_reason?: string | null;
 };
@@ -42,12 +61,15 @@ function convertMessages(context: Context): OllamaChatMessage[] {
 			continue;
 		}
 		if (message.role === "assistant") {
+			// Ollama 原生协议中 tool_calls[].function.arguments 直接传对象，无需 JSON.stringify()。
+			// TODO: 若 assistant 消息包含 ToolCall 块，附带 tool_calls 数组
 			messages.push({
 				role: "assistant",
 				content: contentText(message.content),
 			});
 		}
-		// 本适配器暂未实现工具结果协议转换，跳过 toolResult 消息。
+		// Ollama 原生协议用 role: "tool" 与 tool_name 回传工具执行结果。
+		// TODO: 把 ToolResultMessage 转换为 { role: "tool", tool_name: message.toolName, content: contentText(message.content) }
 	}
 	return messages;
 }
@@ -60,67 +82,13 @@ function mapStopReason(reason: string | null | undefined): StopReason {
 
 /**
  * 创建 Ollama 原生 Chat 协议的适配器。
+ * 与官方 pi-ai 对齐：底层只实现流式 `stream()`，非流式调用由 `Models.complete()` 封装在 `stream().result()` 上。
  * 与官方 pi-ai 的差异：官方通常通过 OpenAI 兼容层接入 Ollama；这里专门实现原生的 `/api/chat`，
  * 用来演示免密钥本地服务和 NDJSON 流式解析。
- * @returns 按 `/api/chat` 协议收发消息的适配器，本机默认无需 API 密钥。
+ * @returns 按 `/api/chat` 协议收发流式消息的适配器，本机默认无需 API 密钥。
  */
 export function ollamaChatApi(): ChatApi {
 	return {
-		async complete(
-			model: Model,
-			context: Context,
-			options: CompleteOptions,
-		): Promise<AssistantMessage> {
-			// 1. 组装请求头：本机 Ollama 默认免密钥，仅在显式提供 apiKey 时才附带 Authorization 头。
-			const fetchFn = options.fetch ?? globalThis.fetch;
-			const baseUrl = model.baseUrl.replace(/\/$/, "");
-			const headers: Record<string, string> = {
-				"Content-Type": "application/json",
-			};
-			if (options.apiKey) {
-				headers.Authorization = `Bearer ${options.apiKey}`;
-			}
-
-			// 2. 发送非流式 POST /api/chat 并检查 HTTP 状态码。
-			const response = await fetchFn(`${baseUrl}/api/chat`, {
-				method: "POST",
-				headers,
-				body: JSON.stringify({
-					model: model.id,
-					messages: convertMessages(context),
-					stream: false,
-				}),
-			});
-
-			if (!response.ok) {
-				throw new Error(`Ollama Chat 请求失败（HTTP ${response.status}）。`);
-			}
-
-			// 3. 解析顶层 message.content（不经过 choices 数组）并封装成统一 AssistantMessage。
-			const body: OllamaChatResponse = await response.json();
-			const text = body.message?.content;
-			if (typeof text !== "string") {
-				throw new Error("Ollama Chat 的回复中没有文本。");
-			}
-
-			// 推理模型返回非空 message.thinking 时，先收集为思考内容块。
-			const content: AssistantMessage["content"] = [];
-			if (typeof body.message?.thinking === "string" && body.message.thinking.length > 0) {
-				content.push({ type: "thinking", thinking: body.message.thinking });
-			}
-			content.push({ type: "text", text });
-
-			return {
-				role: "assistant",
-				content,
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				stopReason: mapStopReason(body.done_reason),
-				timestamp: Date.now(),
-			};
-		},
-
 		stream(model: Model, context: Context, options: CompleteOptions): AssistantMessageStream {
 			const stream = createAssistantMessageEventStream();
 
@@ -137,14 +105,17 @@ export function ollamaChatApi(): ChatApi {
 						headers.Authorization = `Bearer ${options.apiKey}`;
 					}
 
+					// TODO: 当 context.tools 非空时，把工具列表转换为 { type: "function", function: { name, description, parameters } } 放进请求体 body.tools
+					const body: Record<string, unknown> = {
+						model: model.id,
+						messages: convertMessages(context),
+						stream: true,
+					};
 					const response = await fetchFn(`${baseUrl}/api/chat`, {
 						method: "POST",
 						headers,
-						body: JSON.stringify({
-							model: model.id,
-							messages: convertMessages(context),
-							stream: true,
-						}),
+						body: JSON.stringify(body),
+						signal: options.signal,
 					});
 
 					if (!response.ok) {
@@ -169,8 +140,9 @@ export function ollamaChatApi(): ChatApi {
 					let thinkingIndex: number | undefined;
 					let thinkingOpen = false;
 					let fullThinking = "";
-					let textIndex: number | undefined;
-					let fullText = "";
+					let textBlock: TextContent | undefined;
+					let textIndex = 0;
+					let textClosed = false;
 
 					const closeThinking = () => {
 						if (thinkingOpen && thinkingIndex !== undefined) {
@@ -184,7 +156,7 @@ export function ollamaChatApi(): ChatApi {
 						}
 					};
 
-					// 3. 逐行解析 NDJSON 分片：依次处理思考增量与正文增量，遇到 done: true 记录停止原因。
+					// 3. 逐行解析 NDJSON 分片：依次处理思考增量、正文增量与 tool_calls，遇到 done: true 记录停止原因。
 					for await (const raw of parseNDJSON(response.body)) {
 						const chunk = raw as OllamaChatResponse;
 						const thinkingDelta = chunk.message?.thinking;
@@ -207,13 +179,13 @@ export function ollamaChatApi(): ChatApi {
 						const delta = chunk.message?.content;
 						if (typeof delta === "string" && delta.length > 0) {
 							closeThinking();
-							if (textIndex === undefined) {
+							if (!textBlock) {
+								textBlock = { type: "text", text: "" };
 								textIndex = partial.content.length;
-								partial.content.push({ type: "text", text: "" });
+								partial.content.push(textBlock);
 								stream.push({ type: "text_start", contentIndex: textIndex, partial });
 							}
-							fullText += delta;
-							partial.content[textIndex] = { type: "text", text: fullText };
+							textBlock.text += delta;
 							stream.push({
 								type: "text_delta",
 								contentIndex: textIndex,
@@ -221,6 +193,11 @@ export function ollamaChatApi(): ChatApi {
 								partial,
 							});
 						}
+						// 注意 Ollama 原生 /api/chat 的三处协议差异：
+						// 1. function.arguments 直接是 JSON 对象（无需 JSON.parse）；
+						// 2. call.id 可能缺失，缺失时用 `ollama_call_${index}` 兜底；
+						// 3. done_reason 通常仍为 "stop"，若本轮收到工具调用需把 partial.stopReason 设为 "toolUse"。
+						// TODO: 处理 chunk.message?.tool_calls（先关闭未结束的文本块，再依次推送 toolcall_start / toolcall_delta / toolcall_end）
 						if (chunk.done) {
 							partial.stopReason = mapStopReason(chunk.done_reason);
 						}
@@ -228,22 +205,27 @@ export function ollamaChatApi(): ChatApi {
 
 					// 4. 所有分片消费完毕后关闭思考块与文本块，推送 done 事件并结束流。
 					closeThinking();
-					if (textIndex !== undefined) {
+					if (textBlock && !textClosed) {
+						textClosed = true;
 						stream.push({
 							type: "text_end",
 							contentIndex: textIndex,
-							content: fullText,
+							content: textBlock.text,
 							partial,
 						});
 					}
 
-					const reason = partial.stopReason === "error" ? "stop" : partial.stopReason;
+					const reason =
+						partial.stopReason === "error" || partial.stopReason === "aborted"
+							? "stop"
+							: partial.stopReason;
 					stream.push({ type: "done", reason, message: partial });
 					stream.end();
 				} catch (error) {
 					// 异常收敛为 error 事件，确保流和 result() 都能正常收尾。
-					const errorMessage = createErrorAssistantMessage(model, error);
-					stream.push({ type: "error", reason: "error", error: errorMessage });
+					const reason = options.signal?.aborted ? "aborted" : "error";
+					const errorMessage = createErrorAssistantMessage(model, error, reason);
+					stream.push({ type: "error", reason, error: errorMessage });
 					stream.end();
 				}
 			})();

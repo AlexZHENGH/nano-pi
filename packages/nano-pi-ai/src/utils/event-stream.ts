@@ -159,10 +159,14 @@ export function createAssistantMessageEventStream(): AssistantMessageEventStream
 }
 
 /**
- * 构造一条带错误原因的助手消息，供流式 `error` 事件与 `result()` 共用。
- * 让调用方无需 try/catch 整个流，也能从 `reply.stopReason === "error"` 和 `reply.errorMessage` 统一获知失败原因。
+ * 构造一条带错误或取消原因的助手消息，供流式 `error` 事件与 `result()` 共用。
+ * 让调用方无需 try/catch 整个流，也能从 `reply.stopReason`（`"error"` 或 `"aborted"`）与 `reply.errorMessage` 统一获知终止原因。
  */
-export function createErrorAssistantMessage(model: Model, error: unknown): AssistantMessage {
+export function createErrorAssistantMessage(
+	model: Model,
+	error: unknown,
+	stopReason: "error" | "aborted" = "error",
+): AssistantMessage {
 	const errorMessage = error instanceof Error ? error.message : String(error);
 	return {
 		role: "assistant",
@@ -170,7 +174,7 @@ export function createErrorAssistantMessage(model: Model, error: unknown): Assis
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
-		stopReason: "error",
+		stopReason,
 		errorMessage,
 		timestamp: Date.now(),
 	};

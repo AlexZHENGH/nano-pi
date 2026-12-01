@@ -6,7 +6,9 @@ import type {
 	Context,
 	Model,
 	StopReason,
+	TextContent,
 	Tool,
+	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	ToolCall,
 } from "../types.ts";
 import {
@@ -37,27 +39,15 @@ type ChatCompletionMessage =
 	  }
 	| { role: "tool"; tool_call_id: string; content: string };
 
-/**
- * Chat Completions 非流式回复中本适配器关心的最小字段子集。
- * 按“宽进严出”原则，只声明需要读取的字段，忽略上游可能附带的额外字段。
- */
-type ChatCompletionResponse = {
-	choices?: {
-		message?: {
-			content?: string | null;
-			reasoning_content?: string | null;
-			reasoning?: string | null;
-			tool_calls?: {
-				id?: string;
-				type?: string;
-				function?: {
-					name?: string;
-					arguments?: string;
-				};
-			}[];
-		};
-		finish_reason?: string | null;
-	}[];
+/** Chat Completions SSE 分片中 `delta.tool_calls` 数组的单条增量。 */
+type ChatCompletionToolCallDelta = {
+	index?: number;
+	id?: string;
+	type?: string;
+	function?: {
+		name?: string;
+		arguments?: string;
+	};
 };
 
 /** Chat Completions SSE 单个分片中本适配器关心的最小字段子集。 */
@@ -67,6 +57,7 @@ type ChatCompletionChunk = {
 			content?: string | null;
 			reasoning_content?: string | null;
 			reasoning?: string | null;
+			tool_calls?: ChatCompletionToolCallDelta[];
 		};
 		finish_reason?: string | null;
 	}[];
@@ -83,6 +74,7 @@ type ChatCompletionTool = {
 };
 
 /** 把库内 `Tool[]` 转换成 Chat Completions 请求体所需的 `tools` 数组。 */
+// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 function convertTools(tools: Tool[]): ChatCompletionTool[] {
 	return tools.map((tool) => ({
 		type: "function",
@@ -157,125 +149,40 @@ function mapStopReason(reason: string | null | undefined): StopReason {
 
 /**
  * 创建兼容 OpenAI Chat Completions 协议的适配器。
- * 与官方 pi-ai 的差异：官方通过 OpenAI SDK 处理兼容选项（compat）、推理字段与工具调用；
+ * 与官方 pi-ai 对齐：底层只维护一套流式 `stream()` 实现，非流式调用由 `Models.complete()` 封装在 `stream().result()` 上。
+ * 与官方 pi-ai 的差异：官方通过 OpenAI SDK 处理兼容选项（compat）与推理字段；
  * 这里直接基于标准 `fetch()` 与 `parseSSE()` 手写核心协议转换，便于理解底层 HTTP 交互。
- * @returns 按 `/chat/completions` 协议收发消息的适配器。
+ * @returns 按 `/chat/completions` 协议收发流式消息的适配器。
  */
 export function openAICompletionsApi(): ChatApi {
 	return {
-		async complete(
-			model: Model,
-			context: Context,
-			options: CompleteOptions,
-		): Promise<AssistantMessage> {
-			// 1. 校验密钥并向 /chat/completions 发起非流式 POST 请求；如果 context.tools 非空，还要转换成协议要求的 tools 字段。
-			if (!options.apiKey) {
-				throw new Error("Chat Completions 请求需要提供 apiKey。");
-			}
-			const fetchFn = options.fetch ?? globalThis.fetch;
-			const messages = convertMessages(context);
-			const baseUrl = model.baseUrl.replace(/\/$/, "");
-			const body: Record<string, unknown> = {
-				model: model.id,
-				messages,
-				stream: false,
-			};
-			if (context.tools && context.tools.length > 0) {
-				body.tools = convertTools(context.tools);
-			}
-			const response = await fetchFn(`${baseUrl}/chat/completions`, {
-				method: "POST",
-				headers: {
-					Authorization: `Bearer ${options.apiKey}`,
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify(body),
-			});
-
-			// 2. 先检查 response.ok：HTTP 429/500 等错误响应可能没有 JSON 正文，先向调用方报告状态码。
-			if (!response.ok) {
-				throw new Error(`Chat Completions 请求失败（HTTP ${response.status}）。`);
-			}
-
-			// 3. 解析 JSON：模型可能只返回文本、只返回 tool_calls，或同时返回两者。
-			const completion: ChatCompletionResponse = await response.json();
-			const choice = completion?.choices?.[0];
-			const message = choice?.message;
-			const content: AssistantMessage["content"] = [];
-			// 推理模型可能通过 reasoning_content 或 reasoning 返回思考过程，按出现顺序放在文本之前。
-			const thinking =
-				typeof message?.reasoning_content === "string"
-					? message.reasoning_content
-					: typeof message?.reasoning === "string"
-						? message.reasoning
-						: undefined;
-			if (thinking) {
-				content.push({ type: "thinking", thinking });
-			}
-			const text = message?.content;
-			if (typeof text === "string" && text.length > 0) {
-				content.push({ type: "text", text });
-			}
-			for (const call of message?.tool_calls ?? []) {
-				if (!call.id || !call.function?.name) {
-					throw new Error("Chat Completions 返回了不完整的工具调用。");
-				}
-				const rawArgs = call.function.arguments ?? "{}";
-				let parsed: unknown;
-				try {
-					parsed = JSON.parse(rawArgs);
-				} catch {
-					throw new Error(`工具 "${call.function.name}" 的参数不是合法 JSON：${rawArgs}`);
-				}
-				if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-					throw new Error(`工具 "${call.function.name}" 的参数必须是 JSON 对象。`);
-				}
-				content.push({
-					type: "toolCall",
-					id: call.id,
-					name: call.function.name,
-					arguments: parsed as Record<string, unknown>,
-				});
-			}
-			if (content.length === 0) {
-				throw new Error("Chat Completions 的回复中没有文本或工具调用。");
-			}
-
-			return {
-				role: "assistant",
-				content,
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				stopReason: mapStopReason(choice?.finish_reason),
-				timestamp: Date.now(),
-			};
-		},
-
 		stream(model: Model, context: Context, options: CompleteOptions): AssistantMessageStream {
 			const stream = createAssistantMessageEventStream();
 
 			// 同步返回 stream 给调用方，在后台异步发起 stream: true 请求并推送标准事件。
 			void (async () => {
 				try {
-					// 1. 校验密钥并建立 SSE 连接。
+					// 1. 校验密钥并建立 SSE 连接；若 context.tools 非空，还要在请求体里附带转换后的 tools。
 					if (!options.apiKey) {
 						throw new Error("Chat Completions 请求需要提供 apiKey。");
 					}
 
 					const fetchFn = options.fetch ?? globalThis.fetch;
 					const baseUrl = model.baseUrl.replace(/\/$/, "");
+					// TODO: 当 context.tools 非空时，把 convertTools(context.tools) 放进请求体 body.tools
+					const body: Record<string, unknown> = {
+						model: model.id,
+						messages: convertMessages(context),
+						stream: true,
+					};
 					const response = await fetchFn(`${baseUrl}/chat/completions`, {
 						method: "POST",
 						headers: {
 							Authorization: `Bearer ${options.apiKey}`,
 							"Content-Type": "application/json",
 						},
-						body: JSON.stringify({
-							model: model.id,
-							messages: convertMessages(context),
-							stream: true,
-						}),
+						body: JSON.stringify(body),
+						signal: options.signal,
 					});
 
 					if (!response.ok) {
@@ -300,8 +207,9 @@ export function openAICompletionsApi(): ChatApi {
 					let thinkingIndex: number | undefined;
 					let thinkingOpen = false;
 					let fullThinking = "";
-					let textIndex: number | undefined;
-					let fullText = "";
+					let textBlock: TextContent | undefined;
+					let textIndex = 0;
+					let textClosed = false;
 
 					const closeThinking = () => {
 						if (thinkingOpen && thinkingIndex !== undefined) {
@@ -315,7 +223,7 @@ export function openAICompletionsApi(): ChatApi {
 						}
 					};
 
-					// 3. 逐条解析 SSE 分片：依次处理思考增量与正文增量并实时更新 partial。
+					// 3. 逐条解析 SSE 分片：处理思考增量、文本增量（delta.content）和工具调用增量（delta.tool_calls）。
 					for await (const data of parseSSE(response.body)) {
 						const chunk = JSON.parse(data) as ChatCompletionChunk;
 						const choice = chunk.choices?.[0];
@@ -344,13 +252,13 @@ export function openAICompletionsApi(): ChatApi {
 						const delta = choice?.delta?.content;
 						if (typeof delta === "string" && delta.length > 0) {
 							closeThinking();
-							if (textIndex === undefined) {
+							if (!textBlock) {
+								textBlock = { type: "text", text: "" };
 								textIndex = partial.content.length;
-								partial.content.push({ type: "text", text: "" });
+								partial.content.push(textBlock);
 								stream.push({ type: "text_start", contentIndex: textIndex, partial });
 							}
-							fullText += delta;
-							partial.content[textIndex] = { type: "text", text: fullText };
+							textBlock.text += delta;
 							stream.push({
 								type: "text_delta",
 								contentIndex: textIndex,
@@ -358,29 +266,40 @@ export function openAICompletionsApi(): ChatApi {
 								partial,
 							});
 						}
+
+						// 当分片包含 delta.tool_calls 时：先关闭尚未结束的文本块，再按 call.index 累积 id、name 和 arguments 碎片，
+						// 首次见到该 index 时推送 toolcall_start，收到 arguments 碎片时推送 toolcall_delta。
+						// TODO: 实现 delta.tool_calls 的按 index 增量累积与 toolcall_start / toolcall_delta 推送
+
 						if (choice?.finish_reason) {
 							partial.stopReason = mapStopReason(choice.finish_reason);
 						}
 					}
 
-					// 4. 所有分片消费完毕后关闭思考块与文本块，推送 done 事件并结束流。
+					// 4. 所有分片消费完毕后关闭思考块与未结束的文本块；把每个工具调用累积的 arguments JSON 解析成对象并推送 toolcall_end。
 					closeThinking();
-					if (textIndex !== undefined) {
+					if (textBlock && !textClosed) {
+						textClosed = true;
 						stream.push({
 							type: "text_end",
 							contentIndex: textIndex,
-							content: fullText,
+							content: textBlock.text,
 							partial,
 						});
 					}
+					// TODO: 校验每个流式工具调用的 id / name，JSON.parse() 解析参数对象写入 block.arguments，并推送 toolcall_end
 
-					const reason = partial.stopReason === "error" ? "stop" : partial.stopReason;
+					const reason =
+						partial.stopReason === "error" || partial.stopReason === "aborted"
+							? "stop"
+							: partial.stopReason;
 					stream.push({ type: "done", reason, message: partial });
 					stream.end();
 				} catch (error) {
 					// 流式异常不直接抛向未捕获的后台任务，而是收敛成 error 事件通知消费方。
-					const errorMessage = createErrorAssistantMessage(model, error);
-					stream.push({ type: "error", reason: "error", error: errorMessage });
+					const reason = options.signal?.aborted ? "aborted" : "error";
+					const errorMessage = createErrorAssistantMessage(model, error, reason);
+					stream.push({ type: "error", reason, error: errorMessage });
 					stream.end();
 				}
 			})();
