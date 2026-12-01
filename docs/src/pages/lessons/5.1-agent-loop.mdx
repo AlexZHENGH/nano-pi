@@ -1,0 +1,80 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "5.1 实现无状态 agentLoop() 与事件流"
+description: "定义 AgentMessage（含声明合并）、AgentEvent 与 StreamFn，基于 nano-pi-ai 的 EventStream 实现单轮无状态 agentLoop()。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在写有状态的 `Agent` 类之前，我们先搭建它底层的无状态引擎 `agentLoop()`。这样做有两个好处：
+
+1. **输入输出纯化**：给定一份 `prompts`、一份上下文快照 `context` 和配置 `config`，循环只负责按顺序产出 `AgentEvent`，绝不原地修改外部的 `context.messages`。
+2. **便于独立测试**：不需要启动完整的状态机，只要注入一个离线 `streamFn`，就能直接断言消息转换管线、流式事件转发和终结结果。
+
+底层 `nano-pi-ai` 在第 3.9 课收尾时已经准备好了 `models.streamSimple()` 与 `signal?: AbortSignal` 透传，因此本课可以直接以与官方第 4 章一致的 `models.streamSimple.bind(models)` 对接 `StreamFn`，无需再改动 `packages/nano-pi-ai/`。
+
+## 用 TypeScript 声明合并扩展 `AgentMessage`
+
+回顾第 4.1 课的消息流：应用层往往需要在会话历史里穿插自定义消息（例如界面提示横幅、压缩摘要），再由 `convertToLlm()` 过滤后发给模型。`packages/nano-pi-agent-core/src/types.ts` 采用了与官方一致的**接口声明合并（Declaration Merging）**：
+
+```ts
+import type { Message } from "nano-pi-ai";
+
+// biome-ignore lint/suspicious/noEmptyInterface: 留空供调用方通过声明合并扩展自定义消息类型
+export interface CustomAgentMessages {}
+
+export type AgentMessage =
+	| Message
+	| CustomAgentMessages[keyof CustomAgentMessages];
+```
+
+这里有两个关键的 TypeScript 概念：
+
+- **为什么用 `interface` 而不是 `type`**：`type` 别名无法重复声明，而 `interface` 允许调用方在自己的业务文件里通过 `declare module "nano-pi-agent-core"` 往 `CustomAgentMessages` 追加属性，无需改动库源码。
+- **空接口上的索引访问如何展开**：没有任何扩展声明时，`keyof CustomAgentMessages` 的结果是 `never`，`CustomAgentMessages[never]` 仍是 `never`，`Message | never` 会自动化简为 `Message`；一旦上层追加了 `notice: { role: "notice"; text: string }`，`AgentMessage` 就会自动并入该类型。
+
+## 单轮 `agentLoop()` 的事件转发流程
+
+`agentLoop()` 直接复用 `nano-pi-ai` 导出的通用 `EventStream<AgentEvent, AgentMessage[]>`：终结条件是 `event.type === "agent_end"`，`stream.result()` 返回的汇总结果则是 `event.messages`（本次运行新增的消息数组）。
+
+```mermaid
+flowchart TD
+    Start["agentLoop(prompts, context, config, signal, streamFn)"] --> Copy["复制 context.messages，初始化 newMessages = [...prompts]"]
+    Copy --> EmitStart["发出 agent_start、turn_start 与 prompts 的 message_start / message_end"]
+    EmitStart --> Transform["可选执行 config.transformContext(messages, signal)"]
+    Transform --> Convert["执行 config.convertToLlm(messages) 生成标准 Context"]
+    Convert --> Call["调用 streamFn(model, llmContext, { signal })"]
+    Call --> Iterate["遍历 AssistantMessageEvent"]
+    Iterate -- "start" --> MsgStart["推送 message_start（partial）"]
+    Iterate -- "text_* / toolcall_*" --> MsgUpdate["推送 message_update（partial + 原事件）"]
+    Iterate -- "done / error" --> MsgEnd["写入 finalMessage 并推送 message_end"]
+    MsgEnd --> End["推送 turn_end 与 agent_end，调用 stream.end(newMessages)"]
+```
+
+在 `packages/nano-pi-agent-core/src/agent-loop.ts` 中，同步返回 `stream` 与后台启动 `void runSingleTurnLoop(...)` 的骨架已经写好，你需要补全 `runSingleTurnLoop()` 的四个步骤。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/5.1 5.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-agent-core/loop/loop.test.ts` 中启用前两条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `packages/nano-pi-agent-core/src/agent-loop.ts` 补全 `runSingleTurnLoop()` 中的四处 `TODO`：
+>
+> 1. 复制 `context.messages` 避免修改原数组，初始化 `newMessages = [...prompts]`；依次推送 `agent_start`、`turn_start`，并为 `prompts` 中的每条消息推送 `message_start` / `message_end` 且追加到 `currentContext.messages`。
+> 2. 若 `config.transformContext` 存在，先 `await config.transformContext(messages, signal)`；再调用 `await config.convertToLlm(messages)` 组装发给模型的 `Context`。
+> 3. 调用 `await streamFn(config.model, llmContext, { signal })` 并用 `for await` 消费每条底层事件：
+>    - `start` → 推送 `message_start`（`message: event.partial`）；
+>    - `text_start` / `text_delta` / `text_end` / `toolcall_start` / `toolcall_delta` / `toolcall_end` → 推送 `message_update`（`message: event.partial, assistantMessageEvent: event`）；
+>    - `done` / `error` → 取出最终消息写入 `currentContext.messages` 与 `newMessages`，推送 `message_end`。
+> 4. 依次推送 `turn_end`（`toolResults: []`）和 `agent_end`（`messages: newMessages`），最后调用 `stream.end(newMessages)`。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查与测试；配置好 `.env` 后运行 `pnpm dev`，观察自写 `agentLoop()` 经由 `models.streamSimple` 流式输出回复并打印事件序列：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="5.1-agent-loop" tag="5.1-solution" />
