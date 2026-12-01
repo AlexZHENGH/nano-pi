@@ -8,7 +8,6 @@ import type {
 	StopReason,
 	TextContent,
 	Tool,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	ToolCall,
 } from "../types.ts";
 import {
@@ -74,7 +73,6 @@ type ChatCompletionTool = {
 };
 
 /** 把库内 `Tool[]` 转换成 Chat Completions 请求体所需的 `tools` 数组。 */
-// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 function convertTools(tools: Tool[]): ChatCompletionTool[] {
 	return tools.map((tool) => ({
 		type: "function",
@@ -169,12 +167,14 @@ export function openAICompletionsApi(): ChatApi {
 
 					const fetchFn = options.fetch ?? globalThis.fetch;
 					const baseUrl = model.baseUrl.replace(/\/$/, "");
-					// TODO: 当 context.tools 非空时，把 convertTools(context.tools) 放进请求体 body.tools
 					const body: Record<string, unknown> = {
 						model: model.id,
 						messages: convertMessages(context),
 						stream: true,
 					};
+					if (context.tools && context.tools.length > 0) {
+						body.tools = convertTools(context.tools);
+					}
 					const response = await fetchFn(`${baseUrl}/chat/completions`, {
 						method: "POST",
 						headers: {
@@ -210,6 +210,10 @@ export function openAICompletionsApi(): ChatApi {
 					let textBlock: TextContent | undefined;
 					let textIndex = 0;
 					let textClosed = false;
+					const toolCallsByIndex = new Map<
+						number,
+						{ contentIndex: number; block: ToolCall; rawArgs: string }
+					>();
 
 					const closeThinking = () => {
 						if (thinkingOpen && thinkingIndex !== undefined) {
@@ -269,7 +273,51 @@ export function openAICompletionsApi(): ChatApi {
 
 						// 当分片包含 delta.tool_calls 时：先关闭尚未结束的文本块，再按 call.index 累积 id、name 和 arguments 碎片，
 						// 首次见到该 index 时推送 toolcall_start，收到 arguments 碎片时推送 toolcall_delta。
-						// TODO: 实现 delta.tool_calls 的按 index 增量累积与 toolcall_start / toolcall_delta 推送
+						if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
+							if (textBlock && !textClosed) {
+								textClosed = true;
+								stream.push({
+									type: "text_end",
+									contentIndex: textIndex,
+									content: textBlock.text,
+									partial,
+								});
+							}
+							for (const callDelta of choice.delta.tool_calls) {
+								const callIndex = callDelta.index ?? 0;
+								let entry = toolCallsByIndex.get(callIndex);
+								if (!entry) {
+									const block: ToolCall = {
+										type: "toolCall",
+										id: callDelta.id ?? "",
+										name: callDelta.function?.name ?? "",
+										arguments: {},
+									};
+									const contentIndex = partial.content.length;
+									partial.content.push(block);
+									entry = { contentIndex, block, rawArgs: "" };
+									toolCallsByIndex.set(callIndex, entry);
+									stream.push({ type: "toolcall_start", contentIndex, partial });
+								} else {
+									if (callDelta.id) {
+										entry.block.id = callDelta.id;
+									}
+									if (callDelta.function?.name) {
+										entry.block.name += callDelta.function.name;
+									}
+								}
+								const argDelta = callDelta.function?.arguments;
+								if (typeof argDelta === "string" && argDelta.length > 0) {
+									entry.rawArgs += argDelta;
+									stream.push({
+										type: "toolcall_delta",
+										contentIndex: entry.contentIndex,
+										delta: argDelta,
+										partial,
+									});
+								}
+							}
+						}
 
 						if (choice?.finish_reason) {
 							partial.stopReason = mapStopReason(choice.finish_reason);
@@ -287,7 +335,28 @@ export function openAICompletionsApi(): ChatApi {
 							partial,
 						});
 					}
-					// TODO: 校验每个流式工具调用的 id / name，JSON.parse() 解析参数对象写入 block.arguments，并推送 toolcall_end
+					for (const entry of toolCallsByIndex.values()) {
+						if (!entry.block.id || !entry.block.name) {
+							throw new Error("Chat Completions 返回了不完整的工具调用。");
+						}
+						const rawArgs = entry.rawArgs || "{}";
+						let parsed: unknown;
+						try {
+							parsed = JSON.parse(rawArgs);
+						} catch {
+							throw new Error(`工具 "${entry.block.name}" 的参数不是合法 JSON：${rawArgs}`);
+						}
+						if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+							throw new Error(`工具 "${entry.block.name}" 的参数必须是 JSON 对象。`);
+						}
+						entry.block.arguments = parsed as Record<string, unknown>;
+						stream.push({
+							type: "toolcall_end",
+							contentIndex: entry.contentIndex,
+							toolCall: entry.block,
+							partial,
+						});
+					}
 
 					const reason =
 						partial.stopReason === "error" || partial.stopReason === "aborted"

@@ -7,9 +7,7 @@ import type {
 	Model,
 	StopReason,
 	TextContent,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	Tool,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	ToolCall,
 } from "../types.ts";
 import {
@@ -49,6 +47,28 @@ type OllamaChatResponse = {
 	done_reason?: string | null;
 };
 
+/** Ollama 原生 `/api/chat` 请求体 `tools` 数组中的单个函数工具声明。 */
+type OllamaTool = {
+	type: "function";
+	function: {
+		name: string;
+		description: string;
+		parameters: Tool["parameters"];
+	};
+};
+
+/** 把库内 `Tool[]` 转换成 Ollama `/api/chat` 所需的 `tools` 数组。 */
+function convertTools(tools: Tool[]): OllamaTool[] {
+	return tools.map((tool) => ({
+		type: "function",
+		function: {
+			name: tool.name,
+			description: tool.description,
+			parameters: tool.parameters,
+		},
+	}));
+}
+
 /** 把库内统一上下文转换成 Ollama `/api/chat` 所需的 `messages` 数组。 */
 function convertMessages(context: Context): OllamaChatMessage[] {
 	const messages: OllamaChatMessage[] = [];
@@ -62,14 +82,33 @@ function convertMessages(context: Context): OllamaChatMessage[] {
 		}
 		if (message.role === "assistant") {
 			// Ollama 原生协议中 tool_calls[].function.arguments 直接传对象，无需 JSON.stringify()。
-			// TODO: 若 assistant 消息包含 ToolCall 块，附带 tool_calls 数组
-			messages.push({
-				role: "assistant",
-				content: contentText(message.content),
-			});
+			const text = contentText(message.content);
+			const toolCalls = message.content.filter((block) => block.type === "toolCall");
+			if (toolCalls.length > 0) {
+				messages.push({
+					role: "assistant",
+					content: text,
+					tool_calls: toolCalls.map((call) => ({
+						function: {
+							name: call.name,
+							arguments: call.arguments,
+						},
+					})),
+				});
+			} else {
+				messages.push({
+					role: "assistant",
+					content: text,
+				});
+			}
+			continue;
 		}
 		// Ollama 原生协议用 role: "tool" 与 tool_name 回传工具执行结果。
-		// TODO: 把 ToolResultMessage 转换为 { role: "tool", tool_name: message.toolName, content: contentText(message.content) }
+		messages.push({
+			role: "tool",
+			tool_name: message.toolName,
+			content: contentText(message.content),
+		});
 	}
 	return messages;
 }
@@ -105,12 +144,14 @@ export function ollamaChatApi(): ChatApi {
 						headers.Authorization = `Bearer ${options.apiKey}`;
 					}
 
-					// TODO: 当 context.tools 非空时，把工具列表转换为 { type: "function", function: { name, description, parameters } } 放进请求体 body.tools
 					const body: Record<string, unknown> = {
 						model: model.id,
 						messages: convertMessages(context),
 						stream: true,
 					};
+					if (context.tools && context.tools.length > 0) {
+						body.tools = convertTools(context.tools);
+					}
 					const response = await fetchFn(`${baseUrl}/api/chat`, {
 						method: "POST",
 						headers,
@@ -143,6 +184,7 @@ export function ollamaChatApi(): ChatApi {
 					let textBlock: TextContent | undefined;
 					let textIndex = 0;
 					let textClosed = false;
+					let toolCallCount = 0;
 
 					const closeThinking = () => {
 						if (thinkingOpen && thinkingIndex !== undefined) {
@@ -197,9 +239,50 @@ export function ollamaChatApi(): ChatApi {
 						// 1. function.arguments 直接是 JSON 对象（无需 JSON.parse）；
 						// 2. call.id 可能缺失，缺失时用 `ollama_call_${index}` 兜底；
 						// 3. done_reason 通常仍为 "stop"，若本轮收到工具调用需把 partial.stopReason 设为 "toolUse"。
-						// TODO: 处理 chunk.message?.tool_calls（先关闭未结束的文本块，再依次推送 toolcall_start / toolcall_delta / toolcall_end）
+						if (chunk.message?.tool_calls && chunk.message.tool_calls.length > 0) {
+							if (textBlock && !textClosed) {
+								textClosed = true;
+								stream.push({
+									type: "text_end",
+									contentIndex: textIndex,
+									content: textBlock.text,
+									partial,
+								});
+							}
+							for (const call of chunk.message.tool_calls) {
+								if (!call.function?.name) {
+									throw new Error("Ollama Chat 返回了缺少名称的工具调用。");
+								}
+								const args = call.function.arguments ?? {};
+								if (typeof args !== "object" || args === null || Array.isArray(args)) {
+									throw new Error(`工具 "${call.function.name}" 的参数必须是 JSON 对象。`);
+								}
+								const block: ToolCall = {
+									type: "toolCall",
+									id: call.id || `ollama_call_${toolCallCount}`,
+									name: call.function.name,
+									arguments: args,
+								};
+								toolCallCount += 1;
+								const contentIndex = partial.content.length;
+								partial.content.push(block);
+								stream.push({ type: "toolcall_start", contentIndex, partial });
+								stream.push({
+									type: "toolcall_delta",
+									contentIndex,
+									delta: JSON.stringify(args),
+									partial,
+								});
+								stream.push({
+									type: "toolcall_end",
+									contentIndex,
+									toolCall: block,
+									partial,
+								});
+							}
+						}
 						if (chunk.done) {
-							partial.stopReason = mapStopReason(chunk.done_reason);
+							partial.stopReason = toolCallCount > 0 ? "toolUse" : mapStopReason(chunk.done_reason);
 						}
 					}
 

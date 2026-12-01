@@ -52,7 +52,7 @@ function mockSSE(chunks: unknown[]): FetchFunction {
 }
 
 describe("流式工具调用事件", () => {
-	it.skip("按 index 拼接多个并发工具调用的参数碎片并依次发出 toolcall_* 事件", async () => {
+	it("按 index 拼接多个并发工具调用的参数碎片并依次发出 toolcall_* 事件", async () => {
 		const fetch = mockSSE([
 			{
 				choices: [
@@ -139,7 +139,7 @@ describe("流式工具调用事件", () => {
 		]);
 	});
 
-	it.skip("文本与工具调用混排时先结束文本块，再按正确 contentIndex 推送工具调用", async () => {
+	it("文本与工具调用混排时先结束文本块，再按正确 contentIndex 推送工具调用", async () => {
 		const fetch = mockSSE([
 			{ choices: [{ delta: { content: "我来帮你查一下。" } }] },
 			{
@@ -199,7 +199,7 @@ describe("流式工具调用事件", () => {
 		]);
 	});
 
-	it.skip("流式拼接出的参数不是合法 JSON 时收敛为 error 事件", async () => {
+	it("流式拼接出的参数不是合法 JSON 时收敛为 error 事件", async () => {
 		const fetch = mockSSE([
 			{
 				choices: [
@@ -235,7 +235,7 @@ describe("流式工具调用事件", () => {
 		expect(final.errorMessage).toContain("lookup_stock");
 	});
 
-	it.skip("ollamaChatApi 支持流式工具调用与多轮 tool 消息回传", async () => {
+	it("ollamaChatApi 支持流式工具调用与多轮 tool 消息回传", async () => {
 		const ollamaModel: Model<"ollama-chat"> = {
 			id: "qwen3:8b",
 			api: "ollama-chat",

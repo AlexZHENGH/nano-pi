@@ -90,7 +90,7 @@ describe("工具调用与参数校验", () => {
 		expect(() => validateToolCall(tools, unknownCall)).toThrow(/delete_all/);
 	});
 
-	it.skip("openAICompletionsApi 通过 stream().result() 发送 tools 并解析 tool_calls 与 toolUse", async () => {
+	it("openAICompletionsApi 通过 stream().result() 发送 tools 并解析 tool_calls 与 toolUse", async () => {
 		const { fetch, bodies } = createMockStreamFetch([
 			[
 				{
@@ -166,7 +166,7 @@ describe("工具调用与参数校验", () => {
 		]);
 	});
 
-	it.skip("openAICompletionsApi 多轮回传 assistant.tool_calls 与 role: tool", async () => {
+	it("openAICompletionsApi 多轮回传 assistant.tool_calls 与 role: tool", async () => {
 		const { fetch, bodies } = createMockStreamFetch([
 			[
 				{ choices: [{ delta: { content: "KB-75 当前还有 7 件。" } }] },
@@ -236,7 +236,7 @@ describe("工具调用与参数校验", () => {
 		]);
 	});
 
-	it.skip("answerStockQuestion 经由 models.complete() 跑通完整库存查询并在参数非法时中止", async () => {
+	it("answerStockQuestion 经由 models.complete() 跑通完整库存查询并在参数非法时中止", async () => {
 		// 场景一：两轮正常交互（一轮同时流式调用两个工具，第二轮汇总回复）。
 		const okMock = createMockStreamFetch([
 			[
