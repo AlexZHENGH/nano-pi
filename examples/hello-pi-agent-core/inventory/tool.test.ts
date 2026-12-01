@@ -12,7 +12,7 @@ import { getStock } from "./stock.ts";
 import { createStockTool, observeToolAgent } from "./tool.ts";
 
 describe("pi-agent-core 自动工具执行", () => {
-	it.skip("Agent 自动执行 lookup_stock 工具、跨两个 Turn 完成回答并触发 tool_execution 事件", async () => {
+	it("Agent 自动执行 lookup_stock 工具、跨两个 Turn 完成回答并触发 tool_execution 事件", async () => {
 		const receivedContexts: Context[] = [];
 		const faux = fauxProvider();
 		faux.setResponses([
@@ -94,7 +94,7 @@ describe("pi-agent-core 自动工具执行", () => {
 		]);
 	});
 
-	it.skip("工具 execute() 抛出错误时，Agent 自动捕获并以 isError: true 回传给模型", async () => {
+	it("工具 execute() 抛出错误时，Agent 自动捕获并以 isError: true 回传给模型", async () => {
 		let seenErrorResult: { isError: boolean; text: string } | undefined;
 		const faux = fauxProvider();
 		faux.setResponses([
@@ -146,7 +146,7 @@ describe("pi-agent-core 自动工具执行", () => {
 		expect(observer.replies).toEqual(["未找到编号 BAD-99，请核对商品编号。"]);
 	});
 
-	it.skip("observeToolAgent 在调用 unsubscribe() 后停止接收后续事件", async () => {
+	it("observeToolAgent 在调用 unsubscribe() 后停止接收后续事件", async () => {
 		const faux = fauxProvider();
 		faux.setResponses([
 			fauxAssistantMessage("第一次。"),

@@ -1,0 +1,19 @@
+本课的改动集中在 `examples/hello-pi-agent-core/inventory/tool.ts` 的两处实现和启用 `inventory/tool.test.ts` 中的三条测试。
+
+## 1. 实现 `createStockTool()`
+
+返回一个 `AgentTool<typeof StockArgs>`：
+
+- `name: "lookup_stock"`、`label: "查询库存"`、`parameters: StockArgs`。
+- 在 `execute(_toolCallId, params)` 中读取 `lookupStock(params.sku)`；遇到未登记的 SKU（返回 `undefined`）时直接 `throw new Error(...)`，由 `Agent` 自动捕获并以 `isError: true` 回传给模型；查到库存时把 `{ sku, quantity }` 序列化为文本块放进 `content`，并把结构化对象放进 `details`。
+
+## 2. 实现 `observeToolAgent()`
+
+延续 4.1 解耦长期订阅的写法，只调用一次 `agent.subscribe()`：
+
+- 用 `pendingArgs` Map 按 `toolCallId` 暂存 `tool_execution_start` 收到的参数，在 `tool_execution_end` 时配对写入 `executions` 并透传 `isError`。
+- 遇到 `message_update` 的 `text_delta` 时累加 `currentReply` 并调用 `callbacks.onTextDelta?.(delta)`；遇到 `message_end` 且 `currentReply` 非空时（跳过纯 `toolCall` 助手消息）推入 `replies` 并重置。
+
+## 3. 启用验收测试
+
+把 `examples/hello-pi-agent-core/inventory/tool.test.ts` 中的三条 `it.skip` 改为 `it`，运行 `pnpm format && pnpm check && pnpm test:run`，确认 46 条测试全部通过。
