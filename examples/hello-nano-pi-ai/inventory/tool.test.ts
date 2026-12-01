@@ -42,7 +42,7 @@ function createMockFetch(responses: unknown[]): {
 }
 
 describe("工具调用与参数校验", () => {
-	it.skip("validateToolCall 校验合法参数并拦截未知工具或非法字段", () => {
+	it("validateToolCall 校验合法参数并拦截未知工具或非法字段", () => {
 		const tools: Tool[] = [
 			{
 				name: "lookup_stock",
@@ -78,7 +78,7 @@ describe("工具调用与参数校验", () => {
 		expect(() => validateToolCall(tools, unknownCall)).toThrow(/delete_all/);
 	});
 
-	it.skip("openAICompletionsApi 发送 tools 并解析 tool_calls 与 toolUse", async () => {
+	it("openAICompletionsApi 发送 tools 并解析 tool_calls 与 toolUse", async () => {
 		const { fetch, bodies } = createMockFetch([
 			{
 				choices: [
@@ -148,7 +148,7 @@ describe("工具调用与参数校验", () => {
 		]);
 	});
 
-	it.skip("openAICompletionsApi 多轮回传 assistant.tool_calls 与 role: tool", async () => {
+	it("openAICompletionsApi 多轮回传 assistant.tool_calls 与 role: tool", async () => {
 		const { fetch, bodies } = createMockFetch([
 			{
 				choices: [
@@ -223,7 +223,7 @@ describe("工具调用与参数校验", () => {
 		]);
 	});
 
-	it.skip("answerStockQuestion 跑通完整库存查询并在参数非法时中止", async () => {
+	it("answerStockQuestion 跑通完整库存查询并在参数非法时中止", async () => {
 		// 场景一：两轮正常交互（一轮同时查两个 SKU，第二轮汇总回复）。
 		const okMock = createMockFetch([
 			{
