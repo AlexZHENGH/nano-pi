@@ -6,7 +6,7 @@
 
 - 在根目录用 `pnpm dev` 运行当前快照的示例，`pnpm test:run` 运行课程测试。
 - 每个示例在 `examples/` 下有自己的 pnpm 子包，共用根目录的锁文件。`hello-pi-*` 使用官方包，`hello-nano-pi-*` 使用课程实现。
-- 每个示例子包采用**按场景分目录 + append-only `dev:<name>` 指针**：跨场景复用代码放 `shared/`，每个场景独立一个目录（内含核心逻辑、测试、`cli.ts` 和可选的 `demo.ts`）；子包 `package.json` 为每个场景追加一条固定名称的 `"dev:<name>"` 脚本，当前课只更新 `"dev": "pnpm run dev:<name>"` 与根目录 `"dev"` 指针。
+- 每个示例子包采用**按场景分目录 + append-only `dev:<name>` 指针**：跨场景复用代码放 `shared/`，每个场景独立一个目录（内含核心逻辑、测试与 `cli.ts`，仅在本地 CLI 或测试实际复用时才放纯 TS 的 `demo.ts`）；纯文档站网页演示脚本放在 `docs/src/demos/`，不污染 `examples/`。子包 `package.json` 为每个场景追加一条固定名称的 `"dev:<name>"` 脚本，当前课只更新 `"dev": "pnpm run dev:<name>"` 与根目录 `"dev"` 指针。
 - `pnpm format` 用 Biome 写回格式。`pnpm check` 检查格式、lint、TypeScript 和 MDX 围栏。根目录的 `tsconfig.json` 覆盖库、示例、脚本和测试，`docs/tsconfig.json` 覆盖文档站代码。
 - `pnpm mdx:check` 检查 MDX 里的 JS 和 TS 围栏，`pnpm mdx:fix` 以 80 列为目标格式化并回填安全修复。
 - Husky 的 pre-commit 用 Biome 检查暂存的 JS、TS 源文件，包括导入顺序，并检查 `docs/src/` 下暂存的 MDX 围栏。可用 `pnpm check:fix` 修复源码，或用 `pnpm mdx:fix` 修复围栏。修好后重新暂存。

@@ -1,0 +1,18 @@
+{
+	"name": "hello-pi-agent-core",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:prompt",
+		"dev:prompt": "node --env-file-if-exists=../../.env prompt/cli.ts",
+		"test:run": "vitest run"
+	},
+	"dependencies": {
+		"@earendil-works/pi-agent-core": "1.5.2",
+		"@earendil-works/pi-ai": "1.5.2",
+		"@earendil-works/pi-schema": "1.5.2"
+	},
+	"devDependencies": {
+		"vitest": "5.1.0"
+	}
+}
