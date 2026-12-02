@@ -1,0 +1,78 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "8. 使用 @earendil-works/pi-coding-agent"
+description: "理解 pi-coding-agent“SDK（src/core）+ CLI 运行模式（src/modes）”的双层架构，并通过官方 SDK 掌握用户/项目配置、内置工具、JSONL 会话、上下文压缩与插件化权限。"
+---
+
+前七章已经分别打通了三块底层基建：模型协议层（`pi-ai`）、Agent 运行循环（`pi-agent-core`）和备用屏终端渲染器（`pi-tui`）。但把这三层拼成一个能真正在代码仓库里干活的 **Coding Agent**，还需要一套清晰的双层架构——这正是 `@earendil-works/pi-coding-agent` 的组织方式：
+
+1. **SDK（源码位于 `src/core/`，入口为 `src/core/sdk.ts` 的 `createAgentSession()`，详见官方 [SDK 文档](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/docs/sdk.md)）**：供 Node.js / Bun 进程内直接嵌入调用，在底层 `Agent` 之上封装了 `AgentSession`、用户/项目配置、项目上下文发现、内置编程工具、JSONL 会话树、上下文压缩与扩展运行时，完全不依赖终端 UI。
+2. **CLI 运行模式（源码位于 `src/modes/`，详见官方 [CLI Integration 文档](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/docs/cli-integration.md)）**：架在同一个 `AgentSession` 之上的三种命令行形态——日常使用的全屏交互终端 **`interactive`**（基于 `@earendil-works/pi-tui`）、单次非交互执行 **`print`**（`-p`）以及供 IDE / Web 前端驱动的子进程协议 **`rpc`**（`--mode rpc`）。
+
+```mermaid
+flowchart TD
+    subgraph Modes["CLI 运行模式（src/modes）"]
+        Interactive["interactive"]
+        Print["print"]
+        Rpc["rpc"]
+    end
+
+    subgraph Core["SDK（src/core）"]
+        Session["AgentSession"]
+        Settings["SettingsManager"]
+        Loader["ResourceLoader"]
+        Store["SessionManager"]
+        Compact["Compaction"]
+        Tools["Built-in Tools"]
+        Ext["ExtensionRunner"]
+        Runtime["ModelRuntime"]
+
+        Session -- "读取配置" --> Settings
+        Session -- "加载规则" --> Loader
+        Session -- "读写日志" --> Store
+        Session -- "触发压缩" --> Compact
+        Compact -- "追加摘要" --> Store
+        Session -- "挂载工具" --> Tools
+        Session -- "生命周期钩子" --> Ext
+        Session -- "解析模型" --> Runtime
+    end
+
+    subgraph Packages["底层子包"]
+        PiTUI["pi-tui"]
+        PiAgentCore["pi-agent-core"]
+        PiAI["pi-ai"]
+        PiSchema["pi-schema"]
+
+        PiAgentCore -- "流式调用" --> PiAI
+        PiAI -- "参数校验" --> PiSchema
+    end
+
+    Interactive -- "驱动会话" --> Session
+    Interactive -- "终端渲染" --> PiTUI
+    Print -- "驱动会话" --> Session
+    Rpc -- "驱动会话" --> Session
+
+    Session -- "运行循环" --> PiAgentCore
+    Runtime -- "模型协议" --> PiAI
+    Tools -- "定义参数" --> PiSchema
+```
+
+图中箭头表示**依赖与调用方向**：SDK 层（`src/core`）以 `AgentSession` 为协调枢纽，组合配置发现、会话持久化、内置工具、扩展运行时与模型运行时，底层依托 `pi-agent-core` 与 `pi-ai`；而 `pi-tui` **只被 `interactive` 模式依赖**，`print`、`rpc` 与 SDK 本身完全不感知终端界面。
+
+明确这层边界后，第 8 章与第 9 章的分工就一目了然：
+- **第 8 章**：8.1～8.4 通过官方 SDK 逐块摸透 `AgentSession` 各子系统，8.5 再用子包本地安装的 `pi` CLI 实战 `print`、`rpc` 与 `interactive` 三种运行模式；
+- **第 9 章**：从零实现精简版 SDK 核心（内置文件/命令工具 + JSONL 会话 + `compact()` + 插件钩子），再把第 7 章亲手写的 `nano-pi-tui` 作为 `interactive` 模式外壳套上去，拼出完整的 Coding Agent。
+
+> [!NOTE]
+>
+> **Pi 的“项目”与“权限”设计哲学**：
+> - **项目上下文与信任边界**：`DefaultResourceLoader` 会以 `cwd` 为起点向上发现 `AGENTS.md` / `CLAUDE.md` 与项目 `.pi/` 配置，并把规则注入系统提示词；同时内核通过项目信任机制防止未经信任的仓库自动加载本地扩展脚本。
+> - **内核不硬编码权限弹窗**：与许多内置固定审批弹窗的 CLI 不同，`pi-coding-agent` 把权限控制拆成两层——**静态能力裁剪**（`tools` / `excludeTools`）与 **动态插件钩子**（`ExtensionAPI` 的 `pi.on("tool_call", ...)` 负责决定放行、确认还是拦截）。
+
+## 本章路线
+
+- **8.1 用 AgentSession 跑通编程任务**。理解用户级配置（`agentDir`）与项目级配置（`cwd/.pi` + `AGENTS.md`）的合并规则，用内置 `read` / `edit` / `bash` 工具在示例项目中修好 bug 并观测完整输入输出与文件 diff。
+- **8.2 持久化会话与分叉探索**。把多轮编程会话落盘为追加式 JSONL 树（`id` / `parentId`），关闭后再通过 `SessionManager.open()` 恢复上下文续聊，并用 `branch()` 在同一文件里分叉探索。
+- **8.3 压缩长会话上下文**。将长会话的早期轮次压缩为一条 `compaction` 摘要条目追加进 JSONL（保留完整原始历史），观察压缩后发给模型的 `Context` 如何瘦身。
+- **8.4 编写扩展与安全守卫**。用 `ExtensionAPI` 编写自定义工具（`pi.registerTool()`）与动态权限钩子（`pi.on("tool_call", ...)`），配合 `tools` 静态裁剪通过 SDK 离线验收。
+- **8.5 三种 CLI 运行模式**。以隔离的 `--agent-dir` 调用子包本地 `pi` CLI，挂载 8.4 的插件，依次实战单次 `print`、标准输入输出 `rpc` 事件流与官方全屏 `interactive` TUI。
