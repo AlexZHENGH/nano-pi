@@ -1,0 +1,61 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "5.2 封装有状态 Agent 类"
+description: "通过 runAgentLoop 的 emit 回调将无状态循环接入有状态 Agent，实现状态归约、订阅分发、重入守卫、启动快照与中止重置。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+上一课实现了无状态循环 `agentLoop()`，但直接调用它做多轮对话仍需要应用层手动保存 `messages`、管理运行态标记以及组装 `AbortController`。本课在循环之上封装有状态的 `Agent` 类，把这些会话级职责收拢进统一外壳，并用第 4.1 课同款的多轮命令行对话验收。
+
+## 为什么 `Agent` 不直接 `for await` 消费 `agentLoop()`？
+
+对照官方 `pi-agent-core` 的实现（见 [`agent-loop.ts#L54-L67`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/src/agent-loop.ts#L54-L67) 与 [`agent.ts#L446-L453`](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/agent/src/agent.ts#L446-L453)），我们把 5.1 中的内部函数抽成接收可 `await` 回调的 `runAgentLoop(..., emit, signal, streamFn)`：
+
+```mermaid
+flowchart TD
+    Core["runAgentLoop(..., emit)"]
+    Core -- "emit = stream.push" --> Stream["agentLoop() → EventStream（面向外部流式消费）"]
+    Core -- "await emit = processEvent" --> Agent["Agent（直接同步 state 并 await 监听器）"]
+```
+
+这样做有两个关键的工程收益：
+
+1. **严格的背压与状态同步**：`EventStream.push()` 是同步入队、不会等待消费者。如果 `Agent` 通过 `for await` 消费流，底层循环可能已经推进到下一阶段，`agent.state` 和异步监听器还滞后在队列里。改用 `await emit(event)` 后，循环必须等 `Agent` 更新完 `state` 并跑完所有异步监听器，才会继续下一步。
+2. **省去多余的中转队列**：`Agent` 自身就是唯一消费者，直接回调无需为每条事件额外经过一层队列与 Promise 包装。
+
+## `Agent` 的生命周期与四个核心职责
+
+`packages/nano-pi-agent-core/src/agent.ts` 已经搭好 `AgentOptions`、`ActiveRun`、输入规范化（`normalizePromptInput`）和快照辅助方法（`createContextSnapshot`、`createLoopConfig`），本课聚焦四个核心方法：
+
+1. **订阅管理（`subscribe(fn)`）**：监听器签名为 `(event: AgentEvent, signal: AbortSignal) => Promise<void> | void`，既兼容同步回调，也支持异步监听器（如写日志或落盘）。内部用 `Set` 存储，返回解除订阅的闭包。
+2. **独占运行与快照（`prompt(input)`）**：
+   - **重入守卫**：检查 `this.activeRun`，运行中再次调用直接抛错；
+   - **运行句柄**：创建 `AbortController` 与 `ActiveRun` Promise，将 `isStreaming` 置为 `true`，清空 `streamingMessage` 与 `errorMessage`；
+   - **启动快照**：用 `createContextSnapshot()` 和 `createLoopConfig()` 捕获本次运行的模型与上下文，因此运行中修改 `agent.state.model` / `systemPrompt` 不会影响当前运行，只在下一次 `prompt()` 生效；
+   - **可靠收尾**：在 `try / catch / finally` 中驱动 `runAgentLoop()`，异常交给 `handleRunFailure()`，`finally` 调用 `finishRun()` 复位状态并唤醒 `waitForIdle()`。
+3. **事件到状态的归约（`processEvent(event, signal)`）**：
+   - `message_start` / `message_update`：更新 `streamingMessage`；
+   - `message_end`：清空 `streamingMessage`，把完成的消息追加进 `messages`；
+   - `turn_end`：若助手消息带 `errorMessage`，写入 `state.errorMessage`；
+   - `agent_end`：清空 `streamingMessage`；
+   - 随后遍历 `[...this.listeners]` 快照，依次 `await listener(event, signal)`。
+4. **控制与复位（`abort()` / `reset()` / `waitForIdle()`）**：分别负责触发取消信号、清空历史与错误状态，以及等待当前 `activeRun.promise` 完成。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/5.2 5.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-agent-core/prompt/prompt.test.ts` 中启用三条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `packages/nano-pi-agent-core/src/agent.ts` 补全 `subscribe()`、`prompt()`、`processEvent()` 以及 `abort()` / `reset()` / `waitForIdle()` 中的 `TODO`，并删除临时的 `biome-ignore` 注释。
+>
+> 完成后运行检查与测试；配置好 `.env` 后运行 `pnpm dev`，用自己实现的 `Agent` 体验 `/history`、`/reset` 和 `/quit` 多轮对话：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="5.2-agent-class" tag="5.2-solution" />

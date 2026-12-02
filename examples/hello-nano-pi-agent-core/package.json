@@ -3,8 +3,9 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:loop",
-		"dev:loop": "node --env-file=../../.env loop/cli.ts"
+		"dev": "pnpm run dev:prompt",
+		"dev:loop": "node --env-file=../../.env loop/cli.ts",
+		"dev:prompt": "node --env-file=../../.env prompt/cli.ts"
 	},
 	"dependencies": {
 		"nano-pi-agent-core": "workspace:*",

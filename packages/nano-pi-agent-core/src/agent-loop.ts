@@ -32,6 +32,12 @@ function createAgentEventStream(): EventStream<AgentEvent, AgentMessage[]> {
 }
 
 /**
+ * 事件循环向消费方投递事件的回调契约。
+ * 循环每产出一条事件都会 `await emit(event)`，确保有状态外壳（如 `Agent`）在循环进入下一步前完成状态更新与异步监听回调。
+ */
+export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
+
+/**
  * 无状态 Agent 事件循环入口：根据本次追加的 `prompts`、历史上下文 `context` 与配置 `config`，
  * 立即同步返回一个可 `for await...of` 消费的 `EventStream<AgentEvent, AgentMessage[]>`。
  * 不会原地修改外部传入的 `context.messages`，调用方可通过 `await stream.result()` 获取本次运行产生的新消息列表。
@@ -51,23 +57,36 @@ export function agentLoop(
 ): EventStream<AgentEvent, AgentMessage[]> {
 	const stream = createAgentEventStream();
 
-	// 同步返回事件流让调用方立刻开始订阅，在后台异步推进循环并逐条推送 AgentEvent。
-	void runSingleTurnLoop(prompts, context, config, signal, streamFn, stream);
+	// 同步返回事件流让调用方立刻开始订阅，底层直接复用 runAgentLoop() 并把每条事件推入流中。
+	void runAgentLoop(
+		prompts,
+		context,
+		config,
+		(event) => {
+			stream.push(event);
+		},
+		signal,
+		streamFn,
+	).then((messages) => {
+		stream.end(messages);
+	});
 
 	return stream;
 }
 
 /**
- * 执行单轮无状态模型调用并按生命周期顺序向 `stream` 推送事件。
+ * 执行无状态模型循环，并通过可 `await` 的 `emit` 回调按生命周期顺序输出事件，最终返回本次运行产生的新消息列表。
+ * `agentLoop()`（面向流式迭代）与 `Agent`（直接同步内部状态并通知订阅者）共用这一核心实现，
+ * 避免 `Agent` 经过中间队列而导致状态更新滞后于循环进度。
  */
-async function runSingleTurnLoop(
+export async function runAgentLoop(
 	prompts: AgentMessage[],
 	context: AgentContext,
 	config: AgentLoopConfig,
+	emit: AgentEventSink,
 	signal: AbortSignal | undefined,
 	streamFn: StreamFn,
-	stream: EventStream<AgentEvent, AgentMessage[]>,
-): Promise<void> {
+): Promise<AgentMessage[]> {
 	// 1. 复制一份 context.messages 避免修改调用方原数组，准备 newMessages 列表；
 	//    依次发出 agent_start、turn_start，并为 prompts 中的每条消息发出 message_start / message_end。
 	const currentContext: AgentContext = {
@@ -76,11 +95,11 @@ async function runSingleTurnLoop(
 	};
 	const newMessages: AgentMessage[] = [...prompts];
 
-	stream.push({ type: "agent_start" });
-	stream.push({ type: "turn_start" });
+	await emit({ type: "agent_start" });
+	await emit({ type: "turn_start" });
 	for (const prompt of prompts) {
-		stream.push({ type: "message_start", message: prompt });
-		stream.push({ type: "message_end", message: prompt });
+		await emit({ type: "message_start", message: prompt });
+		await emit({ type: "message_end", message: prompt });
 		currentContext.messages.push(prompt);
 	}
 
@@ -108,7 +127,7 @@ async function runSingleTurnLoop(
 		switch (event.type) {
 			case "start":
 				addedPartial = true;
-				stream.push({ type: "message_start", message: event.partial });
+				await emit({ type: "message_start", message: event.partial });
 				break;
 			case "text_start":
 			case "text_delta":
@@ -116,7 +135,7 @@ async function runSingleTurnLoop(
 			case "toolcall_start":
 			case "toolcall_delta":
 			case "toolcall_end":
-				stream.push({
+				await emit({
 					type: "message_update",
 					message: event.partial,
 					assistantMessageEvent: event,
@@ -126,11 +145,11 @@ async function runSingleTurnLoop(
 			case "error": {
 				finalMessage = event.type === "done" ? event.message : event.error;
 				if (!addedPartial) {
-					stream.push({ type: "message_start", message: finalMessage });
+					await emit({ type: "message_start", message: finalMessage });
 				}
 				currentContext.messages.push(finalMessage);
 				newMessages.push(finalMessage);
-				stream.push({ type: "message_end", message: finalMessage });
+				await emit({ type: "message_end", message: finalMessage });
 				break;
 			}
 		}
@@ -144,11 +163,11 @@ async function runSingleTurnLoop(
 		);
 		currentContext.messages.push(finalMessage);
 		newMessages.push(finalMessage);
-		stream.push({ type: "message_end", message: finalMessage });
+		await emit({ type: "message_end", message: finalMessage });
 	}
 
-	// 4. 依次推送 turn_end（toolResults: []）和 agent_end（messages: newMessages），并调用 stream.end(newMessages)。
-	stream.push({ type: "turn_end", message: finalMessage, toolResults: [] });
-	stream.push({ type: "agent_end", messages: newMessages });
-	stream.end(newMessages);
+	// 4. 依次发出 turn_end（toolResults: []）和 agent_end（messages: newMessages），并返回本次新增消息列表。
+	await emit({ type: "turn_end", message: finalMessage, toolResults: [] });
+	await emit({ type: "agent_end", messages: newMessages });
+	return newMessages;
 }

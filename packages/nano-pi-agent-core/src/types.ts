@@ -101,3 +101,30 @@ export type AgentEvent =
 			assistantMessageEvent: AssistantMessageEvent;
 	  }
 	| { type: "message_end"; message: AgentMessage };
+
+/**
+ * `Agent.subscribe()` 接收的事件监听器签名。
+ * 允许同步或异步函数，并透传当前运行的 `AbortSignal`；
+ * `Agent` 在推进循环时会依次 `await` 每个监听器，保证状态更新与异步副作用严格有序。
+ */
+export type AgentEventListener = (event: AgentEvent, signal: AbortSignal) => Promise<void> | void;
+
+/**
+ * 有状态 `Agent` 对外暴露的运行时状态快照。
+ * 与官方 pi-agent-core 的差异：官方还包含 `thinkingLevel`、`tools` 与 `pendingToolCalls`，
+ * 其中 `tools` 与 `pendingToolCalls` 将在下一课实现 `AgentTool` 时接入。
+ */
+export type AgentState = {
+	/** 当前系统提示词；运行中修改会在下一次 `prompt()` 启动时生效。 */
+	systemPrompt: string;
+	/** 当前使用的模型；运行中修改会在下一次 `prompt()` 启动时生效。 */
+	model: Model;
+	/** 跨多轮对话持续累积的完整消息历史。 */
+	messages: AgentMessage[];
+	/** 标记 Agent 当前是否处于活跃运行状态。 */
+	isStreaming: boolean;
+	/** 流式生成中的当前消息快照，空闲时为 `undefined`。 */
+	streamingMessage: AgentMessage | undefined;
+	/** 最近一次运行遇到的错误信息，正常运行时为 `undefined`。 */
+	errorMessage: string | undefined;
+};
