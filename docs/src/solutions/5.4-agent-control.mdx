@@ -1,0 +1,50 @@
+核心实现分布在 `packages/nano-pi-agent-core/src/agent-loop.ts` 与 `agent.ts` 两处：
+
+```ts
+import type {
+	AfterToolCallResult,
+	AgentToolResult,
+	BeforeToolCallResult,
+} from "nano-pi-agent-core";
+
+export function toBlockedOutcome(beforeResult: BeforeToolCallResult): {
+	result: AgentToolResult<unknown>;
+	isError: boolean;
+} {
+	return {
+		result: {
+			content: [
+				{
+					type: "text",
+					text: beforeResult.reason || "Tool execution was blocked",
+				},
+			],
+			details: {},
+		},
+		isError: true,
+	};
+}
+
+export function mergeAfterToolCall(
+	result: AgentToolResult<unknown>,
+	isError: boolean,
+	afterResult: AfterToolCallResult,
+): { result: AgentToolResult<unknown>; isError: boolean } {
+	return {
+		result: {
+			content: afterResult.content ?? result.content,
+			details:
+				afterResult.details !== undefined
+					? afterResult.details
+					: result.details,
+		},
+		isError: afterResult.isError ?? isError,
+	};
+}
+```
+
+三个核心机制的配合要点：
+
+- **`beforeToolCall` 短路跳过 `afterToolCall`**：`beforeResult?.block` 为 `true` 时直接 `return` 拦截结果，既不调用 `tool.execute()`，也不会误触发面向成功执行的 `afterToolCall` 审计逻辑。
+- **双层循环保证优先级**：内层循环每次 Turn 结束后先轮询 `getSteeringMessages()`，只要有转向消息或工具调用就不会离开内层；只有当内层彻底安静下来，外层循环才轮询 `getFollowUpMessages()`，天然实现“`steer` 立刻介入、`followUp` 延后收尾”。
+- **`continue()` 避免重复轮询 `steering`**：当队尾为 `assistant` 且 `continue()` 从 `steeringQueue.drain()` 取出队首消息作为起始 `prompts` 时，传入 `{ skipInitialSteeringPoll: true }`，防止 `runLoop()` 启动瞬间立刻又把队列里的第二条 `steering` 一起取走（破坏 `"one-at-a-time"` 语义）。

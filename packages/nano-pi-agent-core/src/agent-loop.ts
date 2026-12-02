@@ -205,12 +205,9 @@ type ToolExecutionOutcome = {
 async function executeSingleToolCall(
 	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组因函数参数逆变需要 any，与官方 pi-agent-core 一致
 	tools: AgentTool<any>[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	assistantMessage: AssistantMessage,
 	toolCall: ToolCall,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	currentContext: AgentContext,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	config: AgentLoopConfig,
 	emit: AgentEventSink,
 	signal: AbortSignal | undefined,
@@ -229,7 +226,26 @@ async function executeSingleToolCall(
 		// 若配置了 config.beforeToolCall，在校验通过后、execute() 之前调用：
 		// 当返回值满足 beforeResult?.block === true 时，跳过 execute() 与 afterToolCall，
 		// 直接返回 isError: true 且内容为 beforeResult.reason || "Tool execution was blocked" 的结果。
-		// TODO: 接入 config.beforeToolCall 拦截逻辑
+		if (config.beforeToolCall) {
+			const beforeResult = await config.beforeToolCall(
+				{
+					assistantMessage,
+					toolCall,
+					args: validatedArgs,
+					context: currentContext,
+				},
+				signal,
+			);
+			if (beforeResult?.block) {
+				return {
+					result: {
+						content: [{ type: "text", text: beforeResult.reason || "Tool execution was blocked" }],
+						details: {},
+					},
+					isError: true,
+				};
+			}
+		}
 
 		let active = true;
 		const onUpdate = (partialResult: AgentToolResult<unknown>) => {
@@ -260,7 +276,26 @@ async function executeSingleToolCall(
 
 	// 若配置了 config.afterToolCall（且未被 beforeToolCall 拦截），在此调用并按字段覆写
 	// content、details、isError（未返回的字段保持原值）。
-	// TODO: 接入 config.afterToolCall 审计与按字段覆写逻辑
+	if (config.afterToolCall) {
+		const afterResult = await config.afterToolCall(
+			{
+				assistantMessage,
+				toolCall,
+				args: validatedArgs,
+				result,
+				isError,
+				context: currentContext,
+			},
+			signal,
+		);
+		if (afterResult) {
+			result = {
+				content: afterResult.content ?? result.content,
+				details: afterResult.details !== undefined ? afterResult.details : result.details,
+			};
+			isError = afterResult.isError ?? isError;
+		}
+	}
 
 	return { result, isError };
 }
@@ -281,91 +316,108 @@ async function runLoop(
 	let firstTurn = true;
 	const tools = currentContext.tools ?? [];
 
-	// TODO: 升级为“外层 followUp 循环 + 内层（工具 + steering）循环”：
 	// 1. 初始时通过 config.getSteeringMessages?.() 获取可能在启动前排入的 pendingMessages；
-	// 2. 外层 while (true) 内嵌内层 while (hasMoreToolCalls || pendingMessages.length > 0)：
-	//    - 非首轮发出 turn_start；
-	//    - 若 pendingMessages 非空，逐条发出 message_start / message_end 并写入 currentContext.messages 与 newMessages，再清空；
-	//    - 调用 streamAssistantResponse()；若 stopReason 为 "error" 或 "aborted"，发出 turn_end 与 agent_end 直接返回；
-	//    - 提取 toolCall 块并顺序执行（传入 assistantMessage、currentContext 与 config）；
-	//    - 发出本轮 turn_end(toolResults)；
-	//    - 轮询 config.getSteeringMessages?.() 更新 pendingMessages（优先于 followUp）；
-	// 3. 跳出内层后轮询 config.getFollowUpMessages?.()：若非空则赋给 pendingMessages 继续外层循环，否则跳出外层。
+	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) ?? [];
+
+	// 2. 外层 followUp 循环 + 内层（工具 + steering）循环：
 	while (true) {
-		if (!firstTurn) {
-			await emit({ type: "turn_start" });
-		} else {
-			firstTurn = false;
-		}
+		let hasMoreToolCalls = true;
 
-		const finalMessage = await streamAssistantResponse(
-			currentContext,
-			newMessages,
-			config,
-			emit,
-			signal,
-			streamFn,
-		);
+		while (hasMoreToolCalls || pendingMessages.length > 0) {
+			if (!firstTurn) {
+				await emit({ type: "turn_start" });
+			} else {
+				firstTurn = false;
+			}
 
-		if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
-			await emit({ type: "turn_end", message: finalMessage, toolResults: [] });
-			await emit({ type: "agent_end", messages: newMessages });
-			return newMessages;
-		}
+			// 若本轮存在待注入的 steering 或 followUp 消息，先写入历史并发出消息事件。
+			if (pendingMessages.length > 0) {
+				for (const message of pendingMessages) {
+					await emit({ type: "message_start", message });
+					await emit({ type: "message_end", message });
+					currentContext.messages.push(message);
+					newMessages.push(message);
+				}
+				pendingMessages = [];
+			}
 
-		const toolCalls = finalMessage.content.filter(
-			(block): block is ToolCall => block.type === "toolCall",
-		);
-		const toolResults: ToolResultMessage[] = [];
+			const finalMessage = await streamAssistantResponse(
+				currentContext,
+				newMessages,
+				config,
+				emit,
+				signal,
+				streamFn,
+			);
 
-		if (toolCalls.length > 0) {
-			for (const toolCall of toolCalls) {
-				await emit({
-					type: "tool_execution_start",
-					toolCallId: toolCall.id,
-					toolName: toolCall.name,
-					args: toolCall.arguments,
-				});
+			if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
+				await emit({ type: "turn_end", message: finalMessage, toolResults: [] });
+				await emit({ type: "agent_end", messages: newMessages });
+				return newMessages;
+			}
 
-				const outcome = await executeSingleToolCall(
-					tools,
-					finalMessage,
-					toolCall,
-					currentContext,
-					config,
-					emit,
-					signal,
-				);
+			const toolCalls = finalMessage.content.filter(
+				(block): block is ToolCall => block.type === "toolCall",
+			);
+			hasMoreToolCalls = toolCalls.length > 0;
+			const toolResults: ToolResultMessage[] = [];
 
-				await emit({
-					type: "tool_execution_end",
-					toolCallId: toolCall.id,
-					toolName: toolCall.name,
-					result: outcome.result,
-					isError: outcome.isError,
-				});
+			if (hasMoreToolCalls) {
+				for (const toolCall of toolCalls) {
+					await emit({
+						type: "tool_execution_start",
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						args: toolCall.arguments,
+					});
 
-				const toolResultMessage: ToolResultMessage = {
-					role: "toolResult",
-					toolCallId: toolCall.id,
-					toolName: toolCall.name,
-					content: outcome.result.content,
-					details: outcome.result.details,
-					isError: outcome.isError,
-					timestamp: Date.now(),
-				};
-				toolResults.push(toolResultMessage);
-				currentContext.messages.push(toolResultMessage);
-				newMessages.push(toolResultMessage);
-				await emit({ type: "message_start", message: toolResultMessage });
-				await emit({ type: "message_end", message: toolResultMessage });
+					const outcome = await executeSingleToolCall(
+						tools,
+						finalMessage,
+						toolCall,
+						currentContext,
+						config,
+						emit,
+						signal,
+					);
+
+					await emit({
+						type: "tool_execution_end",
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						result: outcome.result,
+						isError: outcome.isError,
+					});
+
+					const toolResultMessage: ToolResultMessage = {
+						role: "toolResult",
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						content: outcome.result.content,
+						details: outcome.result.details,
+						isError: outcome.isError,
+						timestamp: Date.now(),
+					};
+					toolResults.push(toolResultMessage);
+					currentContext.messages.push(toolResultMessage);
+					newMessages.push(toolResultMessage);
+					await emit({ type: "message_start", message: toolResultMessage });
+					await emit({ type: "message_end", message: toolResultMessage });
+				}
 			}
 
 			await emit({ type: "turn_end", message: finalMessage, toolResults });
-			continue;
+
+			// 每轮结束后立即轮询 steering 队列（优先级高于 followUp）。
+			pendingMessages = (await config.getSteeringMessages?.()) ?? [];
 		}
 
-		await emit({ type: "turn_end", message: finalMessage, toolResults: [] });
+		// 3. 跳出内层后（不再有工具调用且 steering 为空）再轮询 followUp 队列；有消息则继续外层循环。
+		const followUpMessages = (await config.getFollowUpMessages?.()) ?? [];
+		if (followUpMessages.length > 0) {
+			pendingMessages = followUpMessages;
+			continue;
+		}
 		break;
 	}
 

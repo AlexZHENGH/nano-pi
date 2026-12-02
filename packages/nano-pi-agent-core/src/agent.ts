@@ -223,15 +223,39 @@ export class Agent {
 	 */
 	async continue(): Promise<void> {
 		// 1. 重入守卫：若 this.activeRun 存在则抛错；
+		if (this.activeRun) {
+			throw new Error("Agent 正在运行中，请等待当前运行结束后再调用 continue()。");
+		}
+
 		// 2. 检查 this._state.messages 是否为空，为空则抛错；
+		const lastMessage = this._state.messages[this._state.messages.length - 1];
+		if (!lastMessage) {
+			throw new Error("No messages to continue from");
+		}
+
 		// 3. 查看队尾消息 lastMessage：
 		//    - 若 lastMessage.role === "assistant"：
 		//      * 先尝试 this.steeringQueue.drain()，非空则调用 await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true }) 并返回；
 		//      * 再尝试 this.followUpQueue.drain()，非空则调用 await this.runPromptMessages(queuedFollowUps) 并返回；
 		//      * 若两队列皆空，抛出 Error("Cannot continue from message role: assistant")。
 		//    - 否则调用 await this.runContinuation() 原样续跑。
-		// TODO: 实现 continue() 的重入检查、队列消费与续跑分发
-		throw new Error("尚未实现 Agent.continue()");
+		if (lastMessage.role === "assistant") {
+			const queuedSteering = this.steeringQueue.drain();
+			if (queuedSteering.length > 0) {
+				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
+				return;
+			}
+
+			const queuedFollowUps = this.followUpQueue.drain();
+			if (queuedFollowUps.length > 0) {
+				await this.runPromptMessages(queuedFollowUps);
+				return;
+			}
+
+			throw new Error("Cannot continue from message role: assistant");
+		}
+
+		await this.runContinuation();
 	}
 
 	/** 中止当前正在进行的运行（若当前空闲则什么也不做）。 */
