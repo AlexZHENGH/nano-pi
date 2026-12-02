@@ -5,6 +5,13 @@
 export type Component = {
 	/** 给定终端列宽，返回组件当前渲染出的文本行数组。 */
 	render(width: number): string[];
+	/**
+	 * 可选的全屏视口渲染协议（`VStack` 与 `ScrollView` 实现）：
+	 * 给定当前视口分配的宽与高，返回严格对应 `height` 行的文本数组。
+	 * 与官方 `@earendil-works/pi-tui` 的 `[LAYOUT_NODE]` 独立求解树相比，
+	 * 该教学协议直接自顶向下传递高度，省去了鼠标选词坐标反查所需的布局树缓存。
+	 */
+	renderViewport?(width: number, height: number): string[];
 	/** 当组件获得焦点时，接收来自终端的原始按键数据。 */
 	handleInput?(data: string): void;
 	/** 通知组件清空内部渲染缓存（例如终端宽度变化或强制重绘时）。 */
