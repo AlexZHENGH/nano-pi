@@ -1,0 +1,154 @@
+在 `examples/hello-pi-tui/agent/agent-tui.ts` 中，补全 `agent.subscribe()` 事件映射、全局快捷键拦截以及 `input.onSubmit` 的空闲/引导分流：
+
+```ts
+import type { Agent, AgentToolResult } from "@earendil-works/pi-agent-core";
+import { contentText } from "@earendil-works/pi-ai";
+import {
+	Box,
+	type Container,
+	type Input,
+	matchesKey,
+	Text,
+	type TuiAltScreen,
+} from "@earendil-works/pi-tui";
+
+export function wireAgentEvents(
+	tui: TuiAltScreen,
+	agent: Agent,
+	messages: Container,
+	hooks: {
+		onStart: () => void;
+		onEnd: () => void;
+	},
+) {
+	let activeAssistantText: Text | undefined;
+	let activeAssistantBuffer = "";
+	const toolCards = new Map<string, Text>();
+
+	const readText = (result: unknown) => {
+		const typed = result as AgentToolResult<unknown> | undefined;
+		return contentText(typed?.content ?? []).trim() || "已完成";
+	};
+
+	return agent.subscribe((event) => {
+		switch (event.type) {
+			case "agent_start":
+				hooks.onStart();
+				break;
+			case "message_start":
+				if (event.message.role === "assistant") {
+					activeAssistantText = undefined;
+					activeAssistantBuffer = "";
+				}
+				break;
+			case "message_update":
+				if (event.assistantMessageEvent.type === "text_delta") {
+					activeAssistantBuffer += event.assistantMessageEvent.delta;
+					if (!activeAssistantText) {
+						activeAssistantText = new Text(
+							`[Assistant] ${activeAssistantBuffer}`,
+							0,
+							0,
+						);
+						messages.addChild(activeAssistantText);
+					} else {
+						activeAssistantText.setText(`[Assistant] ${activeAssistantBuffer}`);
+					}
+					tui.requestRender();
+				}
+				break;
+			case "tool_execution_start": {
+				const cardText = new Text(`[Tool] ${event.toolName}: 执行中...`, 0, 0);
+				const cardBox = new Box(1, 0);
+				cardBox.addChild(cardText);
+				toolCards.set(event.toolCallId, cardText);
+				messages.addChild(cardBox);
+				tui.requestRender();
+				break;
+			}
+			case "tool_execution_update": {
+				const cardText = toolCards.get(event.toolCallId);
+				if (cardText) {
+					cardText.setText(
+						`[Tool] ${event.toolName}: ${readText(event.partialResult)}`,
+					);
+					tui.requestRender();
+				}
+				break;
+			}
+			case "tool_execution_end": {
+				const cardText = toolCards.get(event.toolCallId);
+				if (cardText) {
+					const summary = readText(event.result);
+					cardText.setText(
+						event.isError
+							? `[Tool] ${event.toolName} [Error]: ${summary}`
+							: `[Tool] ${event.toolName}: ${summary}`,
+					);
+					toolCards.delete(event.toolCallId);
+					tui.requestRender();
+				}
+				break;
+			}
+			case "agent_end":
+				activeAssistantText = undefined;
+				activeAssistantBuffer = "";
+				hooks.onEnd();
+				break;
+			default:
+				break;
+		}
+	});
+}
+
+export function wireAgentInput(
+	tui: TuiAltScreen,
+	agent: Agent,
+	messages: Container,
+	input: Input,
+	onExit?: () => void,
+) {
+	tui.setFocus(input);
+	const removeListener = tui.addInputListener((data) => {
+		if (matchesKey(data, "ctrl+c")) {
+			agent.abort();
+			tui.stop();
+			onExit?.();
+			return { consume: true };
+		}
+		if (matchesKey(data, "escape") && agent.state.isStreaming) {
+			agent.abort();
+			messages.addChild(new Text("[System] 已请求中止当前回复", 0, 0));
+			tui.requestRender();
+			return { consume: true };
+		}
+		return undefined;
+	});
+
+	input.onSubmit = (raw) => {
+		const text = raw.trim();
+		if (!text) return;
+		input.setValue("");
+		if (agent.state.isStreaming) {
+			messages.addChild(new Text(`[Steer] ${text}`, 0, 0));
+			tui.requestRender();
+			agent.steer({ role: "user", content: text, timestamp: Date.now() });
+			return;
+		}
+		messages.addChild(new Text(`[User] ${text}`, 0, 0));
+		tui.requestRender();
+		void agent.prompt(text).catch((err) => {
+			const message = err instanceof Error ? err.message : String(err);
+			messages.addChild(new Text(`[System] 错误：${message}`, 0, 0));
+			tui.requestRender();
+		});
+	};
+
+	return removeListener;
+}
+```
+
+实现要点：
+
+- **原地更新与缓存失效**：无论是助手的流式文本 `activeAssistantText.setText(...)`，还是 `toolCards.get(event.toolCallId)?.setText(...)`，都只让对应 `Text` 组件的缓存失效；备用屏渲染器对比前后两帧视口行数组后，仅向终端输出发生变化的这几行。
+- **`agent_end` 统一收口**：无论一轮对话是正常结束、工具报错还是被 `Escape` 中止，`Agent` 都会发出 `agent_end` 事件，在这里统一卸载 `Loader` 并恢复状态栏，避免状态残留。

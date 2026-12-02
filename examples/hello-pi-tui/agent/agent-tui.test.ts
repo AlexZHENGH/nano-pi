@@ -29,7 +29,7 @@ function screenText(tui: TuiAltScreen): string {
 }
 
 describe("pi-tui 组装最简 Agent TUI", () => {
-	it.skip("流式输出助手文本并原地更新工具执行卡片，完成后卸载 Loader", async () => {
+	it("流式输出助手文本并原地更新工具执行卡片，完成后卸载 Loader", async () => {
 		const faux = fauxProvider();
 		faux.setResponses([
 			fauxAssistantMessage(
@@ -94,7 +94,7 @@ describe("pi-tui 组装最简 Agent TUI", () => {
 		}
 	});
 
-	it.skip("运行期按 Escape 调用 agent.abort() 中止当前工具与回复，并恢复空闲状态", async () => {
+	it("运行期按 Escape 调用 agent.abort() 中止当前工具与回复，并恢复空闲状态", async () => {
 		const faux = fauxProvider();
 		faux.setResponses([
 			fauxAssistantMessage(
@@ -172,7 +172,7 @@ describe("pi-tui 组装最简 Agent TUI", () => {
 		}
 	});
 
-	it.skip("运行期继续输入并按 Enter 触发 agent.steer() 引导，按 Ctrl+C 优雅退出", async () => {
+	it("运行期继续输入并按 Enter 触发 agent.steer() 引导，按 Ctrl+C 优雅退出", async () => {
 		const seenSteerTexts: string[] = [];
 		const faux = fauxProvider();
 		faux.setResponses([
