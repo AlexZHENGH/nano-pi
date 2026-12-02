@@ -179,25 +179,49 @@ export function isAnsiReset(seq: string): boolean {
  * @param maxWidth 允许的最大显示列宽。
  * @param ellipsis 超宽时追加的省略号，默认 `"..."`。
  */
-export function truncateToWidth(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	text: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	maxWidth: number,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	ellipsis = "...",
-): string {
+export function truncateToWidth(text: string, maxWidth: number, ellipsis = "..."): string {
 	// 1. 边界处理：
 	//    - maxWidth <= 0 时返回 ""；
 	//    - 若 visibleWidth(text) <= maxWidth，直接原样返回 text；
 	//    - 计算 ellipsisWidth = visibleWidth(ellipsis)，若 maxWidth <= ellipsisWidth，
 	//      则从 ellipsis 自身截取不超过 maxWidth 的前缀（不超出 maxWidth）直接返回。
+	if (maxWidth <= 0) return "";
+	if (visibleWidth(text) <= maxWidth) return text;
+
+	const ellipsisWidth = visibleWidth(ellipsis);
+	if (maxWidth <= ellipsisWidth) {
+		let short = "";
+		let used = 0;
+		for (const token of tokenizeAnsi(ellipsis)) {
+			if (token.type !== "grapheme") continue;
+			if (used + token.width > maxWidth) break;
+			short += token.value;
+			used += token.width;
+		}
+		return short;
+	}
+
 	// 2. 用 tokenizeAnsi(text) 遍历所有片段，目标主体预算为 budget = maxWidth - ellipsisWidth：
 	//    - 遇到 ansi token：原样拼入输出，并记录 hasAnsi = true；
 	//    - 遇到 grapheme token：若 used + token.width > budget 则停止；否则拼入并累加 used。
+	const budget = maxWidth - ellipsisWidth;
+	let out = "";
+	let used = 0;
+	let hasAnsi = false;
+
+	for (const token of tokenizeAnsi(text)) {
+		if (token.type === "ansi") {
+			out += token.value;
+			hasAnsi = true;
+			continue;
+		}
+		if (used + token.width > budget) break;
+		out += token.value;
+		used += token.width;
+	}
+
 	// 3. 拼上 ellipsis；若 hasAnsi 为 true，在末尾补上 ANSI_RESET 防止颜色泄漏。
-	// TODO: 实现按可见列宽安全截断文本
-	return "";
+	return hasAnsi ? `${out}${ellipsis}${ANSI_RESET}` : `${out}${ellipsis}`;
 }
 
 /**
@@ -206,13 +230,12 @@ export function truncateToWidth(
  * @param text 原始文本（可包含 `\n`、中文宽字符、Emoji 与 ANSI 样式）。
  * @param width 目标最大显示列宽。
  */
-export function wrapTextWithAnsi(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	text: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	width: number,
-): string[] {
+export function wrapTextWithAnsi(text: string, width: number): string[] {
 	// 1. 若 width <= 0 返回 [""]；按 /\r?\n/ 把 text 拆成多个显式段落。
+	if (width <= 0) return [""];
+	const paragraphs = text.split(/\r?\n/);
+	const lines: string[] = [];
+
 	// 2. 维护跨行活跃样式数组 activeStyles: string[]，逐段用 tokenizeAnsi(paragraph) 遍历：
 	//    - 若当前段落为空，直接向结果推入 ""；
 	//    - 遇到 ansi token：拼入当前行，并更新 activeStyles（若 isAnsiReset(token.value) 则清空，否则追加）；
@@ -221,7 +244,43 @@ export function wrapTextWithAnsi(
 	//        结束当前行（若 activeStyles 非空则行尾补 ANSI_RESET），推入结果，
 	//        新起一行并先写入 activeStyles.join("") 延续样式，重置 currentWidth = 0；
 	//      * 将 token.value 拼入当前行并累加 currentWidth。
-	// 3. 段落结束时若 activeStyles 非空且当前行有内容，补上 ANSI_RESET 后推入结果。
-	// TODO: 实现支持宽字符与 ANSI 样式延续的自动折行
-	return [""];
+	let activeStyles: string[] = [];
+
+	for (const paragraph of paragraphs) {
+		if (paragraph.length === 0) {
+			lines.push("");
+			continue;
+		}
+
+		let currentLine = activeStyles.join("");
+		let currentWidth = 0;
+
+		for (const token of tokenizeAnsi(paragraph)) {
+			if (token.type === "ansi") {
+				currentLine += token.value;
+				if (isAnsiReset(token.value)) {
+					activeStyles = [];
+				} else {
+					activeStyles.push(token.value);
+				}
+				continue;
+			}
+
+			if (currentWidth > 0 && currentWidth + token.width > width) {
+				lines.push(activeStyles.length > 0 ? `${currentLine}${ANSI_RESET}` : currentLine);
+				currentLine = activeStyles.join("");
+				currentWidth = 0;
+			}
+
+			currentLine += token.value;
+			currentWidth += token.width;
+		}
+
+		// 3. 段落结束时若 activeStyles 非空且当前行有内容，补上 ANSI_RESET 后推入结果。
+		lines.push(
+			activeStyles.length > 0 && currentWidth > 0 ? `${currentLine}${ANSI_RESET}` : currentLine,
+		);
+	}
+
+	return lines;
 }

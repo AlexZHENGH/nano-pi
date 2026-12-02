@@ -1,0 +1,78 @@
+核心实现分布在 `packages/nano-pi-tui/src/utils.ts`、`text.ts` 与 `box.ts`：
+
+```ts
+import {
+	ANSI_RESET,
+	isAnsiReset,
+	tokenizeAnsi,
+	visibleWidth,
+} from "nano-pi-tui";
+
+export function truncateExample(
+	text: string,
+	maxWidth: number,
+	ellipsis = "...",
+): string {
+	if (maxWidth <= 0) return "";
+	if (visibleWidth(text) <= maxWidth) return text;
+	const budget = maxWidth - visibleWidth(ellipsis);
+	let out = "";
+	let used = 0;
+	let hasAnsi = false;
+	for (const token of tokenizeAnsi(text)) {
+		if (token.type === "ansi") {
+			out += token.value;
+			hasAnsi = true;
+			continue;
+		}
+		if (used + token.width > budget) break;
+		out += token.value;
+		used += token.width;
+	}
+	return hasAnsi ? `${out}${ellipsis}${ANSI_RESET}` : `${out}${ellipsis}`;
+}
+
+export function wrapExample(text: string, width: number): string[] {
+	if (width <= 0) return [""];
+	const lines: string[] = [];
+	let activeStyles: string[] = [];
+	for (const paragraph of text.split(/\r?\n/)) {
+		if (paragraph.length === 0) {
+			lines.push("");
+			continue;
+		}
+		let currentLine = activeStyles.join("");
+		let currentWidth = 0;
+		for (const token of tokenizeAnsi(paragraph)) {
+			if (token.type === "ansi") {
+				currentLine += token.value;
+				activeStyles = isAnsiReset(token.value)
+					? []
+					: [...activeStyles, token.value];
+				continue;
+			}
+			if (currentWidth > 0 && currentWidth + token.width > width) {
+				lines.push(
+					activeStyles.length > 0 ? `${currentLine}${ANSI_RESET}` : currentLine,
+				);
+				currentLine = activeStyles.join("");
+				currentWidth = 0;
+			}
+			currentLine += token.value;
+			currentWidth += token.width;
+		}
+		lines.push(
+			activeStyles.length > 0 && currentWidth > 0
+				? `${currentLine}${ANSI_RESET}`
+				: currentLine,
+		);
+	}
+	return lines;
+}
+```
+
+实现要点：
+
+- **先词法切分，再按显示列宽计数**：通过 `tokenizeAnsi()` 隔离控制序列与可见字素簇，截断和折行既不会劈开 `\x1b[...m`，也不会把中文宽字符拆成半列。
+- **行尾重置 + 新行延续**：`wrapTextWithAnsi()` 用 `activeStyles` 记录当前尚未被 `\x1b[0m` 重置的样式，在折行处先补 `ANSI_RESET` 避免背景色泄漏到右侧，再在新行开头重新拼入 `activeStyles.join("")`。
+- **组件级宽度缓存**：`Text.render(width)` 以 `cachedWidth` 为键缓存结果数组，仅在 `setText()`、`invalidate()` 或终端宽度变化时重新折行，这是后续 `ScrollView` 在长对话下保持流畅的关键前提。
