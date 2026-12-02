@@ -1,8 +1,7 @@
 import {
 	Container,
 	Input,
-	type Loader,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
+	Loader,
 	matchesKey,
 	ScrollView,
 	Text,
@@ -40,7 +39,6 @@ export type InteractivePromptApp = {
  */
 export function createInteractivePrompt(
 	tui: TuiAltScreen,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	handlers: InteractivePromptHandlers,
 ): InteractivePromptApp {
 	const messages = new Container();
@@ -76,6 +74,7 @@ export function createInteractivePrompt(
 	setStatus("状态：空闲");
 
 	let busy = false;
+	let requestSeq = 0;
 	let activeLoader: Loader | undefined;
 
 	// 辅助函数：停止并卸载当前 Loader，将状态切回空闲。
@@ -91,8 +90,25 @@ export function createInteractivePrompt(
 	//    - matchesKey(data, "ctrl+c")：停止加载动画与 TUI（stopLoader() + tui.stop()），调用 handlers.onExit?.()，返回 { consume: true }；
 	//    - matchesKey(data, "escape") 且 busy 为 true：调用 stopLoader()、向 messages 追加 "[System] 已取消当前任务"、
 	//      调用 handlers.onCancel?.()，返回 { consume: true }。
-	// TODO: 设置焦点并注册 Ctrl+C / Escape 全局按键拦截
-	const removeInputListener = () => {};
+	tui.setFocus(input);
+	const removeInputListener = tui.addInputListener((data) => {
+		if (matchesKey(data, "ctrl+c")) {
+			requestSeq += 1;
+			stopLoader();
+			tui.stop();
+			handlers.onExit?.();
+			return { consume: true };
+		}
+		if (matchesKey(data, "escape") && busy) {
+			requestSeq += 1;
+			stopLoader();
+			messages.addChild(new Text("[System] 已取消当前任务", 0, 0));
+			tui.requestRender();
+			handlers.onCancel?.();
+			return { consume: true };
+		}
+		return undefined;
+	});
 
 	// 2. 绑定 input.onSubmit：
 	//    - 去除首尾空白，空字符串直接忽略；若当前 busy 也直接忽略；
@@ -100,7 +116,39 @@ export function createInteractivePrompt(
 	//    - 将 busy 置为 true，创建 Loader(tui, (s) => s, (s) => s, "处理中...") 放入 loaderSlot 并调用 start()，更新状态栏；
 	//    - 调用 handlers.onSubmit(text, done)：done(reply) 仅在本次请求仍处于活跃状态时生效——
 	//      调用 stopLoader()，向 messages 追加 Text(`[Assistant] ${reply}`, 0, 0) 并请求刷新。
-	// TODO: 实现 input.onSubmit 与 Loader 生命周期管理
+	input.onSubmit = (raw) => {
+		const text = raw.trim();
+		if (!text || busy) {
+			return;
+		}
+		input.setValue("");
+		messages.addChild(new Text(`[User] ${text}`, 0, 0));
+
+		busy = true;
+		requestSeq += 1;
+		const currentSeq = requestSeq;
+		const loader = new Loader(
+			tui,
+			(s) => s,
+			(s) => s,
+			"处理中...",
+		);
+		activeLoader = loader;
+		loaderSlot.clear();
+		loaderSlot.addChild(loader);
+		loader.start();
+		setStatus("状态：处理中（按 Escape 取消）");
+
+		handlers.onSubmit(text, (reply) => {
+			// 若本次请求已被 Escape 取消或已退出，忽略过期回调，避免污染消息流。
+			if (currentSeq !== requestSeq) {
+				return;
+			}
+			stopLoader();
+			messages.addChild(new Text(`[Assistant] ${reply}`, 0, 0));
+			tui.requestRender();
+		});
+	};
 
 	return {
 		root,
@@ -110,6 +158,7 @@ export function createInteractivePrompt(
 		input,
 		isBusy: () => busy,
 		dispose: () => {
+			requestSeq += 1;
 			stopLoader();
 			removeInputListener();
 		},
