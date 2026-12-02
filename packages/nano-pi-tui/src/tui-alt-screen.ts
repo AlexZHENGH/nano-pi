@@ -1,6 +1,19 @@
-import { type Component, Container } from "./component.ts";
+import { type Component, Container, isFocusable } from "./component.ts";
 import { ScrollView } from "./components/scroll-view.ts";
+// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
+import { matchesKey } from "./keys.ts";
 import type { Terminal } from "./terminal.ts";
+
+/**
+ * 全局输入监听器返回值：
+ * - `{ consume: true }` 表示该按键已被全局消费，不再继续传递给视口翻页或焦点组件；
+ * - `{ data: string }` 表示改写后的按键流继续向下传递；
+ * - `undefined` 表示不拦截，原样继续分发。
+ */
+export type TuiInputListenerResult = { consume?: boolean; data?: string } | undefined;
+
+/** 注册到 `TuiAltScreen.addInputListener()` 的全局按键拦截函数。 */
+export type TuiInputListener = (data: string) => TuiInputListenerResult;
 
 /**
  * 进入终端备用屏幕缓冲区并清空画布：
@@ -38,6 +51,8 @@ const FRAME_INTERVAL_MS = 16;
 export class TuiAltScreen {
 	readonly terminal: Terminal;
 	private layoutRoot?: Component;
+	private focusedComponent: Component | null = null;
+	private inputListeners = new Set<TuiInputListener>();
 	private started = false;
 	private renderPending = false;
 	private renderTimer?: ReturnType<typeof setTimeout>;
@@ -122,14 +137,49 @@ export class TuiAltScreen {
 		this.findPrimaryScrollView()?.scrollToEnd();
 	}
 
+	/** 设置当前接收键盘事件的焦点组件，并自动同步旧/新组件的 `focused` 标志。 */
+	setFocus(component: Component | null): void {
+		if (isFocusable(this.focusedComponent)) {
+			this.focusedComponent.focused = false;
+		}
+		this.focusedComponent = component;
+		if (isFocusable(component)) {
+			component.focused = true;
+		}
+		this.requestRender();
+	}
+
+	/** 注册全局按键拦截监听器，返回用于注销该监听器的清理函数。 */
+	addInputListener(listener: TuiInputListener): () => void {
+		this.inputListeners.add(listener);
+		return () => {
+			this.inputListeners.delete(listener);
+		};
+	}
+
 	/** 终端窗口尺寸变化时清空缓存并触发重绘。 */
 	protected handleResize(): void {
 		this.layoutRoot?.invalidate?.();
 		this.requestRender();
 	}
 
-	/** 原始按键入口（下一课 7.3 将在此接入全局快捷键与焦点组件分发）。 */
-	protected handleInput(_data: string): void {}
+	/**
+	 * 三级原始按键分发管线：
+	 * 1. 先按注册顺序遍历 `this.inputListeners`：
+	 *    - 若任一监听器返回 `{ consume: true }`，立即停止向下分发；
+	 *    - 若返回 `{ data }`，用新的 `data` 继续后续分发；
+	 * 2. 若未消费，再检查视口翻页快捷键：
+	 *    - `matchesKey(currentData, "pageUp")`：调用主 `ScrollView.scrollBy(-Math.max(1, primary.viewportHeight - 2))` 并返回；
+	 *    - `matchesKey(currentData, "pageDown")`：调用主 `ScrollView.scrollBy(Math.max(1, primary.viewportHeight - 2))` 并返回；
+	 * 3. 最后将 `currentData` 交给 `this.focusedComponent?.handleInput?.(currentData)`，
+	 *    并调用 `this.requestRender()` 触发视口重绘。
+	 */
+	protected handleInput(
+		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+		data: string,
+	): void {
+		// TODO: 实现全局监听 → 视口翻页 → 焦点组件三级按键分发管线
+	}
 
 	/** 递归查找布局树中标记为 `primary: true` 的 `ScrollView` 并注入重绘回调。 */
 	private findPrimaryScrollView(

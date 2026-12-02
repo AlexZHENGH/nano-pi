@@ -19,6 +19,26 @@ export type Component = {
 };
 
 /**
+ * 可获取焦点的组件契约：
+ * 当 `TuiAltScreen.setFocus(component)` 切换焦点时，框架会自动更新组件的 `focused` 标志，
+ * 让 `Input` 等组件决定是否渲染激活光标。
+ */
+export type Focusable = {
+	focused: boolean;
+};
+
+/** 运行时类型守卫：判断一个组件是否实现了 `Focusable`（带有布尔型 `focused` 字段）。 */
+export function isFocusable(
+	component: Component | null | undefined,
+): component is Component & Focusable {
+	return (
+		component != null &&
+		"focused" in component &&
+		typeof (component as Partial<Focusable>).focused === "boolean"
+	);
+}
+
+/**
  * 纵向容器组件：按添加顺序依次调用子组件的 `render(width)` 并拼接结果行数组。
  * 与官方 `@earendil-works/pi-tui` 的 `Container` 接口保持一致。
  */
