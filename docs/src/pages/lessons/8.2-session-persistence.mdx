@@ -1,0 +1,49 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "8.2 持久化会话与分叉探索"
+description: "用 SessionManager.create() 与 SessionManager.open() 将对话保存为追加式 JSONL 树，掌握跨进程断点续聊与同文件 branch() 分叉探索。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+上一课我们在 `createAgentSession()` 中传的是 `SessionManager.inMemory(cwd)`——进程一退出，对话上下文就消失了。真实编程场景里，我们既希望关掉终端明天能接着聊，又经常在尝试方案 A 走不通时，回到几轮之前改走方案 B，同时还不想弄丢方案 A 的记录。
+
+`@earendil-works/pi-coding-agent` 的 **`SessionManager`** 用一种极简而优雅的存储格式同时解决了这两个问题：**追加式 JSONL 树**。
+
+## 为什么是追加式 JSONL 树，而不是普通 JSON 数组？
+
+每一份会话文件都是一个 `.jsonl` 文件（每行一条独立 JSON）：
+
+- **第 1 行是会话头（`type: "session"`）**：记录 `version`、`id`、`cwd` 和创建时间；
+- **后续每一行是一个节点（`SessionEntry`）**：每条消息、模型切换或压缩摘要都有自己的 `id` 和指向父节点的 `parentId`；
+- **只追加，永不改写旧行**：`SessionManager` 维护一个当前叶节点指针 `leafId`。正常对话时新条目挂在当前 `leafId` 下面；当调用 `sessionManager.branch(entryId)` 把 `leafId` 拨回早期节点时，后续对话就会在同一份文件里长出一条新分支——就像对话版的 `git branch`：
+
+```mermaid
+flowchart LR
+    H["session header"] --> M1["第 1 轮（公共背景，leafId = A）"]
+    M1 --> M2A["主线第 2 轮（Redis，parent = A）"]
+    M1 --> M2B["新分支第 2 轮（SQLite，parent = A）"]
+```
+
+当 `createAgentSession()` 启动时，`SessionManager.buildSessionContext()` 会从当前 `leafId` 一路沿 `parentId` 往根回溯，只把**当前分支路径上**的消息发给模型——因此新分支既继承了公共第 1 轮背景，又完全不会看到被切走的旧分支（Redis）消息。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/8.2 8.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-coding-agent/persistence/session-store.test.ts` 中启用两条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-coding-agent/persistence/session-store.ts` 补全两处 `TODO`：
+>
+> 1. `startPersistentSession()`：调用 `SessionManager.create(options.cwd, options.sessionDir)` 创建落盘会话，配合 `SettingsManager`、`DefaultResourceLoader` 与 `createAgentSession()` 跑完首轮 `session.prompt()`，返回 `{ sessionFile, leafId, entryCount, reply }`。
+> 2. `resumePersistentSession()`：调用 `SessionManager.open(options.sessionFile)` 恢复已有 JSONL；若传入了 `options.branchFromId`，在 `createAgentSession()` 之前先调用 `sessionManager.branch(options.branchFromId)` 切回目标节点，再执行本轮 `session.prompt()` 并返回摘要。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查、测试与本地演示（可直观看到磁盘 JSONL 条目树）：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="8.2-session-persistence" tag="8.2-solution" />

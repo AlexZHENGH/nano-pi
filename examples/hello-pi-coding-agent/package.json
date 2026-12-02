@@ -3,8 +3,9 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:session",
-		"dev:session": "node --env-file-if-exists=../../.env session/cli.ts"
+		"dev": "pnpm run dev:persistence",
+		"dev:session": "node --env-file-if-exists=../../.env session/cli.ts",
+		"dev:persistence": "node --env-file-if-exists=../../.env persistence/cli.ts"
 	},
 	"dependencies": {
 		"@earendil-works/pi-ai": "1.7.0",
