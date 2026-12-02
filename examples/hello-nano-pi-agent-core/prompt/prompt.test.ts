@@ -83,7 +83,7 @@ function createScriptedStreamFn(turns: string[][]) {
 }
 
 describe("nano-pi-agent-core 有状态 Agent", () => {
-	it.skip("多轮对话自动累积 messages 历史、同步流式状态并按顺序触发订阅事件", async () => {
+	it("多轮对话自动累积 messages 历史、同步流式状态并按顺序触发订阅事件", async () => {
 		const { streamFn, seenContexts } = createScriptedStreamFn([
 			["白茶", "是微发酵茶。"],
 			["适合用", "85℃ 左右的温水冲泡。"],
@@ -122,7 +122,7 @@ describe("nano-pi-agent-core 有状态 Agent", () => {
 		expect(agent.state.streamingMessage).toBeUndefined();
 	});
 
-	it.skip("运行中再次调用 prompt() 立即抛错，且运行中修改 model/systemPrompt 只在下一次 prompt() 生效", async () => {
+	it("运行中再次调用 prompt() 立即抛错，且运行中修改 model/systemPrompt 只在下一次 prompt() 生效", async () => {
 		let releaseFirstTurn!: () => void;
 		const firstTurnGate = new Promise<void>((resolve) => {
 			releaseFirstTurn = resolve;
@@ -181,7 +181,7 @@ describe("nano-pi-agent-core 有状态 Agent", () => {
 		expect(seenSystemPrompts).toEqual(["系统提示 A", "系统提示 B"]);
 	});
 
-	it.skip("abort() 通过 AbortSignal 中止当前运行并记录 errorMessage，reset() 清空历史与错误状态", async () => {
+	it("abort() 通过 AbortSignal 中止当前运行并记录 errorMessage，reset() 清空历史与错误状态", async () => {
 		let abortedObserved = false;
 
 		const streamFn: StreamFn = (model, _context, options) => {
