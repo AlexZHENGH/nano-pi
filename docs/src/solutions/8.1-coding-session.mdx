@@ -1,0 +1,72 @@
+在 `examples/hello-pi-coding-agent/session/coding-session.ts` 中，补全两层配置加载、资源重载、`createAgentSession()` 创建与事件订阅：
+
+```ts
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { contentText } from "@earendil-works/pi-ai";
+import {
+	createAgentSession,
+	DefaultResourceLoader,
+	type ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+
+export async function runSessionExample(options: {
+	cwd: string;
+	agentDir: string;
+	modelRuntime: ModelRuntime;
+	model: Model<Api>;
+	prompt: string;
+}) {
+	const settingsManager = SettingsManager.create(options.cwd, options.agentDir);
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		settingsManager,
+	});
+	await resourceLoader.reload();
+
+	const { session } = await createAgentSession({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		modelRuntime: options.modelRuntime,
+		model: options.model,
+		settingsManager,
+		resourceLoader,
+		sessionManager: SessionManager.inMemory(options.cwd),
+	});
+
+	const toolCalls: string[] = [];
+	let finalText = "";
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "tool_execution_start") {
+			toolCalls.push(event.toolName);
+		} else if (
+			event.type === "message_end" &&
+			event.message.role === "assistant"
+		) {
+			const text = contentText(event.message.content).trim();
+			if (text) finalText = text;
+		}
+	});
+
+	try {
+		await session.prompt(options.prompt);
+		return {
+			thinkingLevel: session.thinkingLevel,
+			systemPrompt: session.systemPrompt,
+			toolNames: session.getActiveToolNames(),
+			toolCalls,
+			finalText,
+		};
+	} finally {
+		unsubscribe();
+		session.dispose();
+	}
+}
+```
+
+实现要点：
+
+- **必须先调用 `await resourceLoader.reload()`**：`DefaultResourceLoader` 构造时不会执行磁盘 I/O，调用 `reload()` 后才会扫描 `AGENTS.md`、项目配置与扩展，并把项目规则拼入 `session.systemPrompt`。
+- **用 `finally` 释放会话资源**：`session.dispose()` 会解绑内部事件监听并清理扩展运行时，避免测试进程或长驻 CLI 泄漏资源。
