@@ -12,6 +12,9 @@ export type {
 	AgentLoopConfig,
 	AgentMessage,
 	AgentState,
+	AgentTool,
+	AgentToolResult,
+	AgentToolUpdateCallback,
 	CustomAgentMessages,
 	StreamFn,
 } from "./types.ts";

@@ -6,8 +6,11 @@ import type {
 	Message,
 	Model,
 	ModelsCompleteOptions,
+	TextContent,
+	Tool,
 	ToolResultMessage,
 } from "nano-pi-ai";
+import type { Schema, Static } from "nano-pi-schema";
 
 /**
  * 供上层应用通过 TypeScript 声明合并（Declaration Merging）扩展的自定义消息注册表。
@@ -52,14 +55,68 @@ export type StreamFn = (
 ) => AssistantMessageStream | Promise<AssistantMessageStream>;
 
 /**
+ * 单次工具执行的返回值（也可作为 `onUpdate` 的中间进度返回值）。
+ * - `content`：发给模型阅读的文本内容块数组；
+ * - `details`：给界面、日志或审计逻辑读取的结构化详情，不会发送给模型；
+ * - `isError`：可选错误标记，允许工具在不抛异常的前提下主动回报失败并保留 `details`。
+ * 与官方 pi-agent-core 的差异：官方还支持 `ImageContent`、`structuredContent`、`usage` 与 `terminate`。
+ */
+export type AgentToolResult<TDetails = unknown> = {
+	content: TextContent[];
+	details: TDetails;
+	isError?: boolean;
+};
+
+/**
+ * 工具在 `execute()` 运行期间向外部推送中间进度的回调函数类型。
+ * 回调作用域绑定到当次 `execute()` 调用，调用结束后再次触发会被忽略。
+ */
+export type AgentToolUpdateCallback<TDetails = unknown> = (
+	partialResult: AgentToolResult<TDetails>,
+) => void;
+
+/**
+ * 判断类型参数 `T` 是否为 `any` 的条件类型技巧：
+ * 只有当 `T` 是 `any` 时，`1 & T` 仍为 `any`，`0 extends any` 为 `true`；
+ * 对其他任意类型（包括 `unknown`、`never` 或具体 `Schema`），`0 extends 1 & T` 均为 `false`。
+ */
+type IsAny<T> = 0 extends 1 & T ? true : false;
+
+/**
+ * 推导工具 `execute()` 的参数类型：
+ * - 传入具体 schema（如 `typeof StockArgs`）时展开为 `Static<TParameters>`（如 `{ sku: string }`）；
+ * - 传入 `any`（即用于异构工具数组的 `AgentTool<any>`）时保持 `any`，避免 `Static<any>` 退化为 `unknown` 导致逆变赋值失败。
+ */
+export type AgentToolParams<TParameters> = IsAny<TParameters> extends true
+	? // biome-ignore lint/suspicious/noExplicitAny: 配合 AgentTool<any> 容纳异构工具数组，与官方 pi-agent-core 一致
+		any
+	: Static<TParameters>;
+
+/**
+ * `nano-pi-agent-core` 的可执行工具定义：在 `nano-pi-ai` 的 `Tool` 声明之上，
+ * 补齐展示名称 `label` 以及带静态参数类型推导的 `execute()` 实现。
+ */
+export type AgentTool<TParameters extends Schema = Schema, TDetails = unknown> = Tool & {
+	label: string;
+	parameters: TParameters;
+	execute: (
+		toolCallId: string,
+		params: AgentToolParams<TParameters>,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback<TDetails>,
+	) => Promise<AgentToolResult<TDetails>>;
+};
+
+/**
  * 传入无状态 `agentLoop()` 的会话上下文快照。
  * 与 `nano-pi-ai` 的 `Context` 的区别在于：`messages` 使用可扩展的 `AgentMessage[]`，
- * 需要先经过可选的 `transformContext()` 和必需的 `convertToLlm()` 才能发给底层模型。
- * 与官方 pi-agent-core 的差异：工具列表 `tools` 将在后续课程实现 `AgentTool` 时接入。
+ * `tools` 使用可执行工具 `AgentTool[]`，循环会自动把它们转成标准 `Context` 发给底层模型。
  */
 export type AgentContext = {
 	systemPrompt: string;
 	messages: AgentMessage[];
+	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组因函数参数逆变需要 any，与官方 pi-agent-core 一致
+	tools?: AgentTool<any>[];
 };
 
 /**
@@ -84,10 +141,10 @@ export type AgentLoopConfig = {
 
 /**
  * `agentLoop()` 向外推送的生命周期事件辨别联合（以 `type` 字段区分事件种类）。
- * 一次单轮对话的事件顺序为：
- * `agent_start` → `turn_start` → 用户 `message_start`/`message_end` →
- * 助手 `message_start` → 若干 `message_update` → 助手 `message_end` → `turn_end` → `agent_end`。
- * 与官方 pi-agent-core 的差异：工具执行事件 `tool_execution_*` 将在后续实现 `AgentTool` 时补入。
+ * 带工具调用时，一个 Turn 在助手消息结束后会依次产出 `tool_execution_start`、`tool_execution_update`（可选）、
+ * `tool_execution_end` 以及对应 `toolResult` 消息的 `message_start`/`message_end`，随后以 `turn_end` 结算并进入下一轮。
+ * 与官方 pi-agent-core 的差异：官方把 `tool_execution_end.result` 与 `partialResult` 标为 `any`，
+ * 这里直接收紧为 `AgentToolResult<unknown>`，消费方无需手动补标类型。
  */
 export type AgentEvent =
 	| { type: "agent_start" }
@@ -100,7 +157,22 @@ export type AgentEvent =
 			message: AssistantMessage;
 			assistantMessageEvent: AssistantMessageEvent;
 	  }
-	| { type: "message_end"; message: AgentMessage };
+	| { type: "message_end"; message: AgentMessage }
+	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: unknown }
+	| {
+			type: "tool_execution_update";
+			toolCallId: string;
+			toolName: string;
+			args: unknown;
+			partialResult: AgentToolResult<unknown>;
+	  }
+	| {
+			type: "tool_execution_end";
+			toolCallId: string;
+			toolName: string;
+			result: AgentToolResult<unknown>;
+			isError: boolean;
+	  };
 
 /**
  * `Agent.subscribe()` 接收的事件监听器签名。
@@ -111,20 +183,24 @@ export type AgentEventListener = (event: AgentEvent, signal: AbortSignal) => Pro
 
 /**
  * 有状态 `Agent` 对外暴露的运行时状态快照。
- * 与官方 pi-agent-core 的差异：官方还包含 `thinkingLevel`、`tools` 与 `pendingToolCalls`，
- * 其中 `tools` 与 `pendingToolCalls` 将在下一课实现 `AgentTool` 时接入。
+ * 与官方 pi-agent-core 的差异：官方还包含 `thinkingLevel`。
  */
 export type AgentState = {
 	/** 当前系统提示词；运行中修改会在下一次 `prompt()` 启动时生效。 */
 	systemPrompt: string;
 	/** 当前使用的模型；运行中修改会在下一次 `prompt()` 启动时生效。 */
 	model: Model;
+	/** 当前可供模型调用的可执行工具列表；运行中修改会在下一次 `prompt()` 启动时生效。 */
+	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组因函数参数逆变需要 any，与官方 pi-agent-core 一致
+	tools: AgentTool<any>[];
 	/** 跨多轮对话持续累积的完整消息历史。 */
 	messages: AgentMessage[];
 	/** 标记 Agent 当前是否处于活跃运行状态。 */
 	isStreaming: boolean;
 	/** 流式生成中的当前消息快照，空闲时为 `undefined`。 */
 	streamingMessage: AgentMessage | undefined;
+	/** 当前正在执行中的工具调用 ID 集合。 */
+	pendingToolCalls: Set<string>;
 	/** 最近一次运行遇到的错误信息，正常运行时为 `undefined`。 */
 	errorMessage: string | undefined;
 };
