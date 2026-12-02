@@ -20,9 +20,7 @@ const LEAVE_ALT_SCREEN = "\x1b[?1049l";
  * - `\x1b[?2026h`（开启）：告知终端先缓冲后续写入，暂不刷新到屏幕；
  * - `\x1b[?2026l`（结束）：一次性原子提交本帧所有变更，消除高频重绘导致的画面撕裂与闪烁。
  */
-// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 const SYNC_START = "\x1b[?2026h";
-// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 const SYNC_END = "\x1b[?2026l";
 
 /** 帧率节流间隔（约 60fps），把高频流式更新合并到同一帧输出。 */
@@ -47,9 +45,7 @@ export class TuiAltScreen {
 
 	// 上一帧的视口快照，用于按行差分与 getScreenLines() 测试断言。
 	private previousLines: string[] = [];
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private previousWidth = 0;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private previousHeight = 0;
 
 	constructor(terminal: Terminal) {
@@ -167,6 +163,36 @@ export class TuiAltScreen {
 	 * 6. 更新 this.previousLines、this.previousWidth 与 this.previousHeight。
 	 */
 	protected doRender(): void {
-		// TODO: 实现备用屏按行差分渲染与 CSI 2026 同步输出
+		const width = Math.max(1, this.terminal.columns);
+		const height = Math.max(1, this.terminal.rows);
+
+		const rendered = this.layoutRoot?.renderViewport
+			? this.layoutRoot.renderViewport(width, height)
+			: (this.layoutRoot?.render(width) ?? []);
+		const nextLines = rendered.slice(0, height);
+		while (nextLines.length < height) {
+			nextLines.push("");
+		}
+
+		const fullRedraw =
+			width !== this.previousWidth ||
+			height !== this.previousHeight ||
+			this.previousLines.length !== height;
+
+		const chunks: string[] = [];
+		for (let r = 0; r < height; r += 1) {
+			if (fullRedraw || nextLines[r] !== this.previousLines[r]) {
+				// CSI row;1H（CUP）绝对定位到第 r+1 行第 1 列；CSI 2K（EL）清除该行旧内容后再写入新行。
+				chunks.push(`\x1b[${r + 1};1H\x1b[2K${nextLines[r]}`);
+			}
+		}
+
+		if (chunks.length > 0) {
+			this.terminal.write(`${SYNC_START}${chunks.join("")}${SYNC_END}`);
+		}
+
+		this.previousLines = nextLines;
+		this.previousWidth = width;
+		this.previousHeight = height;
 	}
 }

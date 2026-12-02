@@ -46,24 +46,102 @@ function isStackEntry(child: StackChild): child is StackEntry {
  */
 export function allocateStackSizes(
 	entries: readonly StackEntry[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	intrinsicSizes: readonly number[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	availableHeight: number,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	gap: number,
 ): number[] {
 	// 1. 若 entries 为空直接返回 []；计算总间隔 totalGap = gap * Math.max(0, entries.length - 1)
 	//    与可分配净高度 budget = Math.max(0, availableHeight - totalGap)。
+	if (entries.length === 0) return [];
+	const totalGap = gap * Math.max(0, entries.length - 1);
+	const budget = Math.max(0, Math.floor(availableHeight) - totalGap);
+
 	// 2. 为每个子项计算初始高度 sizes[i]：
 	//    - basis 为有限数字时取 Math.max(0, Math.floor(basis))，否则取 intrinsicSizes[i]；
 	//    - 用 [minSize ?? 0, maxSize ?? Infinity] 钳位。
+	const minSizes = entries.map((e) => Math.max(0, Math.floor(e.minSize ?? 0)));
+	const maxSizes = entries.map((e) =>
+		e.maxSize === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(e.maxSize)),
+	);
+	const sizes = entries.map((entry, i) => {
+		const base =
+			typeof entry.basis === "number" && Number.isFinite(entry.basis)
+				? Math.max(0, Math.floor(entry.basis))
+				: Math.max(0, Math.floor(intrinsicSizes[i] ?? 0));
+		return Math.max(minSizes[i], Math.min(maxSizes[i], base));
+	});
+
 	// 3. 计算剩余高度 remaining = budget - sum(sizes)：
 	//    - 若 remaining > 0：按 grow > 0 的权重把剩余行分配给未达 maxSize 的子项（注意整数取整后余数逐项分摊，避免丢行）；
 	//    - 若 remaining < 0：按 shrink > 0 的权重从高于 minSize 的子项中扣减超出部分（同样避免扣穿 minSize）。
+	let remaining = budget - sizes.reduce((sum, n) => sum + n, 0);
+
+	while (remaining > 0) {
+		const growable = entries
+			.map((e, i) => ({ index: i, weight: Math.max(0, e.grow ?? 0) }))
+			.filter(({ index, weight }) => weight > 0 && sizes[index] < maxSizes[index]);
+		if (growable.length === 0) break;
+
+		const totalWeight = growable.reduce((sum, item) => sum + item.weight, 0);
+		let distributed = 0;
+		for (const { index, weight } of growable) {
+			const share = Math.floor((remaining * weight) / totalWeight);
+			const cap = maxSizes[index] - sizes[index];
+			const delta = Math.min(share, cap);
+			sizes[index] += delta;
+			distributed += delta;
+		}
+		remaining -= distributed;
+
+		// 处理整数除法余数：逐个加 1 直到余数分完或全部达到上限。
+		if (distributed === 0 && remaining > 0) {
+			let progressed = false;
+			for (const { index } of growable) {
+				if (remaining <= 0) break;
+				if (sizes[index] < maxSizes[index]) {
+					sizes[index] += 1;
+					remaining -= 1;
+					progressed = true;
+				}
+			}
+			if (!progressed) break;
+		}
+	}
+
+	while (remaining < 0) {
+		const shrinkable = entries
+			.map((e, i) => ({ index: i, weight: Math.max(0, e.shrink ?? 0) }))
+			.filter(({ index, weight }) => weight > 0 && sizes[index] > minSizes[index]);
+		if (shrinkable.length === 0) break;
+
+		const deficit = -remaining;
+		const totalWeight = shrinkable.reduce((sum, item) => sum + item.weight, 0);
+		let reduced = 0;
+		for (const { index, weight } of shrinkable) {
+			const share = Math.floor((deficit * weight) / totalWeight);
+			const room = sizes[index] - minSizes[index];
+			const delta = Math.min(share, room);
+			sizes[index] -= delta;
+			reduced += delta;
+		}
+		remaining += reduced;
+
+		if (reduced === 0 && remaining < 0) {
+			let progressed = false;
+			for (const { index } of shrinkable) {
+				if (remaining >= 0) break;
+				if (sizes[index] > minSizes[index]) {
+					sizes[index] -= 1;
+					remaining += 1;
+					progressed = true;
+				}
+			}
+			if (!progressed) break;
+		}
+	}
+
 	// 4. 返回最终分配高度数组 sizes。
-	// TODO: 实现 VStack 纵向弹性高度分配算法
-	return entries.map(() => 0);
+	return sizes;
 }
 
 /**
