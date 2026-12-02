@@ -1,0 +1,38 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "6. 使用 @earendil-works/pi-tui"
+description: "聚焦最简 Coding Agent TUI 所需的最小组件集，学习 TuiAltScreen 备用屏差分渲染、VStack 与 ScrollView 视口布局、焦点输入及与 Agent 联动。"
+---
+
+前几章的命令行示例都是用 `readline` 加 `console.log()` 顺序打印的：每当需要同时展示流式回复、工具执行卡片、加载动画、底部固定输入框和状态栏时，纯行式输出很快就会捉襟见肘——既无法原地刷新正在生成的消息，也难以在运行期间响应快捷键（如按 `Escape` 中止、按 `Ctrl+C` 优雅退出）。
+
+`@earendil-works/pi-tui` 是 Pi 的终端 UI 框架。它没有走“每帧整屏清空重画”的粗暴路线，而是采用 **组件树 + 按行差分渲染 + 同步输出**（Synchronized Output，CSI 2026）的模型，让终端界面在高频流式刷新下依然稳定无闪烁。
+
+## 本章聚焦的最小组件集
+
+官方 `@earendil-works/pi-tui` 除了核心引擎外，还内置了主屏渲染器（`TuiMainScreen`）、多行编辑器（`Editor`）、Markdown 渲染、全屏搜索、自定义鼠标选词复制、Kitty 图片协议、LaTeX 与原生剪贴板模块。为了在第 7 章亲手实现精炼可用的 `nano-pi-tui`，本章与第 7 章统一聚焦 **`TuiAltScreen`（备用全屏模式，与 `pi-coding-agent` 默认的 `fullscreen` 模式一致）** 及搭建最简 Coding Agent TUI 所需的最小组件集：
+
+- **渲染引擎与终端抽象**：备用屏渲染器 `TuiAltScreen`（固定 `rows × columns` 画布与绝对行号定位）、`ProcessTerminal`、便于离线测试的虚拟 `Terminal`，以及统一的 `Component` 接口（`render(width): string[]`、`handleInput?(data)`、`invalidate()`）。
+- **视口与展示组件**：`VStack`（按固定高度与 `grow: 1` 弹性伸缩切分全屏视口）、`ScrollView`（按 `scrollTop` 切片可见区域、自动跟随底部与滚动）、`Container`（纵向容器）、`Text`（自动换行与流式更新）、`Box`（带内边距的卡片容器）、`TruncatedText`（单行截断标题/状态栏）与 `Loader`（加载动画）。
+- **焦点与输入交互**：单行输入框 `Input`、焦点管理 `setFocus()`、全局按键监听 `addInputListener()` 与按键匹配 `matchesKey()`。
+
+```mermaid
+flowchart TD
+    App["应用逻辑 / Agent 事件回调"] -- "修改组件内容 + requestRender()" --> TUI["TuiAltScreen（固定视口 + 按行差分）"]
+    TUI -- "VStack + ScrollView 按 scrollTop 切片" --> Tree["标题 / ScrollView(消息流) / Loader / Input / 状态栏"]
+    TUI -- "仅输出变化行的绝对坐标 ANSI 序列" --> Term["Terminal（ProcessTerminal / 虚拟终端）"]
+    Term -- "原始按键与滚轮流 onInput(data)" --> TUI
+    TUI -- "全局监听 → 焦点组件 handleInput()" --> Focus["Input / ScrollView"]
+```
+
+> [!NOTE]
+>
+> **为什么 `pi-tui` 不采用 React / Ink 这类响应式方案？** 声明式框架（如 Ink）用 JSX 和 Flexbox 降低了多面板、复杂状态联动的开发门槛，但终端的渲染目标不是持久化的 DOM 树，而是按列宽排版的一维行数组 `string[]`；高频流式输出下，终端体验的真正瓶颈在于按行差分、CSI 2026 同步输出和光标控制，而这些恰好容易被 VDOM / Reconciler 层遮蔽。`pi-tui` 选择命令式组件树配合组件级宽度缓存，既省去了 JSX 编译链与布局引擎开销，又能让 `agent.subscribe()` 直接调用 `setText()` 与 `requestRender()` 精确控制每一帧；代价是开发者需要显式触发刷新，且鼠标命中需要由容器额外记录子组件的行区间（如官方的 `MouseRegion`）。
+>
+> **为什么本章与第 7 章选择备用屏（`TuiAltScreen`）而不是主屏（`TuiMainScreen`）？** `pi-coding-agent` 同时支持两种模式（默认 `fullscreen` 备用屏，也可通过 `--tui-mode regular` 切回主屏）。主屏模式虽能借用终端原生滚动历史，但光标无法回到已滚出视口的行——一旦视口上方的内容变化（例如展开旧工具输出）或窗口缩放，就只能整屏重绘，实现上也充斥着相对光标算术与滚动边界判断。备用屏模式把组件树渲染出的完整行数组（借助组件缓存避免重排）当作虚拟文档，由 `ScrollView` 按 `scrollTop` 裁出视口内的几十行，每行直接用绝对坐标 `\x1b[row;1H` 做按行差分：既能固定顶部标题与底部输入框，第 7 章自己实现时核心渲染逻辑反而更简洁稳定（在省略自定义鼠标选词复制时，终端内复制文字按住 `Option` / `Shift` 即可，与 `vim` / `tmux` 一致）。
+
+## 本章路线
+
+- **6.1 渲染终端界面与基础布局**。认识 `TuiAltScreen`、`VStack`、`ScrollView` 与虚拟 `Terminal`，组合 `Container`、`Text`、`Box` 与 `TruncatedText` 搭建顶部固定、中间可滚动、底部固定的全屏面板，并验证视口内按行差分渲染。
+- **6.2 处理终端输入与快捷键**。在全屏底部固定单行 `Input` 与 `Loader`，用 `setFocus()`、`addInputListener()` 和 `matchesKey()` 实现提交、翻页滚动、`Escape` 取消与 `Ctrl+C` 退出。
+- **6.3 组装最简 Agent TUI**。把可滚动消息流、工具卡片、加载指示、底部输入框和状态栏接到 `Agent` 事件流上，实现无闪烁全屏流式对话、`Escape` 中止与 `Ctrl+C` 退出。
