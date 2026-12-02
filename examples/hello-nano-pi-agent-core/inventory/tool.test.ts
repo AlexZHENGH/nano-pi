@@ -104,7 +104,7 @@ function createToolScriptedStreamFn(
 }
 
 describe("nano-pi-agent-core AgentTool 与多 Turn 工具循环", () => {
-	it.skip("自动完成两轮工具循环：发出完整事件序列、透传 details 并输出最终汇总", async () => {
+	it("自动完成两轮工具循环：发出完整事件序列、透传 details 并输出最终汇总", async () => {
 		const agent = new Agent({
 			initialState: {
 				systemPrompt: "你是仓库库存助手。",
@@ -172,7 +172,7 @@ describe("nano-pi-agent-core AgentTool 与多 Turn 工具循环", () => {
 		);
 	});
 
-	it.skip("工具抛异常或参数校验失败时自动转为 isError: true 的 toolResult 回传给模型", async () => {
+	it("工具抛异常或参数校验失败时自动转为 isError: true 的 toolResult 回传给模型", async () => {
 		const agent = new Agent({
 			initialState: {
 				systemPrompt: "你是仓库库存助手。",
@@ -228,7 +228,7 @@ describe("nano-pi-agent-core AgentTool 与多 Turn 工具循环", () => {
 		expect(observer.replies).toEqual(["已收到错误详情，请核对商品编号。"]);
 	});
 
-	it.skip("支持 onUpdate 进度上报（结束后忽略脏更新）并在执行期维护 pendingToolCalls", async () => {
+	it("支持 onUpdate 进度上报（结束后忽略脏更新）并在执行期维护 pendingToolCalls", async () => {
 		const ProgressArgs = obj({ task: str() });
 		let leakedOnUpdate:
 			| ((partial: {

@@ -6,7 +6,6 @@ import {
 	type Message,
 	type ToolCall,
 	type ToolResultMessage,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	validateToolCall,
 } from "nano-pi-ai";
 import type {
@@ -169,16 +168,11 @@ type ToolExecutionOutcome = {
  * 执行单次工具调用：按名称查找工具、用 `validateToolCall()` 校验参数、
  * 传入作用域受限的 `onUpdate` 回调运行 `execute()`，并将所有查找/校验/执行异常收敛为 `isError: true` 结果。
  */
-// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 async function executeSingleToolCall(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组因函数参数逆变需要 any，与官方 pi-agent-core 一致
 	tools: AgentTool<any>[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	toolCall: ToolCall,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	emit: AgentEventSink,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	signal: AbortSignal | undefined,
 ): Promise<ToolExecutionOutcome> {
 	// 1. 按 toolCall.name 查找目标工具并用 validateToolCall(tools, toolCall) 校验参数；
@@ -187,11 +181,41 @@ async function executeSingleToolCall(
 	//    在 finally 中把 active 置为 false，防止工具结束后继续推送脏进度。
 	// 3. 调用 tool.execute(toolCall.id, validatedArgs, signal, onUpdate)，返回 { result, isError: Boolean(result.isError) }；
 	//    若抛异常则捕获并返回 { result: { content: [{ type: "text", text: message }], details: {} }, isError: true }。
-	// TODO: 实现工具查找、参数校验、受限 onUpdate 进度上报以及异常转 isError: true
-	return {
-		result: { content: [{ type: "text", text: "" }], details: {} },
-		isError: true,
-	};
+	try {
+		const tool = tools.find((item) => item.name === toolCall.name);
+		if (!tool) {
+			throw new Error(`未找到名为 "${toolCall.name}" 的工具。`);
+		}
+		const validatedArgs = validateToolCall(tools, toolCall);
+
+		let active = true;
+		const onUpdate = (partialResult: AgentToolResult<unknown>) => {
+			if (!active) return;
+			void emit({
+				type: "tool_execution_update",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				args: toolCall.arguments,
+				partialResult,
+			});
+		};
+
+		try {
+			const result = await tool.execute(toolCall.id, validatedArgs, signal, onUpdate);
+			return { result, isError: Boolean(result.isError) };
+		} finally {
+			active = false;
+		}
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		return {
+			result: {
+				content: [{ type: "text", text: message }],
+				details: {},
+			},
+			isError: true,
+		};
+	}
 }
 
 /**
@@ -232,17 +256,78 @@ export async function runAgentLoop(
 	//        构造带 details 的 ToolResultMessage 写入 currentContext.messages 与 newMessages，
 	//        并发出该 toolResult 的 message_start / message_end；全部完成后发出带 toolResults 的 turn_end，继续下一轮；
 	//      * 若为空：发出 turn_end(toolResults: []) 并跳出循环。
-	// TODO: 将下方单轮调用扩展为多 Turn 工具循环
-	const finalMessage = await streamAssistantResponse(
-		currentContext,
-		newMessages,
-		config,
-		emit,
-		signal,
-		streamFn,
-	);
-	const toolResults: ToolResultMessage[] = [];
-	await emit({ type: "turn_end", message: finalMessage, toolResults });
+	let firstTurn = true;
+	const tools = currentContext.tools ?? [];
+
+	while (true) {
+		if (!firstTurn) {
+			await emit({ type: "turn_start" });
+		} else {
+			firstTurn = false;
+		}
+
+		const finalMessage = await streamAssistantResponse(
+			currentContext,
+			newMessages,
+			config,
+			emit,
+			signal,
+			streamFn,
+		);
+
+		if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
+			await emit({ type: "turn_end", message: finalMessage, toolResults: [] });
+			await emit({ type: "agent_end", messages: newMessages });
+			return newMessages;
+		}
+
+		const toolCalls = finalMessage.content.filter(
+			(block): block is ToolCall => block.type === "toolCall",
+		);
+		const toolResults: ToolResultMessage[] = [];
+
+		if (toolCalls.length > 0) {
+			for (const toolCall of toolCalls) {
+				await emit({
+					type: "tool_execution_start",
+					toolCallId: toolCall.id,
+					toolName: toolCall.name,
+					args: toolCall.arguments,
+				});
+
+				const outcome = await executeSingleToolCall(tools, toolCall, emit, signal);
+
+				await emit({
+					type: "tool_execution_end",
+					toolCallId: toolCall.id,
+					toolName: toolCall.name,
+					result: outcome.result,
+					isError: outcome.isError,
+				});
+
+				const toolResultMessage: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: toolCall.id,
+					toolName: toolCall.name,
+					content: outcome.result.content,
+					details: outcome.result.details,
+					isError: outcome.isError,
+					timestamp: Date.now(),
+				};
+				toolResults.push(toolResultMessage);
+				currentContext.messages.push(toolResultMessage);
+				newMessages.push(toolResultMessage);
+				await emit({ type: "message_start", message: toolResultMessage });
+				await emit({ type: "message_end", message: toolResultMessage });
+			}
+
+			await emit({ type: "turn_end", message: finalMessage, toolResults });
+			continue;
+		}
+
+		await emit({ type: "turn_end", message: finalMessage, toolResults: [] });
+		break;
+	}
 
 	// 3. 所有 Turn 结束后发出唯一的 agent_end 并返回本次新增消息列表。
 	await emit({ type: "agent_end", messages: newMessages });
