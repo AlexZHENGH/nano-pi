@@ -112,7 +112,7 @@ function createScriptedStreamFn(turns: ScriptTurn[]): StreamFn {
 }
 
 describe("nano-pi-agent-core 工具钩子、双消息队列与 continue()", () => {
-	it.skip("beforeToolCall 只读拦截跳过 execute() 与 afterToolCall，关闭只读后放行并追加审计标记", async () => {
+	it("beforeToolCall 只读拦截跳过 execute() 与 afterToolCall，关闭只读后放行并追加审计标记", async () => {
 		let executeCalls = 0;
 		let stockCount = 7;
 		let readOnly = true;
@@ -208,7 +208,7 @@ describe("nano-pi-agent-core 工具钩子、双消息队列与 continue()", () =
 		}
 	});
 
-	it.skip("steer() 在工具 Turn 后立即注入且优先于 followUp()，支持 one-at-a-time 与 all 模式", async () => {
+	it("steer() 在工具 Turn 后立即注入且优先于 followUp()，支持 one-at-a-time 与 all 模式", async () => {
 		const seenUserPrompts: string[][] = [];
 
 		const agent = new Agent({
@@ -308,7 +308,7 @@ describe("nano-pi-agent-core 工具钩子、双消息队列与 continue()", () =
 		expect(batchSeen).toEqual([["初始问题"], ["初始问题", "追问一", "追问二"]]);
 	});
 
-	it.skip("continue() 支持队尾为 user 原样续跑与队尾为 assistant 时消费队列，队列为空则抛错", async () => {
+	it("continue() 支持队尾为 user 原样续跑与队尾为 assistant 时消费队列，队列为空则抛错", async () => {
 		const agent = new Agent({
 			initialState: {
 				model: TEST_MODEL,
