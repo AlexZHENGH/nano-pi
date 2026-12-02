@@ -1,0 +1,62 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "6.1 渲染终端界面与基础布局"
+description: "理解 TuiAltScreen 的备用屏绝对坐标差分渲染，组合 VStack、ScrollView、Container、Text、Box 与 TruncatedText 搭建全屏对话面板。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在终端里做流式 Agent 界面，最常见的坑是“每次收到新分片就清屏重画”——这不仅会引起剧烈闪烁，也很难把顶部标题与底部输入/状态栏稳稳固定在视口两端。
+
+`@earendil-works/pi-tui` 的备用屏渲染器 **`TuiAltScreen`** 用三层抽象解决了这个问题：
+
+1. **统一的 `Component` 契约**：每个组件都实现 `render(width: number): string[]`，给定终端列宽返回它占据的文本行数组；`Text` 负责自动折行，`TruncatedText` 负责单行截断，`Box` 负责内边距与背景，`Container` 负责纵向拼接子组件。
+2. **视口弹性布局（`VStack` + `ScrollView`）**：`VStack` 按终端总高度 `rows` 分配空间，把固定高度的顶部标题和底部状态栏钉在上下两端，把中间剩余高度交给 `{ component: scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 }`；`ScrollView` 把 `messages` 渲染出的完整行数组当作虚拟文档，按 `scrollTop` 裁出当前可见的那几十行（并在 `follow: "end"` 时自动跟随最新消息）。
+3. **备用屏按行差分渲染（`TuiAltScreen`）**：启动时切入终端备用缓冲区（`\x1b[?1049h`），每帧只对比新旧视口中这 `rows` 行；发生变化的行直接通过绝对坐标 `\x1b[row;1H` 配合同步输出（CSI 2026）原地覆写，未变化的标题与工具卡片根本不会重新输出；退出时切回主屏（`\x1b[?1049l`）。
+
+## 最小全屏对话面板的组件树
+
+```mermaid
+flowchart TD
+    TUI["TuiAltScreen（setLayoutRoot）"] --> Root["root: VStack（gap: 1）"]
+    Root --> Header["TruncatedText（顶部固定标题）"]
+    Root --> Scroll["ScrollView（grow: 1，follow: end）"]
+    Root --> Status["statusContainer: Container → TruncatedText（底部固定状态栏）"]
+    Scroll --> Msgs["messages: Container（纵向消息流）"]
+    Msgs --> U["Text（[User] 用户消息）"]
+    Msgs --> Card["Box(1, 0) → Text（[Tool] 工具卡片）"]
+    Msgs --> A["Text（[Assistant] 可原地 setText 的流式回复）"]
+```
+
+核心组件构造方式如下：
+
+- `new VStack(children, { gap: 1 })`：纵向弹性布局，普通组件占自身自然高度，`{ component, basis: 0, grow: 1, shrink: 1, minSize: 1 }` 占据剩余视口高度。
+- `new ScrollView(messages, { follow: "end", primary: true, scrollbar: "auto" })`：包裹可增长的消息列表，超出视口时自动贴底滚动并按需显示滚动条。
+- `new Text(text, paddingX, paddingY)`：支持自动换行，流式更新时调用 `text.setText(next)` 即可使缓存失效并等待下次渲染。
+- `new Box(paddingX, paddingY, bgFn?)`：给内部子组件统一加上水平/垂直内边距和可选背景色，适合包裹工具调用卡片。
+- `new TruncatedText(text, paddingX, paddingY)`：强制单行截断并追加 `...`，防止标题栏和状态栏在窄屏下折行。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/6.1 6.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-tui/layout/layout.test.ts` 中启用两条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-tui/layout/layout.ts` 补全 `buildTranscriptLayout()` 中的两处 `TODO`：
+>
+> 1. 创建 `messages`、`ScrollView(messages, { follow: "end", primary: true, scrollbar: "auto" })` 与包裹 `new TruncatedText(options.initialStatus)` 的 `statusContainer`，用 `new VStack([new TruncatedText(options.title), { component: scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 }, statusContainer], { gap: 1 })` 组装根布局，再调用 `tui.setLayoutRoot(root)`。
+> 2. 实现四个控制方法（每次变更后调用 `tui.requestRender()`）：
+>    - `appendMessage(role, content)`：创建 `new Text(...)`（前缀 `[User]` 或 `[Assistant]`，`paddingX = 0, paddingY = 0`）挂进 `messages`；若 `role === "assistant"` 则记录该实例引用。
+>    - `appendToolCard(toolName, summary)`：创建 `new Box(1, 0)`，内部加入 ``new Text(`[Tool] ${toolName}: ${summary}`, 0, 0)``，再挂进 `messages`。
+>    - `updateAssistantText(text)`：复用最近一条助手 `Text` 并调用 ``setText(`[Assistant] ${text}`)``（若尚无助手消息则先追加一条）。
+>    - `setStatus(status)`：清空 `statusContainer` 并放入新的 `new TruncatedText(status)`。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查与测试；然后在终端里运行 `pnpm dev`，观察备用屏模式下的全屏固定布局与无闪烁流式刷新效果：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="6.1-tui-layout" tag="6.1-solution" />

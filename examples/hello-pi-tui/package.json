@@ -1,0 +1,12 @@
+{
+	"name": "hello-pi-tui",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:layout",
+		"dev:layout": "node layout/cli.ts"
+	},
+	"dependencies": {
+		"@earendil-works/pi-tui": "1.7.0"
+	}
+}
