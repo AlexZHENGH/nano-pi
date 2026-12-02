@@ -22,10 +22,17 @@ export {
 	type StackOptions,
 	VStack,
 } from "./components/v-stack.ts";
-export { type KeyId, matchesKey } from "./keys.ts";
+export {
+	isSgrMouseSequence,
+	type KeyId,
+	matchesKey,
+	parseSgrWheel,
+	SGR_MOUSE_PREFIX,
+} from "./keys.ts";
 export { ProcessTerminal, type Terminal } from "./terminal.ts";
 export {
 	TuiAltScreen,
+	type TuiAltScreenOptions,
 	type TuiInputListener,
 	type TuiInputListenerResult,
 } from "./tui-alt-screen.ts";
