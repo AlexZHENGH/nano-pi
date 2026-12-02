@@ -1,0 +1,64 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "6.2 处理终端输入与快捷键"
+description: "用 Input、Loader、setFocus()、addInputListener() 和 matchesKey() 搭建可交互终端表单，并用虚拟终端模拟按键流测试。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiTuiInputDemo from "../../components/PiTuiInputDemo.tsx";
+
+上一课解决了“怎么把组件树无闪烁地画到终端上”，本课补齐另一半：**终端如何接管原始按键流，把字符送给当前聚焦的输入框，同时让全局快捷键在任何状态下都能及时生效**。
+
+点击下方终端区域，直接输入文字并按 `Enter` 提交；在加载动画旋转期间按 `Escape` 体验中途取消，或按 `Ctrl+C` 重置画面：
+
+<PiTuiInputDemo client:load />
+
+## 原始模式下的按键流转路径
+
+调用 `tui.start()` 后，`ProcessTerminal` 会把标准输入切入原始模式（raw mode）：此时按 `Ctrl+C` 不再由操作系统直接发出 `SIGINT` 杀掉进程，而是作为字节 `"\x03"` 送进 TUI 的输入管线。按键在 `TuiAltScreen` 中按固定顺序流转：
+
+```mermaid
+flowchart TD
+    Raw["Terminal 收到原始按键流 data"] --> Global["遍历 tui.addInputListener() 全局监听器"]
+    Global -- "返回 { consume: true }" --> Done["事件已消费，不再向下传递"]
+    Global -- "未消费" --> Focus["交给 tui.setFocus(component) 指定的焦点组件"]
+    Focus --> Handle["调用 focusedComponent.handleInput(data)"]
+    Handle --> Update["Input 更新编辑缓冲区 / 触发 onSubmit"]
+    Update --> Render["tui.requestRender() 差分重绘"]
+```
+
+这种两级分发让全局控制和局部编辑彻底解耦：
+
+- **全局拦截（`tui.addInputListener` + `matchesKey`）**：适合处理 `ctrl+c`（优雅清理并退出）和 `escape`（在任务运行期间取消操作）。返回 `{ consume: true }` 即可阻止按键继续落入输入框。
+- **焦点组件（`tui.setFocus(input)`）**：只有被设为焦点的组件才会收到未消费的按键，同时它的 `focused` 标志会被置为 `true`（渲染光标）。
+- **单行 `Input` 与多行 `Editor`**：本课和第 7 章聚焦单行 `Input`（支持左右移动光标、删除、`placeholder` 与 `onSubmit` 回调），足够支撑最简 Coding Agent TUI；官方 `@earendil-works/pi-tui` 还提供支持多行折行、撤销栈和斜杠命令补全（`CombinedAutocompleteProvider`）的 `Editor`。
+
+## 用 `Loader` 展示异步运行状态
+
+`Loader` 继承自 `Text`，内部按固定间隔（默认 80ms）轮播旋转字符并自动调用 `tui.requestRender()`：
+
+- 启动时把它挂进预留的 `loaderSlot` 容器并调用 `loader.start()`；
+- 任务完成、取消或退出时务必先调用 `loader.stop()` 清理定时器，再调用 `loaderSlot.clear()` 卸载组件，避免进程挂起无法退出。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/6.2 6.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-tui/input/input.test.ts` 中启用两条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-tui/input/input.ts` 补全两处 `TODO`：
+>
+> 1. 调用 `tui.setFocus(input)`，并通过 `tui.addInputListener((data) => ...)` 注册全局快捷键：
+>    - `matchesKey(data, "ctrl+c")`：调用 `stopLoader()`、`tui.stop()` 和 `handlers.onExit?.()`，返回 `{ consume: true }`；
+>    - `matchesKey(data, "escape")` 且当前 `busy` 为 `true`：调用 `stopLoader()`、向 `messages` 追加 `new Text("[System] 已取消当前任务", 0, 0)`、调用 `handlers.onCancel?.()` 并请求刷新，返回 `{ consume: true }`。
+> 2. 绑定 `input.onSubmit`：忽略空输入或 `busy` 状态下的重复提交；清空输入框并追加用户消息，将 `busy` 置为 `true`，创建 `new Loader(tui, (s) => s, (s) => s, "处理中...")` 挂入 `loaderSlot` 并 `start()`；调用 `handlers.onSubmit(text, done)` 时用请求序号（或取消标记）守卫 `done(reply)`，确保任务已被取消后再触发的旧回调不会写入过期回复。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查与测试；然后在终端里运行 `pnpm dev` 亲自体验输入、加载、按 `Escape` 取消和按 `Ctrl+C` 退出：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="6.2-tui-input" tag="6.2-solution" />

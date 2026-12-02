@@ -3,8 +3,9 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:layout",
-		"dev:layout": "node layout/cli.ts"
+		"dev": "pnpm run dev:input",
+		"dev:layout": "node layout/cli.ts",
+		"dev:input": "node input/cli.ts"
 	},
 	"dependencies": {
 		"@earendil-works/pi-tui": "1.7.0"
