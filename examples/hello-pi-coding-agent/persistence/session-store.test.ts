@@ -27,7 +27,7 @@ function flattenContextText(messages: readonly { content: unknown }[]): string {
 }
 
 describe("pi-coding-agent SessionManager JSONL 持久化、断点恢复与同文件分支", () => {
-	it.skip("SessionManager.create() 落盘 JSONL，关闭后通过 SessionManager.open() 恢复完整上下文继续追问", async () => {
+	it("SessionManager.create() 落盘 JSONL，关闭后通过 SessionManager.open() 恢复完整上下文继续追问", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const sessionDir = join(workspace.rootDir, "sessions");
 		try {
@@ -81,7 +81,7 @@ describe("pi-coding-agent SessionManager JSONL 持久化、断点恢复与同文
 		}
 	});
 
-	it.skip("通过 sessionManager.branch(leafId) 在同一份 JSONL 中分叉探索：旧分支不丢失、新分支不携带旧分支消息", async () => {
+	it("通过 sessionManager.branch(leafId) 在同一份 JSONL 中分叉探索：旧分支不丢失、新分支不携带旧分支消息", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const sessionDir = join(workspace.rootDir, "sessions");
 		try {

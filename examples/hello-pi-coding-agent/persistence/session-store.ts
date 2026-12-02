@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { contentText } from "@earendil-works/pi-ai";
 import {
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	createAgentSession,
 	DefaultResourceLoader,
 	type ModelRuntime,
@@ -77,12 +76,67 @@ export function formatSessionTree(sessionFile: string): string {
 		.join("\n");
 }
 
+/** 内部复用逻辑：给定已就绪的 `SessionManager`，创建会话、执行一轮对话并释放资源。 */
+async function runSingleTurn(
+	sessionManager: SessionManager,
+	options: {
+		cwd: string;
+		agentDir: string;
+		modelRuntime: ModelRuntime;
+		model: Model<Api>;
+		prompt: string;
+	},
+): Promise<SessionTurnResult> {
+	const settingsManager = SettingsManager.create(options.cwd, options.agentDir);
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		settingsManager,
+	});
+	await resourceLoader.reload();
+
+	const { session } = await createAgentSession({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		modelRuntime: options.modelRuntime,
+		model: options.model,
+		settingsManager,
+		resourceLoader,
+		sessionManager,
+	});
+
+	let reply = "";
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			const text = contentText(event.message.content).trim();
+			if (text) reply = text;
+		}
+	});
+
+	try {
+		await session.prompt(options.prompt);
+		const sessionFile = sessionManager.getSessionFile();
+		const leafId = sessionManager.getLeafId();
+		if (!sessionFile || !leafId) {
+			throw new Error("持久化会话未生成有效的 sessionFile 或 leafId");
+		}
+		return {
+			sessionFile,
+			leafId,
+			entryCount: sessionManager.getEntryCount(),
+			reply,
+		};
+	} finally {
+		unsubscribe();
+		session.dispose();
+	}
+}
+
 /**
  * 创建一个落盘到 `sessionDir` 的持久化编程会话并执行首轮对话，
  * 返回生成的 JSONL 文件路径、当前叶节点 `leafId` 与回复内容。
  */
 export async function startPersistentSession(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: StartSessionOptions,
 ): Promise<SessionTurnResult> {
 	// 1. 使用 SessionManager.create(options.cwd, options.sessionDir) 创建落盘会话管理器，
@@ -91,8 +145,8 @@ export async function startPersistentSession(
 	// 2. 从 session.subscribe() 收集本轮助手最终文本 reply，在 finally 中清理订阅并 session.dispose()；
 	//    返回 { sessionFile: sessionManager.getSessionFile()!, leafId: sessionManager.getLeafId()!,
 	//    entryCount: sessionManager.getEntryCount(), reply }。
-	// TODO: 用 SessionManager.create() 创建落盘会话并跑完首轮对话
-	return { sessionFile: "", leafId: "", entryCount: 0, reply: "" };
+	const sessionManager = SessionManager.create(options.cwd, options.sessionDir);
+	return runSingleTurn(sessionManager, options);
 }
 
 /**
@@ -102,13 +156,15 @@ export async function startPersistentSession(
  *   再在同一份 JSONL 文件中追加一条全新的分支路径（不删除旧分支）。
  */
 export async function resumePersistentSession(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: ResumeSessionOptions,
 ): Promise<SessionTurnResult> {
 	// 1. 调用 SessionManager.open(options.sessionFile) 从磁盘加载已有会话树；
+	const sessionManager = SessionManager.open(options.sessionFile);
 	// 2. 若传入了 options.branchFromId，在创建 AgentSession 之前调用 sessionManager.branch(options.branchFromId)；
+	if (options.branchFromId) {
+		sessionManager.branch(options.branchFromId);
+	}
 	// 3. 初始化 SettingsManager / DefaultResourceLoader 与 createAgentSession({ ..., sessionManager })，
 	//    订阅助手最终文本并运行 await session.prompt(options.prompt)，在 finally 中释放资源并返回 SessionTurnResult。
-	// TODO: 用 SessionManager.open() 恢复会话并按需调用 branch() 分叉
-	return { sessionFile: "", leafId: "", entryCount: 0, reply: "" };
+	return runSingleTurn(sessionManager, options);
 }
