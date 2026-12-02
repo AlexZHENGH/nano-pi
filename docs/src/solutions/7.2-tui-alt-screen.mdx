@@ -1,0 +1,40 @@
+核心实现分布在 `packages/nano-pi-tui/src/components/v-stack.ts`、`scroll-view.ts` 与 `tui-alt-screen.ts`：
+
+```ts
+import type { Component, Terminal } from "nano-pi-tui";
+
+export function renderAltScreenDiff(
+	terminal: Terminal,
+	layoutRoot: Component | undefined,
+	prev: { lines: string[]; width: number; height: number },
+) {
+	const width = Math.max(1, terminal.columns);
+	const height = Math.max(1, terminal.rows);
+	const rendered = layoutRoot?.renderViewport
+		? layoutRoot.renderViewport(width, height)
+		: (layoutRoot?.render(width) ?? []);
+	const nextLines = rendered.slice(0, height);
+	while (nextLines.length < height) nextLines.push("");
+
+	const fullRedraw =
+		width !== prev.width ||
+		height !== prev.height ||
+		prev.lines.length !== height;
+	const chunks: string[] = [];
+	for (let r = 0; r < height; r += 1) {
+		if (fullRedraw || nextLines[r] !== prev.lines[r]) {
+			chunks.push(`\x1b[${r + 1};1H\x1b[2K${nextLines[r]}`);
+		}
+	}
+	if (chunks.length > 0) {
+		terminal.write(`\x1b[?2026h${chunks.join("")}\x1b[?2026l`);
+	}
+	return { lines: nextLines, width, height };
+}
+```
+
+实现要点：
+
+- **`VStack` 整数高度分配与余数分摊**：用 `Math.floor` 按权重分配剩余高度后，如果还剩下几行零头，逐个给未达上限的弹性子项 `+1`，保证全屏总行数严丝合缝贴满终端。
+- **`ScrollView` 先探宽度再画滚动条**：当 `scrollbar: "auto"` 检测到内容超出视口高度时，把宽度减 1 重新渲染子组件，避免折行文字撞到最右列的 `┃`/`│` 滚动条。
+- **备用屏按行差分极简稳定**：因为视口行数恒为 `rows`，每帧只需逐行比较 `nextLines[r] !== previousLines[r]` 并用绝对行号 `\x1b[${r + 1};1H\x1b[2K` 原地覆写，完全不需要主屏模式复杂的相对光标回退算术。

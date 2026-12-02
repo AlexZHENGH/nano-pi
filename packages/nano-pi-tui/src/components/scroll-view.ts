@@ -1,5 +1,4 @@
 import { type Component, Container } from "../component.ts";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { truncateToWidth, visibleWidth } from "../utils.ts";
 
 /** `ScrollView` 右侧滚动条显示策略。 */
@@ -29,7 +28,6 @@ export class ScrollView extends Container {
 	readonly child: Component;
 	readonly followEnd: boolean;
 	readonly primary: boolean;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private currentScrollbar: ScrollViewScrollbar;
 	private currentScrollTop = 0;
 	private contentHeight = 0;
@@ -101,24 +99,56 @@ export class ScrollView extends Container {
 	}
 
 	/** 按给定视口宽高裁出当前可见的 `height` 行（超出视口时按需绘制右侧 1 列滚动条）。 */
-	renderViewport(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		width: number,
-		height: number,
-	): string[] {
+	renderViewport(width: number, height: number): string[] {
 		// 1. 若 height <= 0 返回 []；先按 width 渲染 this.child.render(width)。
+		if (height <= 0) return [];
+		const rawLines = this.child.render(Math.max(1, width));
+
 		// 2. 判断是否显示右侧 1 列滚动条：
 		//    showBar = width > 1 && (this.currentScrollbar === "always" || (this.currentScrollbar === "auto" && rawLines.length > height))；
 		//    若 showBar 为 true，将内容区宽度缩为 contentWidth = width - 1 并重新调用 this.child.render(contentWidth)，
 		//    防止折行文本与滚动条列重叠。
+		const showBar =
+			width > 1 &&
+			(this.currentScrollbar === "always" ||
+				(this.currentScrollbar === "auto" && rawLines.length > height));
+		const contentWidth = showBar ? width - 1 : Math.max(1, width);
+		const lines = showBar ? this.child.render(contentWidth) : rawLines;
+
 		// 3. 更新 this.currentViewportHeight = height 与 this.contentHeight = lines.length；
 		//    计算 maxScrollTop = Math.max(0, lines.length - height)：
 		//    - 若 this.followingEnd 为 true，令 this.currentScrollTop = maxScrollTop；
 		//    - 否则将 this.currentScrollTop 钳位到 [0, maxScrollTop]。
+		this.currentViewportHeight = height;
+		this.contentHeight = lines.length;
+		const maxScrollTop = Math.max(0, lines.length - height);
+		if (this.followingEnd) {
+			this.currentScrollTop = maxScrollTop;
+		} else {
+			this.currentScrollTop = Math.max(0, Math.min(maxScrollTop, this.currentScrollTop));
+		}
+
 		// 4. 切片出 visible = lines.slice(this.currentScrollTop, this.currentScrollTop + height) 并补空行至 height 行。
+		const visible = lines.slice(this.currentScrollTop, this.currentScrollTop + height);
+		while (visible.length < height) {
+			visible.push("");
+		}
+
 		// 5. 若不需要滚动条，直接返回 visible；
 		//    若需要滚动条，按滑块比例计算 thumbHeight 与 thumbTop，为每行右侧补空格到 contentWidth 后拼上 "┃"（滑块）或 "│"（轨道）。
-		// TODO: 实现 ScrollView 视口切片、贴底跟随与右侧滚动条渲染
-		return Array.from({ length: Math.max(0, height) }, () => "");
+		if (!showBar) return visible;
+
+		const thumbHeight =
+			lines.length <= height ? height : Math.max(1, Math.round((height * height) / lines.length));
+		const maxThumbTop = Math.max(0, height - thumbHeight);
+		const thumbTop =
+			maxScrollTop === 0 ? 0 : Math.round((this.currentScrollTop / maxScrollTop) * maxThumbTop);
+
+		return visible.map((line, rowIndex) => {
+			const safe = visibleWidth(line) > contentWidth ? truncateToWidth(line, contentWidth) : line;
+			const pad = " ".repeat(Math.max(0, contentWidth - visibleWidth(safe)));
+			const bar = rowIndex >= thumbTop && rowIndex < thumbTop + thumbHeight ? "┃" : "│";
+			return `${safe}${pad}${bar}`;
+		});
 	}
 }
