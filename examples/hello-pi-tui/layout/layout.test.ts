@@ -13,7 +13,7 @@ async function flushRender(): Promise<void> {
 }
 
 describe("pi-tui 备用屏渲染、VStack 与 ScrollView 视口布局", () => {
-	it.skip("组装顶部固定标题、中间 ScrollView 消息区与底部单行截断状态栏，并在窄屏下不超出终端宽度", async () => {
+	it("组装顶部固定标题、中间 ScrollView 消息区与底部单行截断状态栏，并在窄屏下不超出终端宽度", async () => {
 		const terminal = new MemoryTerminal(40, 12);
 		const tui = new TuiAltScreen(terminal);
 
@@ -51,7 +51,7 @@ describe("pi-tui 备用屏渲染、VStack 与 ScrollView 视口布局", () => {
 		}
 	});
 
-	it.skip("备用屏进入 \\x1b[?1049h 且流式更新助手文本时仅对变化行做视口差分输出", async () => {
+	it("备用屏进入 \\x1b[?1049h 且流式更新助手文本时仅对变化行做视口差分输出", async () => {
 		const terminal = new MemoryTerminal(60, 14);
 		const tui = new TuiAltScreen(terminal);
 

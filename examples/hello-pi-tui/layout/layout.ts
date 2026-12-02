@@ -1,5 +1,4 @@
 import {
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	Box,
 	Container,
 	ScrollView,
@@ -40,23 +39,33 @@ export type TranscriptLayout = {
  * @param options 初始标题与状态栏文案。
  */
 export function buildTranscriptLayout(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	tui: TuiAltScreen,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: TranscriptLayoutOptions,
 ): TranscriptLayout {
 	// 1. 创建消息容器 messages、ScrollView(messages, { follow: "end", primary: true, scrollbar: "auto" })、
 	//    底部状态栏容器（内放 TruncatedText(options.initialStatus)），
 	//    再用 VStack([new TruncatedText(options.title), { component: scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 }, statusContainer], { gap: 1 })
 	//    组装全屏布局，最后通过 tui.setLayoutRoot(root) 设为备用屏根布局。
-	// TODO: 组装 VStack + ScrollView 根布局并调用 tui.setLayoutRoot(root)
 	const messages = new Container();
 	const scrollView = new ScrollView(messages, {
 		follow: "end",
 		primary: true,
 		scrollbar: "auto",
 	});
-	const root = new VStack();
+	const statusContainer = new Container();
+	statusContainer.addChild(new TruncatedText(options.initialStatus));
+
+	const root = new VStack(
+		[
+			new TruncatedText(options.title),
+			{ component: scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+			statusContainer,
+		],
+		{ gap: 1 },
+	);
+	tui.setLayoutRoot(root);
+
+	let activeAssistantText: Text | undefined;
 
 	// 2. 实现四个更新方法（每次修改组件后都要调用 tui.requestRender() 触发备用屏视口内按行差分渲染）：
 	//    - appendMessage(role, content)：创建 Text(`${label} ${content}`, 0, 0) 追加进 messages；
@@ -64,14 +73,45 @@ export function buildTranscriptLayout(
 	//    - appendToolCard(toolName, summary)：创建 Box(1, 0)，内放 Text(`[Tool] ${toolName}: ${summary}`, 0, 0) 后追加进 messages；
 	//    - updateAssistantText(text)：若已有助手 Text 则直接调用 setText(`[Assistant] ${text}`)，否则先追加一条再更新；
 	//    - setStatus(status)：清空状态栏容器并放入新的 TruncatedText(status)。
-	// TODO: 实现 appendMessage、appendToolCard、updateAssistantText 与 setStatus
+	const appendMessage = (role: "user" | "assistant", content: string) => {
+		const label = role === "user" ? "[User]" : "[Assistant]";
+		const textComponent = new Text(`${label} ${content}`, 0, 0);
+		messages.addChild(textComponent);
+		if (role === "assistant") {
+			activeAssistantText = textComponent;
+		}
+		tui.requestRender();
+	};
+
+	const appendToolCard = (toolName: string, summary: string) => {
+		const card = new Box(1, 0);
+		card.addChild(new Text(`[Tool] ${toolName}: ${summary}`, 0, 0));
+		messages.addChild(card);
+		tui.requestRender();
+	};
+
+	const updateAssistantText = (text: string) => {
+		if (!activeAssistantText) {
+			appendMessage("assistant", text);
+			return;
+		}
+		activeAssistantText.setText(`[Assistant] ${text}`);
+		tui.requestRender();
+	};
+
+	const setStatus = (status: string) => {
+		statusContainer.clear();
+		statusContainer.addChild(new TruncatedText(status));
+		tui.requestRender();
+	};
+
 	return {
 		root,
 		messages,
 		scrollView,
-		appendMessage: () => {},
-		appendToolCard: () => {},
-		updateAssistantText: () => {},
-		setStatus: () => {},
+		appendMessage,
+		appendToolCard,
+		updateAssistantText,
+		setStatus,
 	};
 }

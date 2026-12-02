@@ -1,0 +1,86 @@
+在 `examples/hello-pi-tui/layout/layout.ts` 中，用 `VStack` 与 `ScrollView` 组装全屏布局并实现四个差分刷新控制方法：
+
+```ts
+import {
+	Box,
+	Container,
+	ScrollView,
+	Text,
+	TruncatedText,
+	type TuiAltScreen,
+	VStack,
+} from "@earendil-works/pi-tui";
+
+export function buildTranscriptLayout(
+	tui: TuiAltScreen,
+	options: { title: string; initialStatus: string },
+) {
+	const messages = new Container();
+	const scrollView = new ScrollView(messages, {
+		follow: "end",
+		primary: true,
+		scrollbar: "auto",
+	});
+	const statusContainer = new Container();
+	statusContainer.addChild(new TruncatedText(options.initialStatus));
+
+	const root = new VStack(
+		[
+			new TruncatedText(options.title),
+			{ component: scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+			statusContainer,
+		],
+		{ gap: 1 },
+	);
+	tui.setLayoutRoot(root);
+
+	let activeAssistantText: Text | undefined;
+
+	const appendMessage = (role: "user" | "assistant", content: string) => {
+		const label = role === "user" ? "[User]" : "[Assistant]";
+		const textComponent = new Text(`${label} ${content}`, 0, 0);
+		messages.addChild(textComponent);
+		if (role === "assistant") {
+			activeAssistantText = textComponent;
+		}
+		tui.requestRender();
+	};
+
+	const appendToolCard = (toolName: string, summary: string) => {
+		const card = new Box(1, 0);
+		card.addChild(new Text(`[Tool] ${toolName}: ${summary}`, 0, 0));
+		messages.addChild(card);
+		tui.requestRender();
+	};
+
+	const updateAssistantText = (text: string) => {
+		if (!activeAssistantText) {
+			appendMessage("assistant", text);
+			return;
+		}
+		activeAssistantText.setText(`[Assistant] ${text}`);
+		tui.requestRender();
+	};
+
+	const setStatus = (status: string) => {
+		statusContainer.clear();
+		statusContainer.addChild(new TruncatedText(status));
+		tui.requestRender();
+	};
+
+	return {
+		root,
+		messages,
+		scrollView,
+		appendMessage,
+		appendToolCard,
+		updateAssistantText,
+		setStatus,
+	};
+}
+```
+
+实现要点：
+
+- **`VStack` + 弹性伸缩固定顶栏与底栏**：`TuiAltScreen` 按终端总高度把顶部标题与底部状态栏钉在视口两端，中间剩余空间通过 `{ basis: 0, grow: 1, shrink: 1, minSize: 1 }` 全部分配给 `ScrollView`，超出视口时由 `follow: "end"` 自动贴底滚动。
+- **原地更新 `Text` 触发视口差分**：流式输出时调用 `activeAssistantText.setText(...)`，`TuiAltScreen` 对比新旧视口行数组后只用绝对坐标 `\x1b[row;1H` 覆写变化行，顶部标题与未变化的工具卡片不会重绘。
