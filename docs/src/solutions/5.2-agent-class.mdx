@@ -1,0 +1,56 @@
+在 `packages/nano-pi-agent-core/src/agent.ts` 中，完整补齐 `Agent` 的核心生命周期方法：
+
+```ts
+import type {
+	AgentEvent,
+	AgentEventListener,
+	AgentMessage,
+	AgentState,
+} from "nano-pi-agent-core";
+
+export function applyEventToState(state: AgentState, event: AgentEvent): void {
+	switch (event.type) {
+		case "message_start":
+		case "message_update":
+			state.streamingMessage = event.message;
+			break;
+		case "message_end":
+			state.streamingMessage = undefined;
+			state.messages.push(event.message);
+			break;
+		case "turn_end":
+			if (event.message.role === "assistant" && event.message.errorMessage) {
+				state.errorMessage = event.message.errorMessage;
+			}
+			break;
+		case "agent_end":
+			state.streamingMessage = undefined;
+			break;
+	}
+}
+
+export async function dispatchToListeners(
+	listeners: Set<AgentEventListener>,
+	event: AgentEvent,
+	signal: AbortSignal,
+): Promise<void> {
+	for (const listener of [...listeners]) {
+		await listener(event, signal);
+	}
+}
+
+export function normalizeInput(
+	input: string | AgentMessage | AgentMessage[],
+): AgentMessage[] {
+	if (typeof input === "string") {
+		return [{ role: "user", content: input, timestamp: Date.now() }];
+	}
+	return Array.isArray(input) ? [...input] : [input];
+}
+```
+
+完整实现要点：
+
+- **重入守卫与启动快照**：`prompt()` 在入口检查 `this.activeRun`，运行中直接抛错；进入运行后立即用 `createContextSnapshot()` 和 `createLoopConfig()` 捕获本次运行的模型与上下文快照，保证运行中对 `agent.state.model` / `systemPrompt` 的修改只影响下一次 `prompt()`。
+- **同步状态再通知监听器**：`processEvent()` 先把事件归约到 `this._state`，再遍历 `[...this.listeners]` 依次 `await listener(event, signal)`。这样监听回调里读取 `agent.state.messages` 或 `streamingMessage` 时，拿到的永远是最新状态。
+- **`try / catch / finally` 可靠收尾**：即使 `streamFn` 或监听器抛出未预期异常，`handleRunFailure()` 也会补发标准错误消息和剩余事件，`finally` 中的 `finishRun()` 保证 `isStreaming` 恢复为 `false` 并唤醒 `waitForIdle()`。
