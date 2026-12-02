@@ -1,0 +1,62 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "6.3 组装最简 Agent TUI"
+description: "将 Agent 事件流桥接到 TuiAltScreen 组件树，实现流式助手输出、原地刷新的工具卡片、运行期 steer 引导与 Escape 中止。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiTuiAgentDemo from "../../components/PiTuiAgentDemo.tsx";
+
+前两课分别搭好了备用屏全屏布局（`TuiAltScreen` + `VStack` + `ScrollView`）与焦点输入交互（`Input` + `Loader` + 全局快捷键）。本课把它们与第 4 章的 `Agent` 接在一起，组装出一个真正可用的最简 Agent 终端界面。
+
+点击下方终端区域，输入例如 `查一下 KB-75 的库存` 后按 `Enter`：观察工具卡片从“执行中…”原地更新为查询结果、助手逐字流式输出；也可以在生成期间继续输入文字按 `Enter` 进行引导，或按 `Escape` 中止：
+
+<PiTuiAgentDemo client:load />
+
+## 从 `AgentEvent` 到 TUI 组件树的映射
+
+`Agent` 自身完全不感知终端，它只通过 `agent.subscribe(listener)` 推送标准生命周期事件；TUI 也完全不感知大模型，它只关心组件树何时变化以及何时调用 `tui.requestRender()`。本课的 `createAgentTui()` 就是两者之间的一层薄桥：
+
+```mermaid
+flowchart TD
+    Input["底部 Input 提交"] -- "空闲：agent.prompt()" --> Agent["Agent 运行循环"]
+    Input -- "运行中：agent.steer()" --> Agent
+    Esc["全局按键 Escape"] -- "运行中：agent.abort()" --> Agent
+    Agent -- "agent_start / agent_end" --> Dock["Loader 启停 + 状态栏切换"]
+    Agent -- "message_update (text_delta)" --> Assistant["助手 Text.setText() 原地流式刷新"]
+    Agent -- "tool_execution_start / update / end" --> Card["Map<toolCallId, Text> 原地刷新工具卡片"]
+    Dock --> Render["tui.requestRender() 备用屏按行差分"]
+    Assistant --> Render
+    Card --> Render
+```
+
+这套桥接设计有三个关键细节：
+
+1. **按 `toolCallId` 原地更新工具卡片**：收到 `tool_execution_start` 时，先创建一张带内边距的 `Box(1, 0)`，把内部的 `Text` 以 `toolCallId` 为键存入 `Map<string, Text>`；后续收到 `tool_execution_update` 或 `tool_execution_end` 时，直接取出对应的 `Text` 调用 `setText()`。即使模型在同一轮并行调用多个工具，每张卡片也能准确原地刷新，且未变化的历史消息行不会触发重绘。
+2. **复用同一个底部 `Input` 区分 `prompt` 与 `steer`**：当 `agent.state.isStreaming` 为 `false` 时，提交的文本作为新一轮用户消息交给 `agent.prompt(text)`；当 `agent.state.isStreaming` 为 `true` 时，直接交给 `agent.steer(...)` 并在消息区追加 `[Steer] ...`，在当前工具结束后引导模型转向。
+3. **借助 `ScrollView` 默认支持历史回看**：消息区包裹在 `ScrollView(messages, { follow: "end", primary: true, scrollbar: "auto" })` 中，新消息到来时自动贴底跟随；对话变长后可直接用 `PageUp` / `PageDown` 或鼠标滚轮回看历史。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/6.3 6.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-tui/agent/agent-tui.test.ts` 中启用三条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-tui/agent/agent-tui.ts` 补全两处 `TODO`：
+>
+> 1. 订阅 `agent.subscribe((event) => ...)`：
+>    - `agent_start` 启动 `Loader("思考中...")` 并更新状态栏；
+>    - `message_start`（`assistant`）重置流式助手 `Text` 引用与缓冲，`message_update`（`text_delta`）累加文本并原地调用 `setText()`；
+>    - `tool_execution_start` 创建 `Box(1, 0)` + `Text` 存入 `toolCards`，`tool_execution_update` 与 `tool_execution_end` 按 `toolCallId` 取出并原地更新（`isError` 为 `true` 时标注 `[Error]`），结束后从 `Map` 删除；
+>    - `agent_end` 停止并卸载 `Loader`，恢复空闲状态栏。
+> 2. 设置焦点 `tui.setFocus(input)`，注册 `Ctrl+C`（中止并退出）与 `Escape`（运行期调用 `agent.abort()`）全局快捷键，并绑定 `input.onSubmit`（空闲时 `agent.prompt(text)`，运行期 `agent.steer(...)`）。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查与测试；然后在终端运行 `pnpm dev`（未配置 `.env` 时会自动以本地演示模式启动，配置了 `.env` 则直接连接真实模型）：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="6.3-agent-tui" tag="6.3-solution" />
