@@ -12,7 +12,7 @@ import {
 import { describe, expect, it } from "vitest";
 
 describe("nano-pi-tui 文本排版工具与基础展示组件", () => {
-	it.skip("truncateToWidth 按显示列宽截断中文与 ANSI 彩色文本，保留前缀样式且不泄漏", () => {
+	it("truncateToWidth 按显示列宽截断中文与 ANSI 彩色文本，保留前缀样式且不泄漏", () => {
 		expect(visibleWidth("你好AB")).toBe(6);
 		// \x1b[31m 为红色前景、\x1b[0m 为重置样式，均不占显示列宽。
 		expect(visibleWidth("\x1b[31m红色\x1b[0m")).toBe(4);
@@ -33,7 +33,7 @@ describe("nano-pi-tui 文本排版工具与基础展示组件", () => {
 		expect(visibleWidth(colored)).toBeLessThanOrEqual(10);
 	});
 
-	it.skip("wrapTextWithAnsi 正确按列宽折行中英文并在跨行时延续 ANSI 样式", () => {
+	it("wrapTextWithAnsi 正确按列宽折行中英文并在跨行时延续 ANSI 样式", () => {
 		// \x1b[32m 开启绿色前景，跨行折行后应在行尾补 \x1b[0m 并在下一行开头重新补上 \x1b[32m。
 		const lines = wrapTextWithAnsi(
 			"\x1b[32m你好世界HelloWorld\x1b[0m\n第二行",
@@ -54,7 +54,7 @@ describe("nano-pi-tui 文本排版工具与基础展示组件", () => {
 		]);
 	});
 
-	it.skip("Text 带宽度缓存且 setText() 使缓存失效，Box 与 TruncatedText 正确补齐整行宽度", () => {
+	it("Text 带宽度缓存且 setText() 使缓存失效，Box 与 TruncatedText 正确补齐整行宽度", () => {
 		const text = new Text("第一版内容，用于测试宽度缓存", 1, 0);
 		const first = text.render(20);
 		const second = text.render(20);

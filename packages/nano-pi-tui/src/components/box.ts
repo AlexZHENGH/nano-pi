@@ -1,5 +1,4 @@
 import type { Component } from "../component.ts";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { truncateToWidth, visibleWidth } from "../utils.ts";
 
 /**
@@ -9,11 +8,8 @@ import { truncateToWidth, visibleWidth } from "../utils.ts";
  */
 export class Box implements Component {
 	children: Component[] = [];
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private paddingX: number;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private paddingY: number;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private bgFn?: (text: string) => string;
 
 	constructor(paddingX = 1, paddingY = 1, bgFn?: (text: string) => string) {
@@ -47,19 +43,36 @@ export class Box implements Component {
 		}
 	}
 
-	render(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		width: number,
-	): string[] {
+	render(width: number): string[] {
 		// 1. 若 this.children 为空，直接返回 []。
+		if (this.children.length === 0) return [];
+
 		// 2. 计算内部内容宽度 contentWidth = Math.max(1, width - this.paddingX * 2)，
 		//    收集所有子组件 child.render(contentWidth) 的行数组；若总行数为 0 返回 []。
+		const contentWidth = Math.max(1, width - this.paddingX * 2);
+		const childLines: string[] = [];
+		for (const child of this.children) {
+			childLines.push(...child.render(contentWidth));
+		}
+		if (childLines.length === 0) return [];
+
 		// 3. 定义整行格式化辅助逻辑：
 		//    - 对每条内容行，若可见宽度超出 contentWidth 则先用 truncateToWidth(..., contentWidth) 保底裁切；
 		//    - 拼接左内边距 " ".repeat(this.paddingX) + 内容行，并在右侧补空格至总可见宽度等于 width；
 		//    - 若配置了 this.bgFn，则对整行（含上下 paddingY 的空行）调用 this.bgFn(line)。
+		const leftPad = " ".repeat(this.paddingX);
+		const applyBg = (line: string) => (this.bgFn ? this.bgFn(line) : line);
+		const formatted = childLines.map((line) => {
+			const safeLine =
+				visibleWidth(line) > contentWidth ? truncateToWidth(line, contentWidth) : line;
+			const withLeft = `${leftPad}${safeLine}`;
+			const rightPad = " ".repeat(Math.max(0, width - visibleWidth(withLeft)));
+			return applyBg(`${withLeft}${rightPad}`);
+		});
+
 		// 4. 按 paddingY 拼出上下留白行与中间内容行并返回。
-		// TODO: 实现带内边距与背景填充的 Box.render(width)
-		return [];
+		const emptyLine = applyBg(" ".repeat(Math.max(0, width)));
+		const verticalPad = Array.from({ length: this.paddingY }, () => emptyLine);
+		return [...verticalPad, ...formatted, ...verticalPad];
 	}
 }

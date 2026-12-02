@@ -1,5 +1,4 @@
 import type { Component } from "../component.ts";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
 /**
@@ -9,17 +8,12 @@ import { visibleWidth, wrapTextWithAnsi } from "../utils.ts";
  */
 export class Text implements Component {
 	private text: string;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private paddingX: number;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private paddingY: number;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private customBgFn?: (text: string) => string;
 
 	// 按宽度缓存渲染结果，setText() 或 invalidate() 时清空。
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private cachedWidth?: number;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private cachedLines?: string[];
 
 	constructor(text = "", paddingX = 1, paddingY = 1, customBgFn?: (text: string) => string) {
@@ -47,20 +41,44 @@ export class Text implements Component {
 		this.cachedLines = undefined;
 	}
 
-	render(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		width: number,
-	): string[] {
+	render(width: number): string[] {
 		// 1. 命中缓存（this.cachedLines !== undefined && this.cachedWidth === width）时直接返回 this.cachedLines。
+		if (this.cachedLines !== undefined && this.cachedWidth === width) {
+			return this.cachedLines;
+		}
+
 		// 2. 若 text 为空字符串，缓存并返回 []。
+		if (!this.text) {
+			this.cachedWidth = width;
+			this.cachedLines = [];
+			return this.cachedLines;
+		}
+
 		// 3. 计算内容区可用宽度 contentWidth = Math.max(1, width - this.paddingX * 2)，
 		//    将制表符 "\t" 替换为 3 个空格后调用 wrapTextWithAnsi(..., contentWidth) 得到折行后的行数组。
+		const contentWidth = Math.max(1, width - this.paddingX * 2);
+		const normalized = this.text.replace(/\t/g, "   ");
+		const wrapped = wrapTextWithAnsi(normalized, contentWidth);
+
 		// 4. 为每一行加上左右内边距（leftMargin = " ".repeat(this.paddingX)），
 		//    再按 width 补齐右侧空格（rightPad = Math.max(0, width - visibleWidth(withLeft))），
 		//    若传入了 this.customBgFn 则套上背景样式函数。
+		const leftMargin = " ".repeat(this.paddingX);
+		const applyBg = (line: string) => (this.customBgFn ? this.customBgFn(line) : line);
+		const contentLines = wrapped.map((line) => {
+			const withLeft = `${leftMargin}${line}`;
+			const rightPad = " ".repeat(Math.max(0, width - visibleWidth(withLeft)));
+			return applyBg(`${withLeft}${rightPad}`);
+		});
+
 		// 5. 按 this.paddingY 在上下各追加对应数量的空白行（若有 customBgFn 同样套背景样式），
 		//    写入 this.cachedWidth / this.cachedLines 后返回。
-		// TODO: 实现带宽度缓存与内边距的 Text.render(width)
-		return [];
+		const emptyLine = applyBg(" ".repeat(Math.max(0, width)));
+		const verticalPad = Array.from({ length: this.paddingY }, () => emptyLine);
+		const result = [...verticalPad, ...contentLines, ...verticalPad];
+
+		this.cachedWidth = width;
+		this.cachedLines = result;
+		return result;
 	}
 }
