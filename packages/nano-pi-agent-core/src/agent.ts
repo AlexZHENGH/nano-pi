@@ -7,19 +7,22 @@ import type {
 	AgentLoopConfig,
 	AgentMessage,
 	AgentState,
+	AgentTool,
 	StreamFn,
 } from "./types.ts";
 
 /**
  * 创建 `Agent` 实例所需的配置选项。
  * `initialState.model` 与 `streamFn` 为必填项，其余字段均提供合理默认值。
- * 与官方 pi-agent-core 的差异：官方还支持 `thinkingLevel`、`tools`、工具钩子、队列模式与 `sessionId` 等选项，
- * 其中工具、钩子与队列会在后续两课逐步补齐。
+ * 与官方 pi-agent-core 的差异：官方还支持 `thinkingLevel`、工具钩子、队列模式与 `sessionId` 等选项，
+ * 其中工具钩子与队列会在下一课补齐。
  */
 export type AgentOptions = {
 	initialState: {
 		model: Model;
 		systemPrompt?: string;
+		// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组因函数参数逆变需要 any，与官方 pi-agent-core 一致
+		tools?: AgentTool<any>[];
 		messages?: AgentMessage[];
 	};
 	streamFn: StreamFn;
@@ -55,9 +58,11 @@ export class Agent {
 		this._state = {
 			systemPrompt: options.initialState.systemPrompt ?? "",
 			model: options.initialState.model,
+			tools: options.initialState.tools ? [...options.initialState.tools] : [],
 			messages: options.initialState.messages ? [...options.initialState.messages] : [],
 			isStreaming: false,
 			streamingMessage: undefined,
+			pendingToolCalls: new Set<string>(),
 			errorMessage: undefined,
 		};
 		this.convertToLlm = options.convertToLlm ?? defaultConvertToLlm;
@@ -139,10 +144,11 @@ export class Agent {
 
 	/** 清空消息历史与最近一次错误信息，将运行状态复位为空闲。 */
 	reset(): void {
-		// 清空 _state.messages、复位 isStreaming / streamingMessage / errorMessage。
+		// 清空 _state.messages、复位 isStreaming / streamingMessage / pendingToolCalls / errorMessage。
 		this._state.messages = [];
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
+		this._state.pendingToolCalls = new Set<string>();
 		this._state.errorMessage = undefined;
 	}
 
@@ -167,6 +173,7 @@ export class Agent {
 		return {
 			systemPrompt: this._state.systemPrompt,
 			messages: [...this._state.messages],
+			tools: [...this._state.tools],
 		};
 	}
 
@@ -198,6 +205,18 @@ export class Agent {
 				this._state.streamingMessage = undefined;
 				this._state.messages.push(event.message);
 				break;
+			case "tool_execution_start": {
+				const next = new Set(this._state.pendingToolCalls);
+				next.add(event.toolCallId);
+				this._state.pendingToolCalls = next;
+				break;
+			}
+			case "tool_execution_end": {
+				const next = new Set(this._state.pendingToolCalls);
+				next.delete(event.toolCallId);
+				this._state.pendingToolCalls = next;
+				break;
+			}
 			case "turn_end":
 				if (event.message.role === "assistant" && event.message.errorMessage) {
 					this._state.errorMessage = event.message.errorMessage;
@@ -232,6 +251,7 @@ export class Agent {
 	protected finishRun(): void {
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
+		this._state.pendingToolCalls = new Set<string>();
 		this.activeRun?.resolve();
 		this.activeRun = undefined;
 	}

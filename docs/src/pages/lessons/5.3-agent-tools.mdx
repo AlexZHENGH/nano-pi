@@ -1,0 +1,91 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "5.3 实现 AgentTool 与多 Turn 工具循环"
+description: "定义带静态参数推导的 AgentTool，在 runAgentLoop 中实现工具查找、参数校验、onUpdate 进度上报、异常转 isError 与多 Turn 循环。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+前两课的 `runAgentLoop()` 每次只发一轮模型请求就结束。一旦挂载了可执行工具，一次 `agent.prompt()` 就会跨越多个 Turn：模型先返回工具调用请求，循环自动校验并执行工具、把 `toolResult` 写回历史、结算当前 Turn，再带着工具结果开启下一轮请求，直到模型给出最终文本回复。
+
+本课在 `nano-pi-agent-core` 中补齐 `AgentTool` 类型与多 Turn 工具循环，并在 `examples/hello-nano-pi-agent-core/inventory/` 中重跑第 4.2 课的库存查询。
+
+## `AgentTool` 泛型设计与逆变数组
+
+在 `packages/nano-pi-agent-core/src/types.ts` 中，我们在 `nano-pi-ai` 的 `Tool` 声明之上扩展出可执行工具 `AgentTool`：
+
+```ts
+import type { TextContent, Tool } from "nano-pi-ai";
+import type { Schema, Static } from "nano-pi-schema";
+
+export type AgentToolResult<TDetails = unknown> = {
+	content: TextContent[];
+	details: TDetails;
+	isError?: boolean;
+};
+
+export type AgentToolUpdateCallback<TDetails = unknown> = (
+	partialResult: AgentToolResult<TDetails>,
+) => void;
+
+export type AgentTool<
+	TParameters extends Schema = Schema,
+	TDetails = unknown,
+> = Tool & {
+	label: string;
+	parameters: TParameters;
+	execute: (
+		toolCallId: string,
+		params: Static<TParameters>,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback<TDetails>,
+	) => Promise<AgentToolResult<TDetails>>;
+};
+```
+
+有两个 TypeScript 细节值得留意：
+
+- **自动推导参数类型**：当你写 `AgentTool<typeof StockArgs>` 时，`execute` 的第二个参数 `params` 会经由 `nano-pi-schema` 的 `Static<TParameters>` 自动推导为 `{ sku: string }`，无需手写断言。
+- **为什么工具数组写成 `AgentTool<any>[]`**：在严格模式下，函数参数 `params` 处于逆变（contravariant）位置，只接受 `{ sku: string }` 的 `AgentTool<typeof StockArgs>` 无法直接赋给期望接受任意 `Schema` 的 `AgentTool<Schema>`。与官方 `pi-agent-core` 一致，`AgentContext.tools` 与 `AgentState.tools` 使用 `AgentTool<any>[]` 来容纳异构工具集合。
+
+## 多 Turn 循环与单次工具执行流程
+
+```mermaid
+flowchart TD
+    Start["agent_start → 写入初始 prompts"] --> TurnStart["turn_start（每轮一次）"]
+    TurnStart --> LLM["streamAssistantResponse() 发请求并转发事件"]
+    LLM --> CheckStop{"stopReason 为 error / aborted？"}
+    CheckStop -- "是" --> ExitErr["turn_end(toolResults: []) → agent_end"]
+    CheckStop -- "否" --> Extract["提取助手消息中的 toolCall 块"]
+    Extract --> HasTools{"包含工具调用？"}
+    HasTools -- "否" --> ExitDone["turn_end(toolResults: []) → agent_end"]
+    HasTools -- "是" --> ExecLoop["顺序执行每个 toolCall：start → 校验/execute/onUpdate → end → 写 toolResult"]
+    ExecLoop --> TurnEnd["turn_end(toolResults)"]
+    TurnEnd --> TurnStart
+```
+
+单次工具执行需要守住两条边界：
+
+1. **所有失败统一收敛为 `isError: true`**：工具不存在、`validateToolCall()` 参数校验失败或 `execute()` 抛出异常时，都不中断整个循环，而是捕获错误并封装成 `isError: true` 的 `AgentToolResult` 与 `ToolResultMessage` 回传给模型，让模型自行纠错或向用户说明。
+2. **限制 `onUpdate` 的生命周期**：为每次 `execute()` 维护一个局部标志 `active = true`，在 `finally` 中置为 `false`，确保工具 Promise 结算后即便有异步回调误调 `onUpdate`，也不会继续发出 `tool_execution_update`。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/5.3 5.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-agent-core/inventory/tool.test.ts` 中启用三条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `packages/nano-pi-agent-core/src/agent-loop.ts` 补全两处 `TODO`：
+>
+> 1. `executeSingleToolCall(tools, toolCall, emit, signal)`：查找工具、调用 `validateToolCall(tools, toolCall)` 校验参数、创建带 `active` 守卫的 `onUpdate` 转发 `tool_execution_update`、执行 `tool.execute()`，并将查找/校验/执行异常统一转为 `isError: true` 的结果。
+> 2. `runAgentLoop(...)` 的多 Turn 循环：将单轮调用改为 `while (true)` 循环——后续轮次先发 `turn_start`，遇到 `error` / `aborted` 立即结算退出，遇到 `toolCall` 块则顺序执行、发出 `tool_execution_start` / `tool_execution_end` 与 `toolResult` 消息事件、发出带 `toolResults` 的 `turn_end` 后继续下一轮，直至不再产生工具调用。
+>
+> 完成后删除临时的 `biome-ignore` 注释并运行检查与测试；配置好 `.env` 后运行 `pnpm dev`，亲自体验自写 `Agent` 自动查询库存与处理未知 SKU：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="5.3-agent-tools" tag="5.3-solution" />

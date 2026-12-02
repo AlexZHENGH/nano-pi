@@ -32,6 +32,10 @@ function formatEvent(event: AgentEvent): string {
 			return `turn_end (toolResults=${event.toolResults.length})`;
 		case "agent_end":
 			return `agent_end (newMessages=${event.messages.length})`;
+		case "tool_execution_start":
+		case "tool_execution_update":
+		case "tool_execution_end":
+			return `${event.type} (${event.toolName})`;
 	}
 }
 
