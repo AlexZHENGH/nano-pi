@@ -3,10 +3,11 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:inventory",
+		"dev": "pnpm run dev:control",
 		"dev:loop": "node --env-file=../../.env loop/cli.ts",
 		"dev:prompt": "node --env-file=../../.env prompt/cli.ts",
-		"dev:inventory": "node --env-file=../../.env inventory/cli.ts"
+		"dev:inventory": "node --env-file=../../.env inventory/cli.ts",
+		"dev:control": "node --env-file=../../.env control/cli.ts"
 	},
 	"dependencies": {
 		"nano-pi-agent-core": "workspace:*",
