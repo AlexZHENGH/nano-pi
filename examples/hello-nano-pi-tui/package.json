@@ -3,9 +3,10 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:layout",
+		"dev": "pnpm run dev:input",
 		"dev:components": "node components/cli.ts",
-		"dev:layout": "node layout/cli.ts"
+		"dev:layout": "node layout/cli.ts",
+		"dev:input": "node input/cli.ts"
 	},
 	"dependencies": {
 		"nano-pi-tui": "workspace:*"
