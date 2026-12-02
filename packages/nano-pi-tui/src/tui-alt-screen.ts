@@ -1,0 +1,172 @@
+import { type Component, Container } from "./component.ts";
+import { ScrollView } from "./components/scroll-view.ts";
+import type { Terminal } from "./terminal.ts";
+
+/**
+ * 进入终端备用屏幕缓冲区并清空画布：
+ * - `\x1b[?1049h`（DECSET 1049）：保存当前主屏光标并切换到独立的备用屏幕缓冲区；
+ * - `\x1b[2J`（ED 2）：清除整个备用屏内容；
+ * - `\x1b[H`（CUP）：将光标移至第 1 行第 1 列。
+ */
+const ENTER_ALT_SCREEN = "\x1b[?1049h\x1b[2J\x1b[H";
+/**
+ * 退出备用屏幕缓冲区：
+ * - `\x1b[?1049l`（DECRST 1049）：切回主屏并恢复进入前的画面与光标位置，不污染命令行历史。
+ */
+const LEAVE_ALT_SCREEN = "\x1b[?1049l";
+
+/**
+ * 同步输出（Synchronized Output，CSI 2026）起止标记：
+ * - `\x1b[?2026h`（开启）：告知终端先缓冲后续写入，暂不刷新到屏幕；
+ * - `\x1b[?2026l`（结束）：一次性原子提交本帧所有变更，消除高频重绘导致的画面撕裂与闪烁。
+ */
+// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
+const SYNC_START = "\x1b[?2026h";
+// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
+const SYNC_END = "\x1b[?2026l";
+
+/** 帧率节流间隔（约 60fps），把高频流式更新合并到同一帧输出。 */
+const FRAME_INTERVAL_MS = 16;
+
+/**
+ * 备用屏全屏渲染器（对标 `@earendil-works/pi-tui` 的 `TuiAltScreen`）：
+ * 启动时切入备用缓冲区（`\x1b[?1049h`），每帧渲染出固定 `rows` 行视口数组，
+ * 与上一帧逐行对比后，仅对变化行通过绝对坐标 `\x1b[row;1H` 配合 CSI 2026 同步输出原地覆写；
+ * 退出时切回主屏（`\x1b[?1049l`），不污染用户原有的命令行历史。
+ * 与官方 `@earendil-works/pi-tui` 的 `TuiAltScreen` 相比：省略了 `TuiAltScreenOptions`（自定义鼠标选词与 OSC 52 复制、
+ * `Ctrl+F` 全屏搜索、OSC 8 超链接点击、Kitty 图片协议、`flash` 瞬时提示与 `Overlay` 浮层栈），
+ * 聚焦备用屏渲染引擎与最简 Agent TUI 核心能力。
+ */
+export class TuiAltScreen {
+	readonly terminal: Terminal;
+	private layoutRoot?: Component;
+	private started = false;
+	private renderPending = false;
+	private renderTimer?: ReturnType<typeof setTimeout>;
+	private lastRenderTime = 0;
+
+	// 上一帧的视口快照，用于按行差分与 getScreenLines() 测试断言。
+	private previousLines: string[] = [];
+	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
+	private previousWidth = 0;
+	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
+	private previousHeight = 0;
+
+	constructor(terminal: Terminal) {
+		this.terminal = terminal;
+	}
+
+	/** 设置全屏根布局组件（通常为包含顶栏、ScrollView 与底栏的 `VStack`）。 */
+	setLayoutRoot(component: Component | undefined): void {
+		this.layoutRoot = component;
+		this.bindPrimaryScrollView();
+		this.requestRender();
+	}
+
+	/** 启动备用屏渲染器：切入备用缓冲区、隐藏光标、开始接收终端事件并触发首帧渲染。 */
+	start(): void {
+		if (this.started) return;
+		this.started = true;
+		this.terminal.start(
+			(data) => this.handleInput(data),
+			() => this.handleResize(),
+		);
+		this.terminal.write(ENTER_ALT_SCREEN);
+		this.terminal.hideCursor();
+		this.bindPrimaryScrollView();
+		this.requestRender();
+	}
+
+	/** 停止备用屏渲染器：取消挂起帧、恢复光标、退出备用缓冲区并停止终端监听。 */
+	stop(): void {
+		if (!this.started) return;
+		this.started = false;
+		if (this.renderTimer) {
+			clearTimeout(this.renderTimer);
+			this.renderTimer = undefined;
+		}
+		this.renderPending = false;
+		this.terminal.showCursor();
+		this.terminal.write(LEAVE_ALT_SCREEN);
+		this.terminal.stop();
+	}
+
+	/** 请求重绘：在 16ms 帧窗口内合并多次调用，避免高频流式刷新导致闪烁。 */
+	requestRender(): void {
+		if (!this.started || this.renderPending) return;
+		this.renderPending = true;
+		const elapsed = Date.now() - this.lastRenderTime;
+		const delay = Math.max(0, FRAME_INTERVAL_MS - elapsed);
+		this.renderTimer = setTimeout(() => {
+			this.renderTimer = undefined;
+			this.renderPending = false;
+			if (!this.started) return;
+			this.lastRenderTime = Date.now();
+			this.doRender();
+		}, delay);
+	}
+
+	/** 返回最近一帧渲染到终端的完整行数组（供测试断言视口布局）。 */
+	getScreenLines(): string[] {
+		return [...this.previousLines];
+	}
+
+	/** 滚动主 `ScrollView`（若存在）。 */
+	scrollBy(lines: number): void {
+		this.findPrimaryScrollView()?.scrollBy(lines);
+	}
+
+	/** 滚动主 `ScrollView` 到顶部。 */
+	scrollToTop(): void {
+		this.findPrimaryScrollView()?.scrollToStart();
+	}
+
+	/** 滚动主 `ScrollView` 到底部。 */
+	scrollToBottom(): void {
+		this.findPrimaryScrollView()?.scrollToEnd();
+	}
+
+	/** 终端窗口尺寸变化时清空缓存并触发重绘。 */
+	protected handleResize(): void {
+		this.layoutRoot?.invalidate?.();
+		this.requestRender();
+	}
+
+	/** 原始按键入口（下一课 7.3 将在此接入全局快捷键与焦点组件分发）。 */
+	protected handleInput(_data: string): void {}
+
+	/** 递归查找布局树中标记为 `primary: true` 的 `ScrollView` 并注入重绘回调。 */
+	private findPrimaryScrollView(
+		node: Component | undefined = this.layoutRoot,
+	): ScrollView | undefined {
+		if (!node) return undefined;
+		if (node instanceof ScrollView && node.primary) return node;
+		if (node instanceof Container) {
+			for (const child of node.children) {
+				const found = this.findPrimaryScrollView(child);
+				if (found) return found;
+			}
+		}
+		return undefined;
+	}
+
+	private bindPrimaryScrollView(): void {
+		const primary = this.findPrimaryScrollView();
+		primary?.setRequestRender(() => this.requestRender());
+	}
+
+	/**
+	 * 执行单帧视口渲染与按行差分输出：
+	 * 1. 读取当前终端宽 width = this.terminal.columns、高 height = this.terminal.rows；
+	 * 2. 生成恰好 height 行的 nextLines（若 layoutRoot 实现 renderViewport 则调用之，否则调用 render(width) 后截断或补空行）；
+	 * 3. 判断是否需要全量重绘（尺寸变化或 previousLines.length !== height）；
+	 * 4. 遍历每一行 r（0..height-1）：若需要全量重绘或 nextLines[r] !== this.previousLines[r]，
+	 *    收集 `\x1b[${r + 1};1H\x1b[2K${nextLines[r]}`
+	 *    （其中 `\x1b[row;1H` 是 CUP 绝对定位到第 row 行第 1 列，`\x1b[2K` 是 EL 清除该行旧内容）；
+	 * 5. 若有变化行，将其包裹在 SYNC_START + ... + SYNC_END 中一次性写入 this.terminal.write(...)；
+	 * 6. 更新 this.previousLines、this.previousWidth 与 this.previousHeight。
+	 */
+	protected doRender(): void {
+		// TODO: 实现备用屏按行差分渲染与 CSI 2026 同步输出
+	}
+}

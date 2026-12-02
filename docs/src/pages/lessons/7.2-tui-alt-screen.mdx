@@ -1,0 +1,58 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "7.2 实现布局容器与差分渲染"
+description: "从零实现 Terminal 抽象、VStack 纵向弹性布局、ScrollView 视口切片与滚动条，以及 TuiAltScreen 备用屏按行差分渲染引擎。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+上一课已经能把单个组件渲染成不超宽的 `string[]`。但要在终端里做出第 6.1 课那样“**顶部固定标题 + 中间可滚动消息区 + 底部固定状态栏 + 流式刷新无闪烁**”的全屏界面，还差三块核心拼图：
+
+1. **自顶向下的全屏高度分配（`VStack`）**：终端总高度只有 `rows` 行，顶部和底部占完各自的自然高度后，剩余高度必须精确分给中间的可滚动区域。
+2. **把完整文档裁成视口切片（`ScrollView`）**：对话可能有几百行，但终端视口只能显示中间十几行；`ScrollView` 负责按 `scrollTop` 切片、在 `follow: "end"` 时自动贴底，并在超出视口时于最右列绘制 1 列滚动条。
+3. **备用屏按行差分与同步输出（`TuiAltScreen`）**：切入终端备用缓冲区（`\x1b[?1049h`），每帧把新的 `rows` 行与上一帧 `previousLines` 逐行比对，只对发生变化的几行输出 `\x1b[row;1H\x1b[2K${line}`，并用 CSI 2026（`\x1b[?2026h` ... `\x1b[?2026l`）让终端一次性提交整帧。
+
+## `renderViewport(width, height)` 全屏渲染管线
+
+为了让整套引擎保持清晰可读，`nano-pi-tui` 在 `Component` 上增加了一个极简的可选方法 `renderViewport?(width, height): string[]`：
+
+```mermaid
+flowchart TD
+    TUI["TuiAltScreen.doRender()（传入 columns × rows）"] --> Root["VStack.renderViewport(width, height)"]
+    Root --> Alloc["allocateStackSizes() 按 basis / grow / shrink / gap 分配行高"]
+    Alloc --> Header["TruncatedText.render(width)（固定 1 行）"]
+    Alloc --> Scroll["ScrollView.renderViewport(width, 剩余行高)"]
+    Alloc --> Footer["statusContainer.render(width)（固定 1 行）"]
+    Scroll --> Slice["按 scrollTop 切片 + 可选右侧 1 列滚动条"]
+    Header --> Diff["逐行对比 previousLines → CSI 2026 + \\x1b[row;1H 仅输出变化行"]
+    Slice --> Diff
+    Footer --> Diff
+```
+
+## 三块核心机制的实现要点
+
+- **`allocateStackSizes`（`packages/nano-pi-tui/src/components/v-stack.ts`）**：先扣除相邻子项的 `gap`，再用 `basis`（数字或 `"auto"` 自然高度）初始化每个子项并按 `[minSize, maxSize]` 钳位；若还有剩余空间则按 `grow` 权重拉伸，若超出预算则按 `shrink` 权重压缩（并注意处理整数取整余数，避免少分 1 行）。
+- **`ScrollView.renderViewport`（`packages/nano-pi-tui/src/components/scroll-view.ts`）**：当 `scrollbar === "auto"` 且内容行数超过视口高度时，把内容渲染宽度减 1 留给右侧滚动条并重新渲染子组件，避免文字与滑块重叠；`followingEnd` 为 `true` 时始终锁定 `scrollTop = maxScrollTop`，调用 `scrollBy(-n)` 向上回看时自动脱离贴底。
+- **`TuiAltScreen.doRender`（`packages/nano-pi-tui/src/tui-alt-screen.ts`）**：当终端宽高变化或首帧渲染时执行全量绘制，其余帧逐行比较 `nextLines[r] !== previousLines[r]`；若整帧没有任何变化则零输出，把高频流式刷新的终端 I/O 压到最低。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/7.2 7.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-tui/layout/layout.test.ts` 中启用三条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全三处 `TODO`：
+>
+> 1. `packages/nano-pi-tui/src/components/v-stack.ts`：实现 `allocateStackSizes()` 纵向弹性高度分配算法。
+> 2. `packages/nano-pi-tui/src/components/scroll-view.ts`：实现 `ScrollView.renderViewport(width, height)` 的视口切片、自动贴底与右侧 1 列滚动条绘制。
+> 3. `packages/nano-pi-tui/src/tui-alt-screen.ts`：实现 `TuiAltScreen.doRender()` 的全屏按行差分与 CSI 2026 同步输出。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查、测试与终端全屏流式演示：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="7.2-tui-alt-screen" tag="7.2-solution" />
