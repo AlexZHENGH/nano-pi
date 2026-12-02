@@ -1,0 +1,61 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "7.1 实现终端排版与基础组件"
+description: "零第三方依赖实现 ANSI 序列词法切分、宽字符列宽计算、安全截断与自动折行，并搭建带宽度缓存的 Text、Box 与 TruncatedText。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在终端里画界面，最容易踩的坑不是复杂的布局算法，而是最底层的“**这一行到底有多宽**”：
+
+1. **JavaScript 的 `str.length` 完全不等于终端列宽**：中文全角字符与大部分 Emoji 在等宽终端里占 **2 列**，而 ANSI 颜色控制序列（如 `\x1b[32m`）占 **0 列**，却在 `str.length` 里占了 5 个 UTF-16 码元。
+2. **绝不能直接 `str.slice(0, maxWidth)`**：如果一刀正好切在 `\x1b[32m` 中间，终端屏幕上就会出现乱码 `[32m`；如果切掉了结尾的 `\x1b[0m`，这一行的绿色还会泄漏到下一行甚至整个终端提示符。
+3. **长对话里不能每帧重复折行**：一个持续 50 轮的对话里，只有最新一条助手消息在高频流式增长；如果 `Text` 没有按宽度缓存渲染结果，每次流式刷新都要重新折行前 49 轮历史消息。
+
+本课先在 `packages/nano-pi-tui/src/` 打牢这层排版底座，再搭建第 6 章用过的 `Component`、`Container`、`Text`、`Box` 与 `TruncatedText`。
+
+## 词法切分：把 ANSI 序列与字素簇分开
+
+在 `packages/nano-pi-tui/src/utils.ts` 中，我们已经预置了三个基础工具：
+
+- `stripTerminalSequences(text)`：复用 Node.js 内置 `stripVTControlCharacters` 剥离所有 ANSI / VT 控制序列；
+- `visibleWidth(text)`：先剥离 ANSI，再用 `Intl.Segmenter("en", { granularity: "grapheme" })` 按字素簇累加显示列宽（东亚宽字符与 Emoji 计 2 列）；
+- `tokenizeAnsi(text)`：把单行文本拆成 `{ type: "ansi", value }` 和 `{ type: "grapheme", value, width }` 两种片段，保证后续的截断和折行永远不会从控制序列或 Emoji 代理对中间劈开。
+
+基于 `tokenizeAnsi`，`truncateToWidth` 和 `wrapTextWithAnsi` 的核心流程都很直观：
+
+```mermaid
+flowchart TD
+    In["原始文本（含中文 / Emoji / ANSI）"] --> Split["tokenizeAnsi() 拆分为 ansi 与 grapheme 片段"]
+    Split --> Ansi["ansi 片段：零列宽，原样输出并更新 activeStyles"]
+    Split --> Char["grapheme 片段：按 token.width 累加列宽"]
+    Char -- "超出预算" --> Action["截断追加省略号 / 折行补 ANSI_RESET 并在新行延续 activeStyles"]
+```
+
+## 带宽度缓存的 `Text` 与卡片容器 `Box`
+
+- **`Text`（`packages/nano-pi-tui/src/components/text.ts`）**：内部保存 `cachedWidth` 和 `cachedLines`。当 `render(width)` 命中同一宽度时直接返回缓存数组；只有在调用 `setText()`、`invalidate()` 或终端窗口宽度变化时才重新执行 `wrapTextWithAnsi()`。
+- **`Box`（`packages/nano-pi-tui/src/components/box.ts`）**：先将可用宽度扣除 `paddingX * 2` 传给子组件渲染，再为每行拼上左右留白、用空格补齐到完整的 `width`，最后按需套上背景函数 `bgFn` 与上下留白 `paddingY`。
+- **`TruncatedText`（`packages/nano-pi-tui/src/components/truncated-text.ts`）**：已预置实现，内部直接调用 `truncateToWidth()`，完成本课 `TODO` 后会自动生效。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/7.1 7.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-tui/components/components.test.ts` 中启用三条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全三处 `TODO`：
+>
+> 1. `packages/nano-pi-tui/src/utils.ts`：实现 `truncateToWidth(text, maxWidth, ellipsis)` 与 `wrapTextWithAnsi(text, width)`，确保不超宽、不劈开 ANSI 序列，并在截断或跨行折行时正确重置/延续样式。
+> 2. `packages/nano-pi-tui/src/components/text.ts`：实现带 `cachedWidth` / `cachedLines` 缓存、左右/上下内边距与行宽补齐的 `Text.render(width)`。
+> 3. `packages/nano-pi-tui/src/components/box.ts`：实现带 `paddingX` / `paddingY` 与背景填充的 `Box.render(width)`。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查、测试与窄屏排版演示：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="7.1-tui-components" tag="7.1-solution" />

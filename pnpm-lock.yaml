@@ -271,6 +271,12 @@ importers:
         specifier: 5.1.0
         version: 5.1.0(@types/node@24.10.0)(vite@7.3.8(@types/node@24.10.0))
 
+  examples/hello-nano-pi-tui:
+    dependencies:
+      nano-pi-tui:
+        specifier: workspace:*
+        version: link:../../packages/nano-pi-tui
+
   examples/hello-pi-agent-core:
     dependencies:
       '@earendil-works/pi-agent-core':
@@ -331,6 +337,8 @@ importers:
         version: link:../nano-pi-schema
 
   packages/nano-pi-schema: {}
+
+  packages/nano-pi-tui: {}
 
 packages:
 

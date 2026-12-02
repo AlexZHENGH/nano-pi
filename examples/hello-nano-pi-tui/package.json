@@ -1,0 +1,12 @@
+{
+	"name": "hello-nano-pi-tui",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:components",
+		"dev:components": "node components/cli.ts"
+	},
+	"dependencies": {
+		"nano-pi-tui": "workspace:*"
+	}
+}
