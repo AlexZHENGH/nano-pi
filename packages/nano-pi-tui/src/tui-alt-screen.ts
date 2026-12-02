@@ -1,6 +1,5 @@
 import { type Component, Container, isFocusable } from "./component.ts";
 import { ScrollView } from "./components/scroll-view.ts";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { matchesKey } from "./keys.ts";
 import type { Terminal } from "./terminal.ts";
 
@@ -174,11 +173,36 @@ export class TuiAltScreen {
 	 * 3. 最后将 `currentData` 交给 `this.focusedComponent?.handleInput?.(currentData)`，
 	 *    并调用 `this.requestRender()` 触发视口重绘。
 	 */
-	protected handleInput(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		data: string,
-	): void {
-		// TODO: 实现全局监听 → 视口翻页 → 焦点组件三级按键分发管线
+	protected handleInput(data: string): void {
+		// 1. 全局按键监听优先：允许 Ctrl+C / Escape 等全局快捷键直接消费事件。
+		let currentData = data;
+		for (const listener of this.inputListeners) {
+			const result = listener(currentData);
+			if (result?.consume) return;
+			if (result?.data !== undefined) {
+				currentData = result.data;
+			}
+		}
+
+		// 2. 视口翻页：未消费的 PageUp / PageDown 路由到主 ScrollView。
+		const primary = this.findPrimaryScrollView();
+		if (primary) {
+			const pageStep = Math.max(1, primary.viewportHeight - 2);
+			if (matchesKey(currentData, "pageUp")) {
+				primary.scrollBy(-pageStep);
+				return;
+			}
+			if (matchesKey(currentData, "pageDown")) {
+				primary.scrollBy(pageStep);
+				return;
+			}
+		}
+
+		// 3. 焦点组件分发：交给当前聚焦的 Input 等组件并请求视口重绘。
+		if (this.focusedComponent?.handleInput) {
+			this.focusedComponent.handleInput(currentData);
+			this.requestRender();
+		}
 	}
 
 	/** 递归查找布局树中标记为 `primary: true` 的 `ScrollView` 并注入重绘回调。 */

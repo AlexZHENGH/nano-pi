@@ -34,7 +34,6 @@ export type KeyId =
  * - `\x1b[F` / `\x1b[4~` / `\x1bOF`：End（不同终端的 CSI / SS3 变体）
  * - `\x1b[5~` / `\x1b[6~`：PageUp / PageDown（CSI 5~ / CSI 6~）
  */
-// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 const KEY_SEQUENCES: Record<KeyId, readonly string[]> = {
 	"ctrl+a": ["\x01"],
 	"ctrl+c": ["\x03"],
@@ -58,14 +57,8 @@ const KEY_SEQUENCES: Record<KeyId, readonly string[]> = {
  * @param data `Terminal` 传来的原始 UTF-8 按键片段。
  * @param keyId 目标按键标识符（如 `"ctrl+c"`、`"escape"`、`"pageUp"`）。
  */
-export function matchesKey(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	data: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	keyId: KeyId,
-): boolean {
+export function matchesKey(data: string, keyId: KeyId): boolean {
 	// 1. 从 KEY_SEQUENCES[keyId] 取出该按键对应的所有原始终端序列；
 	// 2. 判断 data 是否精确等于其中任意一条序列（返回 boolean）。
-	// TODO: 实现原始终端按键序列匹配 matchesKey()
-	return false;
+	return KEY_SEQUENCES[keyId].includes(data);
 }

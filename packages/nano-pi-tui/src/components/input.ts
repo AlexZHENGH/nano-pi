@@ -1,5 +1,4 @@
 import type { Component, Focusable } from "../component.ts";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { matchesKey } from "../keys.ts";
 import { ANSI_RESET, truncateToWidth, visibleWidth } from "../utils.ts";
 
@@ -68,11 +67,55 @@ export class Input implements Component, Focusable {
 	 * 7. 其余不含控制字符（不含 `\x1b` 或码点 `< 0x20` / `=== 0x7f`）的可见字符片段：
 	 *    用 `[...data]` 按码点插入到 `this.chars` 的 `this.cursor` 处并相应推进 `this.cursor`。
 	 */
-	handleInput(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		data: string,
-	): void {
-		// TODO: 实现 Input 的按键编辑、光标移动与 Enter 提交逻辑
+	handleInput(data: string): void {
+		if (matchesKey(data, "enter")) {
+			this.onSubmit?.(this.getValue());
+			return;
+		}
+		if (matchesKey(data, "escape")) {
+			this.onEscape?.();
+			return;
+		}
+		if (matchesKey(data, "backspace")) {
+			if (this.cursor > 0) {
+				this.chars.splice(this.cursor - 1, 1);
+				this.cursor -= 1;
+			}
+			return;
+		}
+		if (matchesKey(data, "delete")) {
+			if (this.cursor < this.chars.length) {
+				this.chars.splice(this.cursor, 1);
+			}
+			return;
+		}
+		if (matchesKey(data, "left")) {
+			this.cursor = Math.max(0, this.cursor - 1);
+			return;
+		}
+		if (matchesKey(data, "right")) {
+			this.cursor = Math.min(this.chars.length, this.cursor + 1);
+			return;
+		}
+		if (matchesKey(data, "home") || matchesKey(data, "ctrl+a")) {
+			this.cursor = 0;
+			return;
+		}
+		if (matchesKey(data, "end") || matchesKey(data, "ctrl+e")) {
+			this.cursor = this.chars.length;
+			return;
+		}
+
+		// 过滤未识别的转义序列（以 ESC \x1b 开头）与控制字节（< 0x20 或 DEL 0x7f），仅插入可见字符。
+		if (data.includes("\x1b")) return;
+		const printable = [...data].filter((ch) => {
+			const cp = ch.codePointAt(0) ?? 0;
+			return cp >= 0x20 && cp !== 0x7f;
+		});
+		if (printable.length === 0) return;
+
+		this.chars.splice(this.cursor, 0, ...printable);
+		this.cursor += printable.length;
 	}
 
 	render(width: number): string[] {
