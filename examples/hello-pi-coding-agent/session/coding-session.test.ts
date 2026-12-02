@@ -11,7 +11,7 @@ import { createProviderRuntime } from "../shared/runtime.ts";
 import { runCodingTask } from "./coding-session.ts";
 
 describe("pi-coding-agent createAgentSession()、两层配置与内置编程工具", () => {
-	it.skip("自动合并全局与项目 settings.json，将项目 AGENTS.md 注入系统提示词，并启用默认四件套工具", async () => {
+	it("自动合并全局与项目 settings.json，将项目 AGENTS.md 注入系统提示词，并启用默认四件套工具", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			// 开启 reasoning: true，避免非推理模型把配置合并得到的 thinkingLevel 钳位成 "off"。
@@ -45,7 +45,7 @@ describe("pi-coding-agent createAgentSession()、两层配置与内置编程工�
 		}
 	});
 
-	it.skip("在本地示例项目中依次调用 read → edit → bash 修复 clamp() bug 并通过 node --test", async () => {
+	it("在本地示例项目中依次调用 read → edit → bash 修复 clamp() bug 并通过 node --test", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const faux = fauxProvider();
