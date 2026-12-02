@@ -9,7 +9,7 @@ async function flushRender(): Promise<void> {
 }
 
 describe("nano-pi-tui 按键解析、焦点分发、Input 与 Loader", () => {
-	it.skip("焦点组件 Input 接收模拟按键流并触发 onSubmit，运行期间挂载 Loader、完成后卸载并显示回复", async () => {
+	it("焦点组件 Input 接收模拟按键流并触发 onSubmit，运行期间挂载 Loader、完成后卸载并显示回复", async () => {
 		const terminal = new MemoryTerminal(60, 20);
 		const tui = new TuiAltScreen(terminal);
 		const submitted: string[] = [];
@@ -58,7 +58,7 @@ describe("nano-pi-tui 按键解析、焦点分发、Input 与 Loader", () => {
 		}
 	});
 
-	it.skip("全局拦截 Escape 取消运行中的任务，拦截 Ctrl+C 优雅停止 TUI", async () => {
+	it("全局拦截 Escape 取消运行中的任务，拦截 Ctrl+C 优雅停止 TUI", async () => {
 		const terminal = new MemoryTerminal(60, 20);
 		const tui = new TuiAltScreen(terminal);
 		let cancelled = 0;
@@ -109,7 +109,7 @@ describe("nano-pi-tui 按键解析、焦点分发、Input 与 Loader", () => {
 		}
 	});
 
-	it.skip("支持光标左右移动、Backspace 编辑与 PageUp / PageDown 视口翻页", async () => {
+	it("支持光标左右移动、Backspace 编辑与 PageUp / PageDown 视口翻页", async () => {
 		const terminal = new MemoryTerminal(60, 10);
 		const tui = new TuiAltScreen(terminal);
 		const submitted: string[] = [];

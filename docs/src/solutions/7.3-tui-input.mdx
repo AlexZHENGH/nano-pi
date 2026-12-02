@@ -1,0 +1,46 @@
+核心实现分布在 `packages/nano-pi-tui/src/keys.ts`、`tui-alt-screen.ts` 与 `components/input.ts`：
+
+```ts
+import {
+	type Component,
+	matchesKey,
+	type ScrollView,
+	type TuiInputListener,
+} from "nano-pi-tui";
+
+export function dispatchInput(
+	data: string,
+	listeners: Set<TuiInputListener>,
+	primaryScrollView: ScrollView | undefined,
+	focused: Component | null,
+	requestRender: () => void,
+): void {
+	let current = data;
+	for (const listener of listeners) {
+		const res = listener(current);
+		if (res?.consume) return;
+		if (res?.data !== undefined) current = res.data;
+	}
+	if (primaryScrollView) {
+		const step = Math.max(1, primaryScrollView.viewportHeight - 2);
+		if (matchesKey(current, "pageUp")) {
+			primaryScrollView.scrollBy(-step);
+			return;
+		}
+		if (matchesKey(current, "pageDown")) {
+			primaryScrollView.scrollBy(step);
+			return;
+		}
+	}
+	if (focused?.handleInput) {
+		focused.handleInput(current);
+		requestRender();
+	}
+}
+```
+
+实现要点：
+
+- **按码点数组编辑**：`Input` 内部用 `chars: string[]`（`[...value]` 展开）保存输入内容，移动光标和删除字符时以完整 Unicode 码点为单位操作，避免把中文或 Emoji 代理对拆成乱码。
+- **过滤未识别的转义序列**：终端发送的未知功能键或鼠标序列都以 `\x1b` 开头，`Input.handleInput()` 丢弃含 `\x1b` 和控制字节的片段，防止 `[A`、`[5~` 这类残留字符被误打进输入框。
+- **三级分发解耦**：`Ctrl+C`、`Escape` 留在业务层通过 `addInputListener()` 决定语义，`PageUp`/`PageDown` 由备用屏视口统一接管，输入框本身只关注行内编辑与 `onSubmit`。
