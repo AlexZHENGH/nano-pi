@@ -81,16 +81,30 @@ export function isSgrMouseSequence(data: string): boolean {
  * - 若单次 `data` 粘包了多个 SGR 滚轮序列，逐条扫描并累加结果。
  * 与官方 `@earendil-works/pi-tui` 相比：省略了鼠标点击/拖拽坐标分发与自动加速滚轮，只保留历史翻页所需的滚轮方向累计。
  */
-export function parseSgrWheel(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	data: string,
-): number {
+export function parseSgrWheel(data: string): number {
 	// 1. 若 !data.includes(SGR_MOUSE_PREFIX) 直接返回 0；
+	if (!data.includes(SGR_MOUSE_PREFIX)) return 0;
+
 	// 2. 用 pos = data.indexOf(SGR_MOUSE_PREFIX, offset) 循环扫描所有 SGR 序列，
 	//    对 prefix 之后的子串用 /^(\d+);(\d+);(\d+)([Mm])/ 匹配按钮编号 btn：
 	//    - btn === 64（滚轮向上）使 delta -= 1；
 	//    - btn === 65（滚轮向下）使 delta += 1；
 	//    推进 offset 到当前序列末尾继续扫描，最终返回 delta。
-	// TODO: 实现 SGR 鼠标滚轮序列解析 parseSgrWheel()
-	return 0;
+	let delta = 0;
+	let offset = 0;
+	while (offset < data.length) {
+		const pos = data.indexOf(SGR_MOUSE_PREFIX, offset);
+		if (pos === -1) break;
+		const rest = data.slice(pos + SGR_MOUSE_PREFIX.length);
+		const match = /^(\d+);(\d+);(\d+)([Mm])/.exec(rest);
+		if (!match) {
+			offset = pos + SGR_MOUSE_PREFIX.length;
+			continue;
+		}
+		const btn = Number(match[1]);
+		if (btn === 64) delta -= 1;
+		else if (btn === 65) delta += 1;
+		offset = pos + SGR_MOUSE_PREFIX.length + match[0].length;
+	}
+	return delta;
 }

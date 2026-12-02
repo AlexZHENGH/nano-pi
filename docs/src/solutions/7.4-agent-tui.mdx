@@ -1,0 +1,32 @@
+核心实现分布在 `packages/nano-pi-tui/src/keys.ts` 与 `tui-alt-screen.ts`：
+
+```ts
+import { SGR_MOUSE_PREFIX } from "nano-pi-tui";
+
+export function parseWheelTicks(data: string): number {
+	if (!data.includes(SGR_MOUSE_PREFIX)) return 0;
+	let delta = 0;
+	let offset = 0;
+	while (offset < data.length) {
+		const pos = data.indexOf(SGR_MOUSE_PREFIX, offset);
+		if (pos === -1) break;
+		const rest = data.slice(pos + SGR_MOUSE_PREFIX.length);
+		const match = /^(\d+);(\d+);(\d+)([Mm])/.exec(rest);
+		if (!match) {
+			offset = pos + SGR_MOUSE_PREFIX.length;
+			continue;
+		}
+		const btn = Number(match[1]);
+		if (btn === 64) delta -= 1;
+		else if (btn === 65) delta += 1;
+		offset = pos + SGR_MOUSE_PREFIX.length + match[0].length;
+	}
+	return delta;
+}
+```
+
+实现要点：
+
+- **退出必还原鼠标模式**：`start()` 写入 `\x1b[?1000h\x1b[?1006h` 开启 SGR 鼠标追踪后，`stop()` 务必按逆序写入 `\x1b[?1006l\x1b[?1000l` 还原，避免退出 CLI 后终端继续上报鼠标坐标。
+- **粘包累计滚动**：快速拨动滚轮时，终端往往把多个 `\x1b[<64;...M` 合并到同一次 `stdin` `data` 回调里；循环扫描并累计 `delta` 可以让一次滚动流畅跨过多行，而不会丢失事件。
+- **全自研栈闭环**：至此 `examples/hello-nano-pi-tui/agent/` 仅依赖我们自己从零实现的 `nano-pi-ai`、`nano-pi-schema`、`nano-pi-agent-core` 与 `nano-pi-tui`，完整复现了第 6.3 课的全部流式交互体验。

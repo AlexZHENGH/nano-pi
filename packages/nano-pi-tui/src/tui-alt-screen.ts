@@ -1,6 +1,5 @@
 import { type Component, Container, isFocusable } from "./component.ts";
 import { ScrollView } from "./components/scroll-view.ts";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { isSgrMouseSequence, matchesKey, parseSgrWheel } from "./keys.ts";
 import type { Terminal } from "./terminal.ts";
 
@@ -42,9 +41,7 @@ const SYNC_END = "\x1b[?2026l";
  * - `\x1b[?1006h`（DECSET 1006）：切换为 SGR 扩展坐标编码（`\x1b[<btn;col;rowM`），避免传统编码 223 列溢出；
  * - `\x1b[?1006l\x1b[?1000l`：退出时依次关闭，还原终端默认鼠标行为。
  */
-// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 const ENABLE_SGR_MOUSE = "\x1b[?1000h\x1b[?1006h";
-// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 const DISABLE_SGR_MOUSE = "\x1b[?1006l\x1b[?1000l";
 
 /**
@@ -73,7 +70,6 @@ const FRAME_INTERVAL_MS = 16;
  */
 export class TuiAltScreen {
 	readonly terminal: Terminal;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private readonly mouseEnabled: boolean;
 	private readonly wheelScrollLines: number;
 	private layoutRoot?: Component;
@@ -112,7 +108,9 @@ export class TuiAltScreen {
 		);
 		this.terminal.write(ENTER_ALT_SCREEN);
 		// 若启用了鼠标滚轮支持（this.mouseEnabled），向终端写入 ENABLE_SGR_MOUSE（\x1b[?1000h\x1b[?1006h）。
-		// TODO: 在 start() 中按 mouseEnabled 启用 SGR 鼠标追踪
+		if (this.mouseEnabled) {
+			this.terminal.write(ENABLE_SGR_MOUSE);
+		}
 		this.terminal.hideCursor();
 		this.bindPrimaryScrollView();
 		this.requestRender();
@@ -128,7 +126,9 @@ export class TuiAltScreen {
 		}
 		this.renderPending = false;
 		// 若启用了鼠标滚轮支持（this.mouseEnabled），退出前写入 DISABLE_SGR_MOUSE（\x1b[?1006l\x1b[?1000l）还原终端。
-		// TODO: 在 stop() 中按 mouseEnabled 关闭 SGR 鼠标追踪
+		if (this.mouseEnabled) {
+			this.terminal.write(DISABLE_SGR_MOUSE);
+		}
 		this.terminal.showCursor();
 		this.terminal.write(LEAVE_ALT_SCREEN);
 		this.terminal.stop();
@@ -220,8 +220,15 @@ export class TuiAltScreen {
 		// 2. 视口滚轮与翻页：先处理 SGR 鼠标滚轮（parseSgrWheel(currentData)），再处理 PageUp / PageDown。
 		//    - 若 wheelDelta !== 0：调用主 ScrollView.scrollBy(wheelDelta * this.wheelScrollLines) 并直接返回；
 		//    - 若 isSgrMouseSequence(currentData) 为 true：直接消费掉（返回），避免未处理的鼠标点击序列落入输入框。
-		// TODO: 接入 SGR 鼠标滚轮路由与其余鼠标序列消费
 		const primary = this.findPrimaryScrollView();
+		const wheelDelta = parseSgrWheel(currentData);
+		if (wheelDelta !== 0) {
+			primary?.scrollBy(wheelDelta * this.wheelScrollLines);
+			return;
+		}
+		if (isSgrMouseSequence(currentData)) {
+			return;
+		}
 		if (primary) {
 			const pageStep = Math.max(1, primary.viewportHeight - 2);
 			if (matchesKey(currentData, "pageUp")) {
