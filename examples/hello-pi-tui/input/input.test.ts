@@ -9,7 +9,7 @@ async function flushRender(): Promise<void> {
 }
 
 describe("pi-tui 焦点、Input、Loader 与全局快捷键", () => {
-	it.skip("焦点组件 Input 接收模拟按键流并触发 onSubmit，运行期间挂载 Loader、完成后卸载并显示回复", async () => {
+	it("焦点组件 Input 接收模拟按键流并触发 onSubmit，运行期间挂载 Loader、完成后卸载并显示回复", async () => {
 		const terminal = new MemoryTerminal(60, 20);
 		const tui = new TuiAltScreen(terminal);
 		const submitted: string[] = [];
@@ -59,7 +59,7 @@ describe("pi-tui 焦点、Input、Loader 与全局快捷键", () => {
 		}
 	});
 
-	it.skip("全局拦截 Escape 取消运行中的任务，拦截 Ctrl+C 优雅停止 TUI", async () => {
+	it("全局拦截 Escape 取消运行中的任务，拦截 Ctrl+C 优雅停止 TUI", async () => {
 		const terminal = new MemoryTerminal(60, 20);
 		const tui = new TuiAltScreen(terminal);
 		let cancelled = 0;

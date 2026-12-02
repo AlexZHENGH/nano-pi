@@ -1,0 +1,53 @@
+在 `examples/hello-pi-tui/input/input.ts` 中，补全焦点分发、全局快捷键拦截与 `Loader` 生命周期守卫：
+
+```ts
+import {
+	type Input,
+	Loader,
+	matchesKey,
+	Text,
+	type TUI,
+} from "@earendil-works/pi-tui";
+
+export function wireGlobalShortcuts(
+	tui: TUI,
+	input: Input,
+	state: {
+		isBusy: () => boolean;
+		onCancel: () => void;
+		onExit: () => void;
+	},
+) {
+	tui.setFocus(input);
+	return tui.addInputListener((data) => {
+		if (matchesKey(data, "ctrl+c")) {
+			tui.stop();
+			state.onExit();
+			return { consume: true };
+		}
+		if (matchesKey(data, "escape") && state.isBusy()) {
+			state.onCancel();
+			return { consume: true };
+		}
+		return undefined;
+	});
+}
+
+export function createSimpleLoader(tui: TUI, label: string): Loader {
+	return new Loader(
+		tui,
+		(s) => s,
+		(s) => s,
+		label,
+	);
+}
+
+export function createSystemNotice(message: string): Text {
+	return new Text(`[System] ${message}`, 0, 0);
+}
+```
+
+实现要点：
+
+- **用 `requestSeq` 防止取消后的竞态写入**：每次提交、取消或退出时递增 `requestSeq`，`done(reply)` 只有当 `currentSeq === requestSeq` 时才把回复写入 `messages`，彻底避免异步任务被 `Escape` 取消后仍把旧结果写回界面。
+- **及时 `loader.stop()`**：`Loader` 内部持有 `setInterval`，无论正常结束、按 `Escape` 取消还是按 `Ctrl+C` 退出，都统一经由 `stopLoader()` 停止定时器并清空 `loaderSlot`。
