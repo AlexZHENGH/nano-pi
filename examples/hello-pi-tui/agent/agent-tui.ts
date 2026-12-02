@@ -1,7 +1,6 @@
 import type { Agent, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
 import {
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	Box,
 	Container,
 	Input,
@@ -51,7 +50,6 @@ function extractToolText(result: unknown): string {
  */
 export function createAgentTui(
 	tui: TuiAltScreen,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	agent: Agent,
 	options: AgentTuiOptions = {},
 ): AgentTuiApp {
@@ -88,7 +86,6 @@ export function createAgentTui(
 	setStatus(IDLE_STATUS);
 
 	let activeLoader: Loader | undefined;
-	// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 	const startLoader = (label: string) => {
 		activeLoader?.stop();
 		const loader = new Loader(
@@ -122,8 +119,81 @@ export function createAgentTui(
 	//    - tool_execution_end：从 toolCards 取出对应 Text，按 event.isError 原地更新为
 	//      `[Tool] ${event.toolName} [Error]: ${text}` 或 `[Tool] ${event.toolName}: ${text}`，并从 toolCards 删除；
 	//    - agent_end：调用 stopLoader()、清空助手流式引用并将状态栏恢复为 IDLE_STATUS。
-	// TODO: 订阅 Agent 事件流并驱动消息区、工具卡片与 Loader 更新
-	const unsubscribe = () => {};
+	let activeAssistantText: Text | undefined;
+	let activeAssistantBuffer = "";
+	const toolCards = new Map<string, Text>();
+
+	const unsubscribe = agent.subscribe((event) => {
+		switch (event.type) {
+			case "agent_start":
+				startLoader("思考中...");
+				setStatus("状态：生成中（输入可引导，Escape 中止）");
+				break;
+			case "message_start":
+				if (event.message.role === "assistant") {
+					activeAssistantText = undefined;
+					activeAssistantBuffer = "";
+				}
+				break;
+			case "message_update":
+				if (event.assistantMessageEvent.type === "text_delta") {
+					activeAssistantBuffer += event.assistantMessageEvent.delta;
+					if (!activeAssistantText) {
+						activeAssistantText = new Text(
+							`[Assistant] ${activeAssistantBuffer}`,
+							0,
+							0,
+						);
+						messages.addChild(activeAssistantText);
+					} else {
+						activeAssistantText.setText(`[Assistant] ${activeAssistantBuffer}`);
+					}
+					tui.requestRender();
+				}
+				break;
+			case "tool_execution_start": {
+				const cardText = new Text(`[Tool] ${event.toolName}: 执行中...`, 0, 0);
+				const cardBox = new Box(1, 0);
+				cardBox.addChild(cardText);
+				toolCards.set(event.toolCallId, cardText);
+				messages.addChild(cardBox);
+				tui.requestRender();
+				break;
+			}
+			case "tool_execution_update": {
+				const cardText = toolCards.get(event.toolCallId);
+				if (cardText) {
+					cardText.setText(
+						`[Tool] ${event.toolName}: ${extractToolText(event.partialResult)}`,
+					);
+					tui.requestRender();
+				}
+				break;
+			}
+			case "tool_execution_end": {
+				const cardText = toolCards.get(event.toolCallId);
+				if (cardText) {
+					const summary = extractToolText(event.result);
+					cardText.setText(
+						event.isError
+							? `[Tool] ${event.toolName} [Error]: ${summary}`
+							: `[Tool] ${event.toolName}: ${summary}`,
+					);
+					toolCards.delete(event.toolCallId);
+					tui.requestRender();
+				}
+				break;
+			}
+			case "agent_end":
+				stopLoader();
+				activeAssistantText = undefined;
+				activeAssistantBuffer = "";
+				setStatus(IDLE_STATUS);
+				break;
+			default:
+				break;
+		}
+	});
 
 	// 2. 设置焦点（tui.setFocus(input)）、注册全局快捷键与绑定 input.onSubmit：
 	//    - tui.addInputListener：
@@ -136,11 +206,48 @@ export function createAgentTui(
 	//        调用 agent.steer({ role: "user", content: text, timestamp: Date.now() })；
 	//      * 否则：向 messages 追加 Text(`[User] ${text}`, 0, 0) 并请求刷新，调用 agent.prompt(text)
 	//        （用 .catch() 兜底异常，把错误信息写入 `[System] 错误：...` 避免未捕获拒绝）。
-	// TODO: 绑定焦点、Ctrl+C / Escape 快捷键以及空闲 prompt / 运行期 steer 提交
-	const removeInputListener = () => {};
+	tui.setFocus(input);
+	const removeInputListener = tui.addInputListener((data) => {
+		if (matchesKey(data, "ctrl+c")) {
+			agent.abort();
+			stopLoader();
+			tui.stop();
+			options.onExit?.();
+			return { consume: true };
+		}
+		if (matchesKey(data, "escape") && agent.state.isStreaming) {
+			agent.abort();
+			messages.addChild(new Text("[System] 已请求中止当前回复", 0, 0));
+			tui.requestRender();
+			return { consume: true };
+		}
+		return undefined;
+	});
 
-	// 保持 extractToolText 在题目快照中被引用，完成 TODO 后无需修改。
-	void extractToolText;
+	input.onSubmit = (raw) => {
+		const text = raw.trim();
+		if (!text) return;
+		input.setValue("");
+
+		if (agent.state.isStreaming) {
+			messages.addChild(new Text(`[Steer] ${text}`, 0, 0));
+			tui.requestRender();
+			agent.steer({
+				role: "user",
+				content: text,
+				timestamp: Date.now(),
+			});
+			return;
+		}
+
+		messages.addChild(new Text(`[User] ${text}`, 0, 0));
+		tui.requestRender();
+		void agent.prompt(text).catch((err) => {
+			const message = err instanceof Error ? err.message : String(err);
+			messages.addChild(new Text(`[System] 错误：${message}`, 0, 0));
+			tui.requestRender();
+		});
+	};
 
 	return {
 		root,
