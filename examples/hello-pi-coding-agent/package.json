@@ -1,0 +1,13 @@
+{
+	"name": "hello-pi-coding-agent",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:session",
+		"dev:session": "node --env-file-if-exists=../../.env session/cli.ts"
+	},
+	"dependencies": {
+		"@earendil-works/pi-ai": "1.7.0",
+		"@earendil-works/pi-coding-agent": "1.7.0"
+	}
+}
