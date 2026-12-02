@@ -118,7 +118,7 @@ function screenText(tui: TuiAltScreen): string {
 }
 
 describe("nano-pi-tui SGR 鼠标滚轮、窗口缩放与全自研 Agent TUI 联调", () => {
-	it.skip("parseSgrWheel 解析 SGR 滚轮与粘包，TuiAltScreen 启停鼠标追踪、响应滚轮并消费非滚轮点击，支持 resize 重排", async () => {
+	it("parseSgrWheel 解析 SGR 滚轮与粘包，TuiAltScreen 启停鼠标追踪、响应滚轮并消费非滚轮点击，支持 resize 重排", async () => {
 		// \x1b[<64;10;5M：SGR 滚轮向上；\x1b[<65;10;5M：SGR 滚轮向下；支持粘包累计。
 		expect(parseSgrWheel("\x1b[<64;10;5M")).toBe(-1);
 		expect(parseSgrWheel("\x1b[<65;10;5M")).toBe(1);
@@ -168,7 +168,7 @@ describe("nano-pi-tui SGR 鼠标滚轮、窗口缩放与全自研 Agent TUI 联�
 		expect(terminal.writes.join("")).toContain("\x1b[?1006l\x1b[?1000l");
 	});
 
-	it.skip("全自研栈端到端：流式输出助手文本、原地刷新工具卡片并在完成后卸载 Loader", async () => {
+	it("全自研栈端到端：流式输出助手文本、原地刷新工具卡片并在完成后卸载 Loader", async () => {
 		const stockTool: AgentTool<typeof StockArgs> = {
 			name: "lookup_stock",
 			label: "查询库存",
@@ -233,7 +233,7 @@ describe("nano-pi-tui SGR 鼠标滚轮、窗口缩放与全自研 Agent TUI 联�
 		}
 	});
 
-	it.skip("全自研栈运行期按 Escape 中止工具，按 Enter 触发 steer 引导，按 Ctrl+C 优雅退出", async () => {
+	it("全自研栈运行期按 Escape 中止工具，按 Enter 触发 steer 引导，按 Ctrl+C 优雅退出", async () => {
 		const seenSteerTexts: string[] = [];
 		let releaseTool: (() => void) | undefined;
 		let notifyToolStarted: (() => void) | undefined;
