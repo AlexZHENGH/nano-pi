@@ -1,0 +1,28 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "7. 实现 nano-pi-tui"
+description: "零第三方依赖从零实现备用屏终端 UI 引擎 nano-pi-tui：宽字符排版、基础展示组件、VStack 与 ScrollView、备用屏按行差分渲染、按键焦点分发并接入 Agent。"
+---
+
+第 6 章用官方 `@earendil-works/pi-tui` 搭出了一套备用屏全屏 Agent TUI。本章把它的核心能力拆开，在 `packages/nano-pi-tui` 里**零第三方依赖**从零实现一套可直接替换官方包的精简终端 UI 引擎 `nano-pi-tui`，最后把它和第 3 章的 `nano-pi-ai`、第 5 章的 `nano-pi-agent-core` 拼在一起，跑通完整的终端 Agent。
+
+## `nano-pi-tui` 的模块架构
+
+与官方包相比，`nano-pi-tui` 聚焦备用屏全屏模式（`TuiAltScreen`）和最小可用组件集，省略了主屏兼容层（`TuiMainScreen`）、多行编辑器、Markdown、全屏搜索、自定义鼠标选词复制和 Kitty 图片协议，让核心引擎保持在几百行可读代码之内：
+
+```mermaid
+flowchart TD
+    Utils["utils.ts：ANSI 剥离 / 宽字符列宽 / 折行 / 截断"] --> Comp["component.ts + components/：Container / Text / Box / TruncatedText"]
+    Comp --> Layout["VStack 弹性布局 + ScrollView 视口切片"]
+    Layout --> Engine["TuiAltScreen：备用屏 + 60fps 节流 + CSI 2026 + 按行差分"]
+    Keys["keys.ts：按键解析 matchesKey() + SGR 滚轮"] --> Engine
+    Engine --> Interactive["Input（焦点输入 + 占位符）+ Loader（加载动画）"]
+    Engine --> Term["Terminal / ProcessTerminal / MemoryTerminal"]
+```
+
+## 本章路线
+
+- **7.1 实现终端排版与基础组件**。基于 Node 内置 `stripVTControlCharacters` 与 `Intl.Segmenter` 实现 `visibleWidth`、`truncateToWidth` 和 `wrapTextWithAnsi`，再搭建 `Component`、`Container`、`Text`（带宽度缓存）、`Box` 与 `TruncatedText`。
+- **7.2 实现布局容器与差分渲染**。实现 `Terminal` / `ProcessTerminal`、`VStack` 纵向弹性高度分配、`ScrollView` 视口切片与 `follow: "end"` 贴底滚动，以及 `TuiAltScreen` 的 `\x1b[?1049h`/`l`、CSI 2026 同步输出和按行绝对坐标差分，用第 6.1 课同款对话面板场景验收。
+- **7.3 实现按键解析与交互组件**。实现 `matchesKey()`、`addInputListener()` → 视口 `PageUp` / `PageDown` → 焦点组件 `setFocus()` / `handleInput()` 管线，以及单行 `Input`（含置灰占位符）和 `Loader`，用第 6.2 课同款交互表单场景验收。
+- **7.4 支持滚轮缩放并接入 Agent**。补齐 SGR 鼠标滚轮与 `resize` 响应，将 `nano-pi-tui`、`nano-pi-agent-core` 与 `nano-pi-ai` 端到端串联，用第 6.3 课同款流式对话、工具卡片、`Escape` 中止与 `steer` 引导场景验收。
