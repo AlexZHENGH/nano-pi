@@ -30,7 +30,7 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 }
 
 /**
- * 创建面向 `agentLoop()` 的事件流实例，直接复用 `nano-pi-ai` 的通用 `EventStream<T, R>`。
+ * 创建面向 `agentLoop()` / `agentLoopContinue()` 的事件流实例，直接复用 `nano-pi-ai` 的通用 `EventStream<T, R>`。
  * 泛型实参拆解：
  * - 流内单条事件 `T = AgentEvent`；
  * - 流结束时 `stream.result()` 返回的最终结果 `R = AgentMessage[]`（取自终结事件 `agent_end.messages`）。
@@ -52,12 +52,6 @@ export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
  * 无状态 Agent 事件循环入口：根据本次追加的 `prompts`、历史上下文 `context` 与配置 `config`，
  * 立即同步返回一个可 `for await...of` 消费的 `EventStream<AgentEvent, AgentMessage[]>`。
  * 不会原地修改外部传入的 `context.messages`，调用方可通过 `await stream.result()` 获取本次运行产生的新消息列表。
- *
- * @param prompts 本次运行追加的起始消息列表（通常是一条用户消息）。
- * @param context 调用前的会话上下文快照（系统提示词、历史消息与工具列表）。
- * @param config 模型定义以及 `transformContext` / `convertToLlm` 转换管线。
- * @param signal 可选取消信号（无取消需求时传 `undefined`），透传给 `transformContext`、`streamFn` 与工具执行。
- * @param streamFn 底层模型流式请求函数（例如 `models.streamSimple.bind(models)` 或测试桩）。
  */
 export function agentLoop(
 	prompts: AgentMessage[],
@@ -68,7 +62,6 @@ export function agentLoop(
 ): EventStream<AgentEvent, AgentMessage[]> {
 	const stream = createAgentEventStream();
 
-	// 同步返回事件流让调用方立刻开始订阅，底层直接复用 runAgentLoop() 并把每条事件推入流中。
 	void runAgentLoop(
 		prompts,
 		context,
@@ -83,6 +76,46 @@ export function agentLoop(
 	});
 
 	return stream;
+}
+
+/**
+ * 从已有上下文直接续跑的无状态事件循环入口（不追加新的 `prompts`）。
+ * 要求 `context.messages` 非空且队尾消息角色不是 `"assistant"`（通常用于失败重试或恢复未回复会话）。
+ */
+export function agentLoopContinue(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	signal: AbortSignal | undefined,
+	streamFn: StreamFn,
+): EventStream<AgentEvent, AgentMessage[]> {
+	assertCanContinue(context);
+
+	const stream = createAgentEventStream();
+
+	void runAgentLoopContinue(
+		context,
+		config,
+		(event) => {
+			stream.push(event);
+		},
+		signal,
+		streamFn,
+	).then((messages) => {
+		stream.end(messages);
+	});
+
+	return stream;
+}
+
+/** 校验续跑前提：`context.messages` 必须非空且队尾不能是 `assistant` 消息。 */
+function assertCanContinue(context: AgentContext): void {
+	if (context.messages.length === 0) {
+		throw new Error("Cannot continue: no messages in context");
+	}
+	const lastMessage = context.messages[context.messages.length - 1];
+	if (lastMessage?.role === "assistant") {
+		throw new Error("Cannot continue from message role: assistant");
+	}
 }
 
 /**
@@ -166,27 +199,37 @@ type ToolExecutionOutcome = {
 
 /**
  * 执行单次工具调用：按名称查找工具、用 `validateToolCall()` 校验参数、
- * 传入作用域受限的 `onUpdate` 回调运行 `execute()`，并将所有查找/校验/执行异常收敛为 `isError: true` 结果。
+ * 依次应用 `beforeToolCall` 拦截、`tool.execute()` 执行（含受限 `onUpdate`）与 `afterToolCall` 覆写，
+ * 并将所有查找/校验/执行异常收敛为 `isError: true` 结果。
  */
 async function executeSingleToolCall(
 	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组因函数参数逆变需要 any，与官方 pi-agent-core 一致
 	tools: AgentTool<any>[],
+	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+	assistantMessage: AssistantMessage,
 	toolCall: ToolCall,
+	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+	currentContext: AgentContext,
+	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+	config: AgentLoopConfig,
 	emit: AgentEventSink,
 	signal: AbortSignal | undefined,
 ): Promise<ToolExecutionOutcome> {
-	// 1. 按 toolCall.name 查找目标工具并用 validateToolCall(tools, toolCall) 校验参数；
-	//    若工具不存在或参数不合法，在 catch 中统一转为 isError: true 的 AgentToolResult。
-	// 2. 构造带活跃标记（active = true）的 onUpdate 回调：仅在 execute() 尚未结束时转发 tool_execution_update 事件；
-	//    在 finally 中把 active 置为 false，防止工具结束后继续推送脏进度。
-	// 3. 调用 tool.execute(toolCall.id, validatedArgs, signal, onUpdate)，返回 { result, isError: Boolean(result.isError) }；
-	//    若抛异常则捕获并返回 { result: { content: [{ type: "text", text: message }], details: {} }, isError: true }。
+	let validatedArgs: unknown = toolCall.arguments;
+	let result: AgentToolResult<unknown>;
+	let isError = false;
+
 	try {
 		const tool = tools.find((item) => item.name === toolCall.name);
 		if (!tool) {
 			throw new Error(`未找到名为 "${toolCall.name}" 的工具。`);
 		}
-		const validatedArgs = validateToolCall(tools, toolCall);
+		validatedArgs = validateToolCall(tools, toolCall);
+
+		// 若配置了 config.beforeToolCall，在校验通过后、execute() 之前调用：
+		// 当返回值满足 beforeResult?.block === true 时，跳过 execute() 与 afterToolCall，
+		// 直接返回 isError: true 且内容为 beforeResult.reason || "Tool execution was blocked" 的结果。
+		// TODO: 接入 config.beforeToolCall 拦截逻辑
 
 		let active = true;
 		const onUpdate = (partialResult: AgentToolResult<unknown>) => {
@@ -201,64 +244,53 @@ async function executeSingleToolCall(
 		};
 
 		try {
-			const result = await tool.execute(toolCall.id, validatedArgs, signal, onUpdate);
-			return { result, isError: Boolean(result.isError) };
+			result = await tool.execute(toolCall.id, validatedArgs, signal, onUpdate);
+			isError = Boolean(result.isError);
 		} finally {
 			active = false;
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		return {
-			result: {
-				content: [{ type: "text", text: message }],
-				details: {},
-			},
-			isError: true,
+		result = {
+			content: [{ type: "text", text: message }],
+			details: {},
 		};
+		isError = true;
 	}
+
+	// 若配置了 config.afterToolCall（且未被 beforeToolCall 拦截），在此调用并按字段覆写
+	// content、details、isError（未返回的字段保持原值）。
+	// TODO: 接入 config.afterToolCall 审计与按字段覆写逻辑
+
+	return { result, isError };
 }
 
 /**
- * 执行无状态模型循环，并通过可 `await` 的 `emit` 回调按生命周期顺序输出事件，最终返回本次运行产生的新消息列表。
- * 支持多 Turn 工具调用：每轮若助手消息包含 `toolCall` 块，则顺序执行所有工具、写入 `toolResult`、
- * 发出本轮 `turn_end` 后开启下一轮 `turn_start` 继续请求模型，直至不再产生工具调用或遇到错误/取消。
+ * 内部共用的双层循环核心：`runAgentLoop()` 与 `runAgentLoopContinue()` 都委托给它执行。
+ * - 内层循环处理“消费待发消息 → 模型请求 → 顺序执行工具 → 轮询 steering 队列”；
+ * - 外层循环仅在内层无工具调用且 steering 为空时轮询 followUp 队列，有消息则开启新一轮，否则结束。
  */
-export async function runAgentLoop(
-	prompts: AgentMessage[],
-	context: AgentContext,
+async function runLoop(
+	currentContext: AgentContext,
+	newMessages: AgentMessage[],
 	config: AgentLoopConfig,
 	emit: AgentEventSink,
 	signal: AbortSignal | undefined,
 	streamFn: StreamFn,
 ): Promise<AgentMessage[]> {
-	// 1. 复制上下文快照并初始化 newMessages；发出 agent_start、首个 turn_start 以及起始 prompts 的消息事件。
-	const currentContext: AgentContext = {
-		...context,
-		messages: [...context.messages],
-		tools: context.tools ? [...context.tools] : undefined,
-	};
-	const newMessages: AgentMessage[] = [...prompts];
-
-	await emit({ type: "agent_start" });
-	await emit({ type: "turn_start" });
-	for (const prompt of prompts) {
-		await emit({ type: "message_start", message: prompt });
-		await emit({ type: "message_end", message: prompt });
-		currentContext.messages.push(prompt);
-	}
-
-	// 2. 多 Turn 循环：
-	//    - 首轮已发出 turn_start，后续轮次在发起模型请求前先发出新的 turn_start；
-	//    - 调用 streamAssistantResponse() 获取本轮助手消息；
-	//    - 若 stopReason 为 "error" 或 "aborted"，直接发出 turn_end(toolResults: []) 与 agent_end 并返回；
-	//    - 从 finalMessage.content 提取所有 type === "toolCall" 的块：
-	//      * 若非空：依次发出 tool_execution_start → 调用 executeSingleToolCall() → 发出 tool_execution_end →
-	//        构造带 details 的 ToolResultMessage 写入 currentContext.messages 与 newMessages，
-	//        并发出该 toolResult 的 message_start / message_end；全部完成后发出带 toolResults 的 turn_end，继续下一轮；
-	//      * 若为空：发出 turn_end(toolResults: []) 并跳出循环。
 	let firstTurn = true;
 	const tools = currentContext.tools ?? [];
 
+	// TODO: 升级为“外层 followUp 循环 + 内层（工具 + steering）循环”：
+	// 1. 初始时通过 config.getSteeringMessages?.() 获取可能在启动前排入的 pendingMessages；
+	// 2. 外层 while (true) 内嵌内层 while (hasMoreToolCalls || pendingMessages.length > 0)：
+	//    - 非首轮发出 turn_start；
+	//    - 若 pendingMessages 非空，逐条发出 message_start / message_end 并写入 currentContext.messages 与 newMessages，再清空；
+	//    - 调用 streamAssistantResponse()；若 stopReason 为 "error" 或 "aborted"，发出 turn_end 与 agent_end 直接返回；
+	//    - 提取 toolCall 块并顺序执行（传入 assistantMessage、currentContext 与 config）；
+	//    - 发出本轮 turn_end(toolResults)；
+	//    - 轮询 config.getSteeringMessages?.() 更新 pendingMessages（优先于 followUp）；
+	// 3. 跳出内层后轮询 config.getFollowUpMessages?.()：若非空则赋给 pendingMessages 继续外层循环，否则跳出外层。
 	while (true) {
 		if (!firstTurn) {
 			await emit({ type: "turn_start" });
@@ -295,7 +327,15 @@ export async function runAgentLoop(
 					args: toolCall.arguments,
 				});
 
-				const outcome = await executeSingleToolCall(tools, toolCall, emit, signal);
+				const outcome = await executeSingleToolCall(
+					tools,
+					finalMessage,
+					toolCall,
+					currentContext,
+					config,
+					emit,
+					signal,
+				);
 
 				await emit({
 					type: "tool_execution_end",
@@ -329,7 +369,60 @@ export async function runAgentLoop(
 		break;
 	}
 
-	// 3. 所有 Turn 结束后发出唯一的 agent_end 并返回本次新增消息列表。
 	await emit({ type: "agent_end", messages: newMessages });
 	return newMessages;
+}
+
+/**
+ * 带初始 `prompts` 启动无状态模型循环，并通过可 `await` 的 `emit` 回调输出完整生命周期事件。
+ */
+export async function runAgentLoop(
+	prompts: AgentMessage[],
+	context: AgentContext,
+	config: AgentLoopConfig,
+	emit: AgentEventSink,
+	signal: AbortSignal | undefined,
+	streamFn: StreamFn,
+): Promise<AgentMessage[]> {
+	const currentContext: AgentContext = {
+		...context,
+		messages: [...context.messages],
+		tools: context.tools ? [...context.tools] : undefined,
+	};
+	const newMessages: AgentMessage[] = [...prompts];
+
+	await emit({ type: "agent_start" });
+	await emit({ type: "turn_start" });
+	for (const prompt of prompts) {
+		await emit({ type: "message_start", message: prompt });
+		await emit({ type: "message_end", message: prompt });
+		currentContext.messages.push(prompt);
+	}
+
+	return runLoop(currentContext, newMessages, config, emit, signal, streamFn);
+}
+
+/**
+ * 不追加新消息，直接从已有 `context.messages` 续跑无状态模型循环。
+ */
+export async function runAgentLoopContinue(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	emit: AgentEventSink,
+	signal: AbortSignal | undefined,
+	streamFn: StreamFn,
+): Promise<AgentMessage[]> {
+	assertCanContinue(context);
+
+	const currentContext: AgentContext = {
+		...context,
+		messages: [...context.messages],
+		tools: context.tools ? [...context.tools] : undefined,
+	};
+	const newMessages: AgentMessage[] = [];
+
+	await emit({ type: "agent_start" });
+	await emit({ type: "turn_start" });
+
+	return runLoop(currentContext, newMessages, config, emit, signal, streamFn);
 }

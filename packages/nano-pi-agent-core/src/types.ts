@@ -8,6 +8,7 @@ import type {
 	ModelsCompleteOptions,
 	TextContent,
 	Tool,
+	ToolCall,
 	ToolResultMessage,
 } from "nano-pi-ai";
 import type { Schema, Static } from "nano-pi-schema";
@@ -120,9 +121,69 @@ export type AgentContext = {
 };
 
 /**
- * 无状态循环的运行配置，描述本次运行使用的模型以及消息转换管线。
- * 与官方 pi-agent-core 的差异：官方还包含工具钩子、队列轮询、思考级别、动态密钥解析等字段，
- * 它们会在后续课程按职责逐步补充。
+ * 传入 `beforeToolCall` 钩子的上下文信息。
+ * 在参数通过 `validateToolCall()` 校验之后、`tool.execute()` 执行之前触发。
+ */
+export type BeforeToolCallContext = {
+	/** 发起本次工具调用的助手消息。 */
+	assistantMessage: AssistantMessage;
+	/** 模型原始发出的工具调用块。 */
+	toolCall: ToolCall;
+	/** 经 `validateToolCall()` 校验并深拷贝后的参数对象。 */
+	args: unknown;
+	/** 当前循环的上下文快照。 */
+	context: AgentContext;
+};
+
+/**
+ * `beforeToolCall` 钩子的返回值。
+ * 返回 `{ block: true, reason? }` 时跳过 `tool.execute()` 与 `afterToolCall`，直接生成 `isError: true` 的工具结果。
+ */
+export type BeforeToolCallResult = {
+	block?: boolean;
+	reason?: string;
+};
+
+/**
+ * 传入 `afterToolCall` 钩子的上下文信息。
+ * 在 `tool.execute()` 完成后、`tool_execution_end` 与 `toolResult` 消息发出之前触发。
+ */
+export type AfterToolCallContext = {
+	/** 发起本次工具调用的助手消息。 */
+	assistantMessage: AssistantMessage;
+	/** 模型原始发出的工具调用块。 */
+	toolCall: ToolCall;
+	/** 经校验后的工具参数。 */
+	args: unknown;
+	/** 工具执行产出的原始结果。 */
+	result: AgentToolResult<unknown>;
+	/** 本次工具执行当前是否被判定为错误。 */
+	isError: boolean;
+	/** 当前循环的上下文快照。 */
+	context: AgentContext;
+};
+
+/**
+ * `afterToolCall` 钩子的返回值，支持按字段覆写最终工具结果；
+ * 未返回的字段保持原值不变。
+ * 与官方 pi-agent-core 的差异：官方还支持 `structuredContent`、`usage` 与 `terminate` 覆写字段。
+ */
+export type AfterToolCallResult = {
+	content?: TextContent[];
+	details?: unknown;
+	isError?: boolean;
+};
+
+/**
+ * `steering` 与 `followUp` 消息队列的出队模式：
+ * - `"one-at-a-time"`（默认）：每次轮询只取出队首 1 条消息；
+ * - `"all"`：每次轮询一次性取出当前队列中的全部消息。
+ */
+export type QueueMode = "all" | "one-at-a-time";
+
+/**
+ * 无状态循环的运行配置，描述本次运行使用的模型、消息转换管线、工具前后钩子与双队列轮询回调。
+ * 与官方 pi-agent-core 的差异：官方还包含思考级别、动态密钥解析、`finishTurn` 与 `prepareNextTurn` 等高级回调。
  */
 export type AgentLoopConfig = {
 	/** 本次循环调用的模型定义。 */
@@ -137,6 +198,32 @@ export type AgentLoopConfig = {
 	 * 常用于裁剪过长历史或临时注入背景信息，不会修改外部传入的原始消息数组。
 	 */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
+	/**
+	 * 可选的工具执行前拦截钩子，在参数校验通过之后、`tool.execute()` 之前执行。
+	 * 返回 `{ block: true, reason? }` 可阻止执行并将拒绝原因作为错误结果回传给模型。
+	 */
+	beforeToolCall?: (
+		context: BeforeToolCallContext,
+		signal?: AbortSignal,
+	) => Promise<BeforeToolCallResult | undefined>;
+	/**
+	 * 可选的工具执行后钩子，在 `tool.execute()` 之后、`tool_execution_end` 发出之前执行。
+	 * 可用于审计日志记录或按字段覆写 `content`、`details`、`isError`。
+	 */
+	afterToolCall?: (
+		context: AfterToolCallContext,
+		signal?: AbortSignal,
+	) => Promise<AfterToolCallResult | undefined>;
+	/**
+	 * 可选的转向消息轮询回调：在每个 Turn 的工具执行完毕后立即调用，
+	 * 若返回非空消息数组则立即注入下一 Turn（优先级高于 `followUp`）。
+	 */
+	getSteeringMessages?: () => Promise<AgentMessage[]>;
+	/**
+	 * 可选的追问消息轮询回调：仅当本轮不再有工具调用且 `steering` 为空、即将结束运行时调用，
+	 * 若返回非空消息数组则继续开启新一轮运行。
+	 */
+	getFollowUpMessages?: () => Promise<AgentMessage[]>;
 };
 
 /**

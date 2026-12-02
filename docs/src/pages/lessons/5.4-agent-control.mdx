@@ -1,0 +1,68 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "5.4 实现工具钩子、双消息队列与 continue()"
+description: "在 nano-pi-agent-core 中实现 beforeToolCall / afterToolCall 钩子、steering / followUp 双层队列循环以及 agent.continue() 续跑。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+作为第 5 章的收官课，本课把第 4.3 课用过的三类运行期控制机制全部落进 `nano-pi-agent-core`：
+
+1. **工具前后钩子（`beforeToolCall` / `afterToolCall`）**：在 `executeSingleToolCall()` 中预留单一拦截点与按字段覆写点。
+2. **双消息队列（`steering` / `followUp`）**：把 `runLoop()` 升级为“外层 `followUp` + 内层（工具 + `steering`）”的双层循环，并在 `Agent` 中通过 `PendingMessageQueue` 支持 `"one-at-a-time"` 与 `"all"` 两种出队模式。
+3. **续跑入口（`agentLoopContinue()` 与 `Agent.continue()`）**：支持失败重试 / 恢复会话（队尾为 `user` 或 `toolResult`）以及消费空闲队列（队尾为 `assistant` 且队列非空）。
+
+## 双层循环与钩子切入点
+
+```mermaid
+flowchart TD
+    Outer["外层循环（followUp 层）"] --> Inner{"内层循环：有工具调用或 pendingMessages？"}
+    Inner -- "是" --> Inject["写入 pendingMessages（message_start / end）"]
+    Inject --> LLM["streamAssistantResponse()"]
+    LLM --> ToolCheck{"包含 toolCall？"}
+    ToolCheck -- "是" --> HookBefore["validateToolCall → beforeToolCall"]
+    HookBefore -- "block: true" --> Blocked["跳过 execute & afterToolCall，生成 isError: true"]
+    HookBefore -- "放行" --> Exec["tool.execute() → afterToolCall 按字段覆写"]
+    Blocked --> ToolEnd["tool_execution_end + 写 toolResult"]
+    Exec --> ToolEnd
+    ToolEnd --> TurnEnd["turn_end(toolResults)"]
+    ToolCheck -- "否" --> TurnEnd
+    TurnEnd --> PollSteer["轮询 getSteeringMessages() → 更新 pendingMessages"]
+    PollSteer --> Inner
+    Inner -- "否" --> PollFollow["外层轮询 getFollowUpMessages()"]
+    PollFollow -- "有消息" --> Outer
+    PollFollow -- "为空" --> End["发出 agent_end，结束运行"]
+```
+
+## `Agent.continue()` 的分支逻辑
+
+与 `prompt()` 追加新消息不同，`agent.continue()` 在空闲状态下根据当前 `state.messages` 的队尾角色和队列状态决定行为：
+
+- **队尾是 `user` 或 `toolResult`**：直接调用 `runContinuation()`（底层走 `runAgentLoopContinue()`），不重复写入用户消息。
+- **队尾是 `assistant`**：优先 `steeringQueue.drain()`（并传入 `skipInitialSteeringPoll: true`，避免首轮重复轮询把下一条 `steering` 也立刻取走）；若 `steering` 为空再尝试 `followUpQueue.drain()`；若两个队列均空，则直接抛出 `Cannot continue from message role: assistant`。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/5.4 5.4-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-agent-core/control/control.test.ts` 中启用三条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全三处 `TODO`：
+>
+> 1. `packages/nano-pi-agent-core/src/agent-loop.ts` 的 `executeSingleToolCall()`：
+>    - 在 `validateToolCall()` 之后、`tool.execute()` 之前调用 `config.beforeToolCall`；若 `beforeResult?.block` 为 `true`，直接返回 `isError: true` 的拦截结果（跳过 `execute()` 与 `afterToolCall`）。
+>    - 在 `tool.execute()` 完成后调用 `config.afterToolCall`；若返回了覆盖对象，按字段覆写 `content`、`details`、`isError`。
+> 2. `packages/nano-pi-agent-core/src/agent-loop.ts` 的 `runLoop()`：
+>    - 将单层循环升级为“外层 `followUp` 循环 + 内层（工具 + `steering`）循环”，在每个 Turn 结束后优先轮询 `getSteeringMessages()`，跳出内层后再轮询 `getFollowUpMessages()`。
+> 3. `packages/nano-pi-agent-core/src/agent.ts` 的 `continue()`：
+>    - 补齐重入守卫、空历史校验以及按队尾角色和双队列状态的续跑分发。
+>
+> 完成后删除临时的 `biome-ignore` 注释并运行检查与测试；配置好 `.env` 后运行 `pnpm dev`，用自己实现的 `nano-pi-agent-core` 体验 `/readonly on|off` 拦截与 `/followup` 追问：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="5.4-agent-control" tag="5.4-solution" />
