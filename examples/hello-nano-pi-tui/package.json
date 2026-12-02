@@ -3,12 +3,16 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:input",
+		"dev": "pnpm run dev:agent",
 		"dev:components": "node components/cli.ts",
 		"dev:layout": "node layout/cli.ts",
-		"dev:input": "node input/cli.ts"
+		"dev:input": "node input/cli.ts",
+		"dev:agent": "node --env-file-if-exists=../../.env agent/cli.ts"
 	},
 	"dependencies": {
+		"nano-pi-agent-core": "workspace:*",
+		"nano-pi-ai": "workspace:*",
+		"nano-pi-schema": "workspace:*",
 		"nano-pi-tui": "workspace:*"
 	}
 }

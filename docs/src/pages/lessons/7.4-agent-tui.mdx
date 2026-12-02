@@ -1,0 +1,48 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "7.4 支持滚轮缩放并接入 Agent"
+description: "补齐 SGR 鼠标滚轮追踪与解析、窗口缩放重排，将自研的 nano-pi-tui、nano-pi-agent-core 与 nano-pi-ai 端到端串联。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+到上一课为止，`nano-pi-tui` 已经完整支持宽字符排版、`VStack` + `ScrollView` 全屏视口布局、备用屏按行差分渲染、按键解析与单行 `Input` / `Loader`。本课完成最后两块体验拼图——**SGR 鼠标滚轮**与**窗口缩放（`resize`）验收**，然后把我们自己写的三套核心包（`nano-pi-ai`、`nano-pi-agent-core`、`nano-pi-tui`）真正拼装成一个零官方依赖的完整终端 Agent。
+
+## SGR 鼠标滚轮协议（DECSET 1000 + 1006）
+
+切入备用屏后，终端原生的滚轮滚动不会再翻动你的应用历史——需要应用主动开启 SGR 鼠标追踪，并把滚轮事件路由给主 `ScrollView`：
+
+- **开启与还原**：启动时向终端发送 `\x1b[?1000h\x1b[?1006h`（`1000h` 开启基本鼠标上报，`1006h` 启用 SGR 扩展十进制坐标编码）；退出时务必发送 `\x1b[?1006l\x1b[?1000l` 还原，否则退出程序后终端里移动或点击鼠标会吐出乱码。
+- **解析滚轮序列**：开启 SGR 模式后，滚轮向上编码为 `\x1b[<64;col;rowM`，向下编码为 `\x1b[<65;col;rowM`。快速滚动时终端可能把多条序列粘包进同一次 `onInput(data)` 回调，因此 `parseSgrWheel(data)` 需要循环扫描整段字符串并累计刻度。
+- **消费未处理的鼠标点击**：在省略自定义鼠标选词复制的前提下（按住 `Option` / `Shift` 即可使用终端原生选词），所有以 `\x1b[<` 开头但非滚轮的点击/释放序列应在 `handleInput()` 中直接消费掉，避免残留字符落入 `Input`。
+
+```mermaid
+flowchart TD
+    Stack["nano-pi 终端 Agent 技术栈"]
+    Stack --> AI["nano-pi-ai（第 3 章）：流式协议、模型目录与工具校验"]
+    Stack --> Core["nano-pi-agent-core（第 5 章）：Agent 循环、工具钩子与 steer/abort"]
+    Stack --> TUI["nano-pi-tui（第 7 章）：TuiAltScreen + VStack + ScrollView + Input + SGR 滚轮"]
+```
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/7.4 7.4-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-tui/agent/agent-tui.test.ts` 中启用三条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全两处 `TODO`：
+>
+> 1. `packages/nano-pi-tui/src/keys.ts`：实现 `parseSgrWheel(data)`，扫描并累计 `data` 中所有 SGR 滚轮序列（`btn === 64` 向上 `-1`，`btn === 65` 向下 `+1`）。
+> 2. `packages/nano-pi-tui/src/tui-alt-screen.ts`：
+>    - 在 `start()` / `stop()` 中根据 `this.mouseEnabled` 写入 `ENABLE_SGR_MOUSE` / `DISABLE_SGR_MOUSE`；
+>    - 在 `handleInput()` 中用 `parseSgrWheel(currentData)` 驱动主 `ScrollView.scrollBy(wheelDelta * this.wheelScrollLines)`，并消费掉 `isSgrMouseSequence(currentData)` 的其余鼠标序列。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查与测试；然后在终端运行 `pnpm dev`，亲自体验完全由自己实现的 `nano-pi-tui` + `nano-pi-agent-core` + `nano-pi-ai` 驱动的交互式全屏 Agent：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="7.4-agent-tui" tag="7.4-solution" />

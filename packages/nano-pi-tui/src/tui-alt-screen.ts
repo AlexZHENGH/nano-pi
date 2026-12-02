@@ -1,6 +1,7 @@
 import { type Component, Container, isFocusable } from "./component.ts";
 import { ScrollView } from "./components/scroll-view.ts";
-import { matchesKey } from "./keys.ts";
+// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
+import { isSgrMouseSequence, matchesKey, parseSgrWheel } from "./keys.ts";
 import type { Terminal } from "./terminal.ts";
 
 /**
@@ -35,6 +36,29 @@ const LEAVE_ALT_SCREEN = "\x1b[?1049l";
 const SYNC_START = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
 
+/**
+ * 开启与关闭 SGR 鼠标追踪模式：
+ * - `\x1b[?1000h`（DECSET 1000）：开启基本鼠标事件上报（含滚轮）；
+ * - `\x1b[?1006h`（DECSET 1006）：切换为 SGR 扩展坐标编码（`\x1b[<btn;col;rowM`），避免传统编码 223 列溢出；
+ * - `\x1b[?1006l\x1b[?1000l`：退出时依次关闭，还原终端默认鼠标行为。
+ */
+// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
+const ENABLE_SGR_MOUSE = "\x1b[?1000h\x1b[?1006h";
+// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
+const DISABLE_SGR_MOUSE = "\x1b[?1006l\x1b[?1000l";
+
+/**
+ * `TuiAltScreen` 构造选项。
+ * 与官方 `@earendil-works/pi-tui` 的 `TuiAltScreenOptions` 相比：省略了鼠标选词复制（`copyOnSelect`/`copySelection`）、
+ * `Ctrl+F` 全屏搜索样式、OSC 8 链接打开回调与右键粘贴，只保留鼠标滚轮开关与滚动步长。
+ */
+export type TuiAltScreenOptions = {
+	/** 是否开启 SGR 鼠标滚轮追踪，默认为 `true`。 */
+	mouse?: boolean;
+	/** 每次滚轮刻度滚动的逻辑行数，默认为 `3`。 */
+	wheelScrollLines?: number;
+};
+
 /** 帧率节流间隔（约 60fps），把高频流式更新合并到同一帧输出。 */
 const FRAME_INTERVAL_MS = 16;
 
@@ -49,6 +73,9 @@ const FRAME_INTERVAL_MS = 16;
  */
 export class TuiAltScreen {
 	readonly terminal: Terminal;
+	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
+	private readonly mouseEnabled: boolean;
+	private readonly wheelScrollLines: number;
 	private layoutRoot?: Component;
 	private focusedComponent: Component | null = null;
 	private inputListeners = new Set<TuiInputListener>();
@@ -62,8 +89,10 @@ export class TuiAltScreen {
 	private previousWidth = 0;
 	private previousHeight = 0;
 
-	constructor(terminal: Terminal) {
+	constructor(terminal: Terminal, options: TuiAltScreenOptions = {}) {
 		this.terminal = terminal;
+		this.mouseEnabled = options.mouse ?? true;
+		this.wheelScrollLines = Math.max(1, Math.floor(options.wheelScrollLines ?? 3));
 	}
 
 	/** 设置全屏根布局组件（通常为包含顶栏、ScrollView 与底栏的 `VStack`）。 */
@@ -82,6 +111,8 @@ export class TuiAltScreen {
 			() => this.handleResize(),
 		);
 		this.terminal.write(ENTER_ALT_SCREEN);
+		// 若启用了鼠标滚轮支持（this.mouseEnabled），向终端写入 ENABLE_SGR_MOUSE（\x1b[?1000h\x1b[?1006h）。
+		// TODO: 在 start() 中按 mouseEnabled 启用 SGR 鼠标追踪
 		this.terminal.hideCursor();
 		this.bindPrimaryScrollView();
 		this.requestRender();
@@ -96,6 +127,8 @@ export class TuiAltScreen {
 			this.renderTimer = undefined;
 		}
 		this.renderPending = false;
+		// 若启用了鼠标滚轮支持（this.mouseEnabled），退出前写入 DISABLE_SGR_MOUSE（\x1b[?1006l\x1b[?1000l）还原终端。
+		// TODO: 在 stop() 中按 mouseEnabled 关闭 SGR 鼠标追踪
 		this.terminal.showCursor();
 		this.terminal.write(LEAVE_ALT_SCREEN);
 		this.terminal.stop();
@@ -184,7 +217,10 @@ export class TuiAltScreen {
 			}
 		}
 
-		// 2. 视口翻页：未消费的 PageUp / PageDown 路由到主 ScrollView。
+		// 2. 视口滚轮与翻页：先处理 SGR 鼠标滚轮（parseSgrWheel(currentData)），再处理 PageUp / PageDown。
+		//    - 若 wheelDelta !== 0：调用主 ScrollView.scrollBy(wheelDelta * this.wheelScrollLines) 并直接返回；
+		//    - 若 isSgrMouseSequence(currentData) 为 true：直接消费掉（返回），避免未处理的鼠标点击序列落入输入框。
+		// TODO: 接入 SGR 鼠标滚轮路由与其余鼠标序列消费
 		const primary = this.findPrimaryScrollView();
 		if (primary) {
 			const pageStep = Math.max(1, primary.viewportHeight - 2);

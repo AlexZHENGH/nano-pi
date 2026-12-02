@@ -62,3 +62,35 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 	// 2. 判断 data 是否精确等于其中任意一条序列（返回 boolean）。
 	return KEY_SEQUENCES[keyId].includes(data);
 }
+
+/**
+ * SGR 扩展鼠标序列前缀（`\x1b[<`）：
+ * 开启 `\x1b[?1000h\x1b[?1006h` 后，终端会把鼠标按下、释放与滚轮编码为 `\x1b[<btn;col;rowM`（或 `m`）。
+ */
+export const SGR_MOUSE_PREFIX = "\x1b[<";
+
+/** 判断原始输入片段是否为 SGR 鼠标事件序列（用于消费非滚轮鼠标点击，避免误落入输入框）。 */
+export function isSgrMouseSequence(data: string): boolean {
+	return data.startsWith(SGR_MOUSE_PREFIX);
+}
+
+/**
+ * 解析 SGR 鼠标滚轮事件，返回累计滚动刻度（负数向上滚，正数向下滚，`0` 表示不含滚轮事件）：
+ * - `btn === 64`（`\x1b[<64;col;rowM`）：滚轮向上，累计 `-1`；
+ * - `btn === 65`（`\x1b[<65;col;rowM`）：滚轮向下，累计 `+1`；
+ * - 若单次 `data` 粘包了多个 SGR 滚轮序列，逐条扫描并累加结果。
+ * 与官方 `@earendil-works/pi-tui` 相比：省略了鼠标点击/拖拽坐标分发与自动加速滚轮，只保留历史翻页所需的滚轮方向累计。
+ */
+export function parseSgrWheel(
+	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+	data: string,
+): number {
+	// 1. 若 !data.includes(SGR_MOUSE_PREFIX) 直接返回 0；
+	// 2. 用 pos = data.indexOf(SGR_MOUSE_PREFIX, offset) 循环扫描所有 SGR 序列，
+	//    对 prefix 之后的子串用 /^(\d+);(\d+);(\d+)([Mm])/ 匹配按钮编号 btn：
+	//    - btn === 64（滚轮向上）使 delta -= 1；
+	//    - btn === 65（滚轮向下）使 delta += 1；
+	//    推进 offset 到当前序列末尾继续扫描，最终返回 delta。
+	// TODO: 实现 SGR 鼠标滚轮序列解析 parseSgrWheel()
+	return 0;
+}

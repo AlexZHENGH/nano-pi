@@ -273,6 +273,15 @@ importers:
 
   examples/hello-nano-pi-tui:
     dependencies:
+      nano-pi-agent-core:
+        specifier: workspace:*
+        version: link:../../packages/nano-pi-agent-core
+      nano-pi-ai:
+        specifier: workspace:*
+        version: link:../../packages/nano-pi-ai
+      nano-pi-schema:
+        specifier: workspace:*
+        version: link:../../packages/nano-pi-schema
       nano-pi-tui:
         specifier: workspace:*
         version: link:../../packages/nano-pi-tui
