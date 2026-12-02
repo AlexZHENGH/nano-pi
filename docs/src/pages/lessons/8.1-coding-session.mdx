@@ -1,0 +1,56 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "8.1 用 AgentSession 跑通编程任务"
+description: "理解 SettingsManager 全局与项目两层配置合并、DefaultResourceLoader 自动注入 AGENTS.md，以及用 createAgentSession() 的内置 read / edit / bash 工具完成修复与验证。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在第 4 章我们直接用 `new Agent(...)` 跑过自定义工具调用，但真正在代码仓库里干活时，每次都要自己拼系统提示词、手写文件读写和命令行工具、读取项目约定与配置文件会非常繁琐。
+
+`@earendil-works/pi-coding-agent` 的 SDK 入口 **`createAgentSession()`** 把这些工程能力封装成了一个开箱即用的 `AgentSession`。
+
+## 两层配置与项目上下文如何注入会话
+
+在调用 `createAgentSession()` 之前，通常会显式构造两样东西：
+
+1. **两层配置合并（`SettingsManager.create(cwd, agentDir)`）**：
+   - **全局配置**位于 `agentDir/settings.json`（日常默认 `~/.pi/agent/settings.json`），保存跨项目共享的默认偏好（如 `defaultThinkingLevel`、默认工具集、压缩参数等）；
+   - **项目配置**位于 `cwd/.pi/settings.json`，同名字段会**覆盖**全局配置。
+2. **项目资源加载（`DefaultResourceLoader`）**：
+   - 调用 `await resourceLoader.reload()` 后，加载器会从 `cwd` 向上查找 `AGENTS.md` / `CLAUDE.md`（以及全局 `agentDir/AGENTS.md`）和项目技能/扩展，自动把项目规则拼进 `session.systemPrompt`。
+
+```mermaid
+flowchart TD
+    Global["agentDir/settings.json（全局配置）"] --> Settings["SettingsManager.create(cwd, agentDir)"]
+    Project["cwd/.pi/settings.json（项目配置覆盖全局）"] --> Settings
+    AgentsMd["cwd/AGENTS.md（项目约定）"] --> Loader["DefaultResourceLoader.reload()"]
+    Settings --> Session["createAgentSession() → AgentSession"]
+    Loader --> Session
+    Session --> Tools["内置四件套：read / write / edit / bash"]
+```
+
+## 内置四件套编程工具的协作闭环
+
+默认情况下，`createAgentSession()` 会在 `cwd` 作用域内挂载四件套工具：`read`（读文件）、`edit`（精确文本替换）、`write`（新建/覆写文件）与 `bash`（执行本地命令）。本课准备了一个零依赖的 2 文件示例项目（`math.js` 中故意写反了 `clamp()` 的上下界返回值，`math.test.js` 用 Node 原生 `node:test` 断言），让 Agent 在临时目录里完整走通 **`read` → `edit` → `bash`（`node --test`）** 闭环。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/8.1 8.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-coding-agent/session/coding-session.test.ts` 中启用两条测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-coding-agent/session/coding-session.ts` 补全两处 `TODO`：
+>
+> 1. 调用 `SettingsManager.create(options.cwd, options.agentDir)`、`new DefaultResourceLoader({ cwd, agentDir, settingsManager })` 并 `await resourceLoader.reload()`，随后调用 `await createAgentSession({ ..., sessionManager: SessionManager.inMemory(options.cwd) })` 创建会话。
+> 2. 订阅 `session.subscribe()` 记录 `tool_execution_start` 的工具名与 `message_end` 的助手最终文本，调用 `await session.prompt(options.prompt)`，在 `finally` 中调用 `unsubscribe()` 和 `session.dispose()` 并返回摘要。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查、测试与示例：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="8.1-coding-session" tag="8.1-solution" />
