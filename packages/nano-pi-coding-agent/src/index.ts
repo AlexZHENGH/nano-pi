@@ -11,6 +11,16 @@ export {
 	createAgentSession,
 } from "./core/session.ts";
 export {
+	CURRENT_SESSION_VERSION,
+	type FileEntry,
+	type SessionContext,
+	type SessionEntry,
+	type SessionEntryBase,
+	type SessionHeader,
+	SessionManager,
+	type SessionMessageEntry,
+} from "./core/session-manager.ts";
+export {
 	type CodingSettings,
 	type CompactionSettings,
 	DEFAULT_COMPACTION_SETTINGS,
