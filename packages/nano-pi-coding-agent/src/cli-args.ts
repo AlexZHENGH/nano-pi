@@ -51,23 +51,88 @@ export function formatCliHelp(): string {
  * - 未传 `-p` 且未指定 `--mode` 时，默认模式为 `"interactive"`。
  */
 export function parseCliArgs(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	argv: string[],
 	defaults: { cwd?: string; agentDir?: string } = {},
 ): ParsedCliArgs {
 	const defaultCwd = resolve(defaults.cwd ?? process.cwd());
 	const defaultAgentDir = resolve(defaults.agentDir ?? join(homedir(), ".nano-pi", "agent"));
-	// 1. 初始化各字段（mode 暂为 undefined，print/noSession/offline/help 为 false，
-	//    extensions/excludeTools/positional 为空数组）；
-	// 2. 遍历 argv：
-	//    - 遇到 "--" 跳过（兼容 pnpm dev -- ...）；
-	//    - 解析带值参数（--mode、--cwd、--agent-dir、--session-dir、-e/--extension、--exclude-tool），
-	//      缺少参数值或非法 mode 时抛出清晰错误；
-	//    - 解析布尔开关（-p/--print、--no-session、--offline、-h/--help）；
-	//    - 遇到未知 "-" 开关时抛出错误，其余普通参数推入 positional；
-	// 3. 汇总最终 mode（explicitMode ?? (print ? "text" : "interactive")）与 prompt（positional.join(" ")）。
-	// TODO: 实现 CLI 参数解析
-	void defaultCwd;
-	void defaultAgentDir;
-	throw new Error("TODO: 尚未实现 parseCliArgs()");
+
+	let explicitMode: CliMode | undefined;
+	let print = false;
+	let cwd = defaultCwd;
+	let agentDir = defaultAgentDir;
+	let sessionDir: string | undefined;
+	let noSession = false;
+	let offline = false;
+	let help = false;
+	const extensions: string[] = [];
+	const excludeTools: string[] = [];
+	const positional: string[] = [];
+
+	const takeValue = (index: number, flag: string): string => {
+		const value = argv[index + 1];
+		if (!value || value.startsWith("-")) {
+			throw new Error(`参数 ${flag} 缺少取值`);
+		}
+		return value;
+	};
+
+	for (let i = 0; i < argv.length; i++) {
+		const token = argv[i];
+		if (!token || token === "--") {
+			continue;
+		}
+		if (token === "-h" || token === "--help") {
+			help = true;
+		} else if (token === "-p" || token === "--print") {
+			print = true;
+		} else if (token === "--no-session") {
+			noSession = true;
+		} else if (token === "--offline") {
+			offline = true;
+		} else if (token === "--mode") {
+			const value = takeValue(i, token);
+			if (value !== "text" && value !== "json" && value !== "rpc" && value !== "interactive") {
+				throw new Error(`不支持的运行模式：${value}`);
+			}
+			explicitMode = value;
+			i++;
+		} else if (token === "--cwd") {
+			cwd = resolve(takeValue(i, token));
+			i++;
+		} else if (token === "--agent-dir") {
+			agentDir = resolve(takeValue(i, token));
+			i++;
+		} else if (token === "--session-dir") {
+			sessionDir = resolve(takeValue(i, token));
+			i++;
+		} else if (token === "-e" || token === "--extension") {
+			extensions.push(takeValue(i, token));
+			i++;
+		} else if (token === "--exclude-tool") {
+			excludeTools.push(takeValue(i, token));
+			i++;
+		} else if (token.startsWith("-")) {
+			throw new Error(`未知命令行参数：${token}`);
+		} else {
+			positional.push(token);
+		}
+	}
+
+	const mode: CliMode = explicitMode ?? (print ? "text" : "interactive");
+	const prompt = positional.length > 0 ? positional.join(" ") : undefined;
+
+	return {
+		mode,
+		print: print || mode === "text" || mode === "json",
+		cwd,
+		agentDir,
+		sessionDir,
+		noSession,
+		offline,
+		extensions,
+		excludeTools,
+		prompt,
+		help,
+	};
 }

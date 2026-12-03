@@ -1,0 +1,71 @@
+三处实现将无头 CLI 的参数解析、单次输出与 NDJSON RPC 协议完整打通：
+
+1. **零依赖参数解析（`cli-args.ts` 的 `parseCliArgs()`）**：
+
+```ts
+export function resolveMode(
+	explicitMode: CliMode | undefined,
+	print: boolean,
+): CliMode {
+	return explicitMode ?? (print ? "text" : "interactive");
+}
+```
+
+解析 `-e / --extension` 与 `--exclude-tool` 时支持重复传参，遇到 `--` 自动跳过以兼容 `pnpm dev -- ...`，遇到未知开关或非法模式立即抛出明确错误。
+
+2. **无头 `print` 模式（`modes/print.ts` 的 `runPrintMode()`）**：
+
+```ts
+export async function runPrintMode(
+	session: AgentSession,
+	options: PrintModeOptions,
+): Promise<void> {
+	const output = options.output ?? process.stdout;
+	await session.bindExtensions();
+
+	const unsubscribe =
+		options.mode === "json"
+			? session.subscribe((event) => {
+					output.write(`${JSON.stringify(event)}\n`);
+				})
+			: undefined;
+
+	try {
+		await session.prompt(options.prompt);
+		if (options.mode === "text") {
+			output.write(`${session.getLastAssistantText() ?? ""}\n`);
+		}
+	} finally {
+		unsubscribe?.();
+	}
+}
+```
+
+3. **NDJSON `rpc` 服务端（`modes/rpc.ts` 的 `createRpcUIContext()` 与 `handleRpcCommand()`）**：
+
+```ts
+export function createRpcUIContext(output: Writable): ExtensionUIContext {
+	return {
+		setStatus(statusKey, statusText) {
+			writeNdjson(output, {
+				type: "extension_ui_request",
+				id: randomUUID(),
+				method: "setStatus",
+				statusKey,
+				statusText,
+			} satisfies RpcExtensionUIRequest);
+		},
+		notify(message, notifyType = "info") {
+			writeNdjson(output, {
+				type: "extension_ui_request",
+				id: randomUUID(),
+				method: "notify",
+				message,
+				notifyType,
+			} satisfies RpcExtensionUIRequest);
+		},
+	};
+}
+```
+
+`handleRpcCommand()` 处理 `prompt` 时先同步返回 `response` 再后台执行 `session.prompt()`，这样事件流实时推送给宿主的同时，`stdin` 读取循环不会被阻塞，宿主随时可以发来 `abort` 中止当前轮次。

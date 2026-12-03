@@ -73,17 +73,27 @@ export function writeNdjson(output: Writable, payload: unknown): void {
  * 构造 RPC 模式下的宿主 `ExtensionUIContext`：
  * 将扩展的 `ctx.ui.setStatus()` 与 `ctx.ui.notify()` 翻译为 `extension_ui_request` NDJSON 帧推送给宿主进程。
  */
-export function createRpcUIContext(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	output: Writable,
-): ExtensionUIContext {
-	// 1. setStatus(statusKey, statusText)：向 output 写入
-	//    { type: "extension_ui_request", id: randomUUID(), method: "setStatus", statusKey, statusText }；
-	// 2. notify(message, notifyType = "info")：向 output 写入
-	//    { type: "extension_ui_request", id: randomUUID(), method: "notify", message, notifyType }。
-	// TODO: 将 ctx.ui.setStatus / ctx.ui.notify 编码为 extension_ui_request 帧
-	void randomUUID;
-	throw new Error("TODO: 尚未实现 createRpcUIContext()");
+export function createRpcUIContext(output: Writable): ExtensionUIContext {
+	return {
+		setStatus(statusKey, statusText) {
+			writeNdjson(output, {
+				type: "extension_ui_request",
+				id: randomUUID(),
+				method: "setStatus",
+				statusKey,
+				statusText,
+			} satisfies RpcExtensionUIRequest);
+		},
+		notify(message, notifyType = "info") {
+			writeNdjson(output, {
+				type: "extension_ui_request",
+				id: randomUUID(),
+				method: "notify",
+				message,
+				notifyType,
+			} satisfies RpcExtensionUIRequest);
+		},
+	};
 }
 
 /**
@@ -96,13 +106,72 @@ export function createRpcUIContext(
  * - 未知命令或执行报错：捕获异常并返回 `{ id, type: "response", command, success: false, error }`。
  */
 export async function handleRpcCommand(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	session: AgentSession,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	command: RpcCommand,
 ): Promise<RpcResponse> {
-	// TODO: 实现 get_state / prompt / abort / compact 四条 RPC 命令分发
-	throw new Error("TODO: 尚未实现 handleRpcCommand()");
+	const id = command.id;
+	const type = (command as { type?: unknown }).type;
+	const commandName = typeof type === "string" ? type : "unknown";
+
+	try {
+		if (command.type === "get_state") {
+			const data: RpcSessionState = {
+				model: {
+					id: session.agent.state.model.id,
+					provider: session.agent.state.model.provider,
+					api: session.agent.state.model.api,
+				},
+				isStreaming: session.agent.state.isStreaming,
+				sessionFile: session.sessionManager.getSessionFile(),
+				messageCount: session.messages.length,
+				activeTools: session.getActiveToolNames(),
+			};
+			return { id, type: "response", command: "get_state", success: true, data };
+		}
+
+		if (command.type === "prompt") {
+			if (!command.message || typeof command.message !== "string") {
+				return {
+					id,
+					type: "response",
+					command: "prompt",
+					success: false,
+					error: "prompt 命令缺少非空 message 字符串",
+				};
+			}
+			// 立即返回命令受理回执，后台异步推进 prompt，期间通过 subscribe 实时推流事件。
+			void session.prompt(command.message).catch(() => {
+				// 运行期错误已由 Agent 转为事件流推送，避免未捕获 Promise rejection 终止进程。
+			});
+			return { id, type: "response", command: "prompt", success: true };
+		}
+
+		if (command.type === "abort") {
+			session.abort();
+			return { id, type: "response", command: "abort", success: true };
+		}
+
+		if (command.type === "compact") {
+			const data = await session.compact(command.customInstructions);
+			return { id, type: "response", command: "compact", success: true, data };
+		}
+
+		return {
+			id,
+			type: "response",
+			command: commandName,
+			success: false,
+			error: `不支持的 RPC 命令：${commandName}`,
+		};
+	} catch (error) {
+		return {
+			id,
+			type: "response",
+			command: commandName,
+			success: false,
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
 }
 
 /**
