@@ -1,0 +1,78 @@
+核心在于用统一的隔离参数封装三种 CLI 模式，并在 `PiRpcClient` 中基于 `id` 把异步 NDJSON 帧关联回对应的 `Promise`：
+
+1. **组装隔离参数与三种运行模式（`buildPiArgs`）**：
+
+```ts
+export function buildPiArgs(options: PiLaunchOptions): string[] {
+	const args = [
+		"--agent-dir",
+		options.agentDir,
+		"--model",
+		options.model,
+		"--no-mcp",
+		"--no-skills",
+		"--no-prompt-templates",
+		"--no-themes",
+	];
+	if (options.offline !== false) args.push("--offline");
+	if (options.noSession) args.push("--no-session");
+
+	if (options.extensionPaths && options.extensionPaths.length > 0) {
+		args.push("--no-extensions");
+		for (const extensionPath of options.extensionPaths) {
+			args.push("--extension", extensionPath);
+		}
+	}
+
+	if (options.mode === "print") {
+		if (!options.prompt?.trim()) {
+			throw new Error("print 模式必须提供非空的 prompt");
+		}
+		args.push("-p", options.prompt);
+	} else if (options.mode === "rpc") {
+		args.push("--mode", "rpc");
+	} else if (options.prompt?.trim()) {
+		args.push(options.prompt);
+	}
+
+	return args;
+}
+```
+
+2. **通过 NDJSON 发送 RPC 命令并按 `id` 等待响应（`PiRpcClient.request`）**：
+
+```ts
+export class PiRpcClient {
+	request(command: RpcCommand, timeoutMs = 15_000): Promise<RpcResponse> {
+		const id = String(this.nextId++);
+		return new Promise<RpcResponse>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				this.pending.delete(id);
+				reject(new Error(`RPC 命令 ${command.type}（id=${id}）超时`));
+			}, timeoutMs);
+
+			this.pending.set(id, {
+				resolve: (response) => {
+					clearTimeout(timer);
+					resolve(response);
+				},
+				reject: (error) => {
+					clearTimeout(timer);
+					reject(error);
+				},
+			});
+
+			const line = `${JSON.stringify({ id, ...command })}\n`;
+			this.child.stdin.write(line, "utf8", (error) => {
+				if (error) {
+					clearTimeout(timer);
+					this.pending.delete(id);
+					reject(error);
+				}
+			});
+		});
+	}
+}
+```
+
+借助 `--agent-dir`、`--offline` 与 `--no-extensions --extension <path>`，无论是在 Vitest 里离线拉起真实 `pi --mode rpc` 子进程做端到端测试，还是通过 `pnpm dev` 启动官方 `interactive` TUI，都不会污染宿主机配置，并且 8.4 的安全守卫扩展零修改即生效。
