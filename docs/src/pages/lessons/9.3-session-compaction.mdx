@@ -1,0 +1,65 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "9.3 实现上下文压缩"
+description: "严格对齐官方 pi-coding-agent 的切点判定、脱水序列化、双请求 Split Turn 摘要与 CompactionEntry 追加式重建。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在 [8.3 课](/lessons/8.3-session-compaction) 中，我们拆解了官方 `pi-coding-agent` 上下文压缩的完整原理：为什么爆窗后还能让同一个模型做摘要、什么是半轮切割（Split Turn），以及压缩如何做到“上下文瘦身但 JSONL 历史零丢失”。
+
+这一课我们在 `packages/nano-pi-coding-agent/src/core/compaction.ts` 与 `session-manager.ts` 中亲手把这套机制完整实现出来，并严格对齐官方 `pi-coding-agent` 的提示词模板、XML 包裹格式与双请求 Split Turn 策略。
+
+## 核心数据流
+
+`await session.compact(customInstructions?)` 的执行路径分为四步：
+
+```mermaid
+flowchart TD
+    B["getBranch() 取当前分支"] --> P["prepareCompaction() / findCutPoint() 确定切点"]
+    P --> S{"isSplitTurn?"}
+    S -->|"否（落在 user 上）"| C1["单次 generateSummary()"]
+    S -->|"是（落在 assistant 上）"| C2["双请求：generateSummary() + generateTurnPrefixSummary()"]
+    C1 --> A["appendCompaction() 追加到 JSONL 末尾"]
+    C2 --> A
+    A --> R["buildSessionContext() 重建并替换 agent.state.messages"]
+```
+
+## 关键工程细节
+
+1. **合法切点与 Split Turn（`findCutPoint()`）**：
+   - 从最新条目倒序累加 `estimateTokens()`（按 `chars / 4` 向上取整），累计达到 `keepRecentTokens` 时落刀。
+   - 切点只能落在 `user` 或 `assistant` 上，**绝不能落在 `toolResult` 上**（否则保留下来的 `toolResult` 会失去配对的 `toolCall`，导致模型 API 直接报错）。
+   - 如果切点落在 `assistant` 上，说明一轮长工具调用被从中间劈开（`isSplitTurn = true`），需要回溯找到该轮起始 `user` 的 `turnStartIndex`，把切点之前拆成“已完成历史（`messagesToSummarize`）”与“当前轮前半段（`turnPrefixMessages`）”两段。
+2. **脱水序列化与安全校验（`serializeConversation()` / `getSummarizationFailure()`）**：
+   - 摘要请求使用独立的 `SUMMARIZATION_SYSTEM_PROMPT`，不携带原 `AGENTS.md` 与工具定义；
+   - 待总结消息拍平为 `[User]:` / `[Assistant]:` / `[Assistant tool calls]:` / `[Tool result]:` 纯文本，单条 `toolResult` 截断至 `2000` 字符（附带 `[... N more characters truncated]`）；
+   - 如果摘要响应的 `stopReason` 是 `error`、`aborted` 或 `length`（被截断的半截输出），或模型意外发起了 `toolCall`，直接抛错拒绝落盘。
+3. **双请求 Split Turn 与 `<previous-summary>` 增量更新（`compact()`）**：
+   - 常规切点发一次 `generateSummary()`；若此前已有压缩条目，自动切换为 `UPDATE_SUMMARIZATION_PROMPT` 并带上 `<previous-summary>...</previous-summary>`。
+   - 遇到 Split Turn 时，先用 `generateSummary()` 总结已完成历史（若无已完成历史则沿用 `previousSummary ?? "No prior history."`），再单独用 `generateTurnPrefixSummary()`（`TURN_PREFIX_SUMMARIZATION_PROMPT`）总结当前轮前半段，最后用 `` `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixText}` `` 合并。
+4. **追加式重建（`SessionManager.buildSessionContext()`）**：
+   - `appendCompaction()` 只向 JSONL 末尾追加一条 `type: "compaction"` 节点，旧消息一行不删；
+   - `buildSessionContext()` 找到当前分支最新的 `compaction` 条目，用 `COMPACTION_SUMMARY_PREFIX + summary + COMPACTION_SUMMARY_SUFFIX` 构造前置 `user` 摘要消息，再拼接从 `firstKeptEntryId` 起保留的消息与压缩后新产生的消息。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/9.3 9.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-coding-agent/compaction/compact-session.test.ts` 中启用三条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全三处 `TODO`：
+>
+> 1. `packages/nano-pi-coding-agent/src/core/compaction.ts` 的 `findCutPoint()`：收集 `[startIndex, endIndex)` 中的合法切点，倒序累加估算 token 找到保留 `keepRecentTokens` 的切点下标，并判定 `isSplitTurn` 与 `turnStartIndex`；
+> 2. `packages/nano-pi-coding-agent/src/core/compaction.ts` 的 `compact()`：实现常规单请求摘要与 Split Turn 双请求合并摘要，返回 `{ summary, firstKeptEntryId, tokensBefore }`；
+> 3. `packages/nano-pi-coding-agent/src/core/session-manager.ts` 的 `buildSessionContext()`：基于当前分支最新的 `compaction` 条目，先放摘要消息，再拼接 `firstKeptEntryId` 起的保留消息与压缩后新增消息。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查、测试与本地演示：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="9.3-session-compaction" tag="9.3-solution" />

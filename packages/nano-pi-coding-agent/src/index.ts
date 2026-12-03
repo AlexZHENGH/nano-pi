@@ -1,4 +1,26 @@
 export {
+	COMPACTION_SUMMARY_PREFIX,
+	COMPACTION_SUMMARY_SUFFIX,
+	type CompactionPreparation,
+	type CompactionResult,
+	type CutPointResult,
+	compact,
+	estimateTokens,
+	findCutPoint,
+	findTurnStartIndex,
+	generateSummary,
+	generateTurnPrefixSummary,
+	getSummarizationFailure,
+	isValidCutPointEntry,
+	prepareCompaction,
+	SUMMARIZATION_PROMPT,
+	SUMMARIZATION_SYSTEM_PROMPT,
+	serializeConversation,
+	TOOL_RESULT_MAX_CHARS,
+	TURN_PREFIX_SUMMARIZATION_PROMPT,
+	UPDATE_SUMMARIZATION_PROMPT,
+} from "./core/compaction.ts";
+export {
 	type ContextFile,
 	DefaultResourceLoader,
 	type PromptToolSummary,
@@ -11,6 +33,7 @@ export {
 	createAgentSession,
 } from "./core/session.ts";
 export {
+	type CompactionEntry,
 	CURRENT_SESSION_VERSION,
 	type FileEntry,
 	type SessionContext,
