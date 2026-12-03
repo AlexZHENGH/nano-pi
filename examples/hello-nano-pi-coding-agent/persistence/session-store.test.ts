@@ -20,7 +20,7 @@ function flattenMessages(messages: readonly Message[]): string {
 }
 
 describe("nano-pi-coding-agent SessionManager 追加式 JSONL 会话树与分支", () => {
-	it.skip("延迟 flush：SessionManager.create() 不会创建空文件，首次产生对话后一次性写入 header 与条目", async () => {
+	it("延迟 flush：SessionManager.create() 不会创建空文件，首次产生对话后一次性写入 header 与条目", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const sessionDir = join(workspace.rootDir, "sessions");
 		try {
@@ -71,7 +71,7 @@ describe("nano-pi-coding-agent SessionManager 追加式 JSONL 会话树与分支
 		}
 	});
 
-	it.skip("断点恢复：关闭会话后通过 SessionManager.open() 重建上下文并继续追问", async () => {
+	it("断点恢复：关闭会话后通过 SessionManager.open() 重建上下文并继续追问", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const sessionDir = join(workspace.rootDir, "sessions");
 		try {
@@ -133,7 +133,7 @@ describe("nano-pi-coding-agent SessionManager 追加式 JSONL 会话树与分支
 		}
 	});
 
-	it.skip("同文件分支：branch(leafId) 切回历史节点后，旧分支不丢失且新分支不携带旧分支消息", async () => {
+	it("同文件分支：branch(leafId) 切回历史节点后，旧分支不丢失且新分支不携带旧分支消息", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const sessionDir = join(workspace.rootDir, "sessions");
 		try {
