@@ -1,0 +1,52 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "9.4 实现扩展系统"
+description: "实现 ExtensionAPI、ExtensionRunner、动态扩展加载、excludeTools 静态裁剪与 ctx.ui 宿主抽象，并接入 Agent 的 beforeToolCall 钩子。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在 [8.4 课](/lessons/8.4-extensions-and-guards) 中，我们体验了 Pi 权限设计的两道防线：**静态能力裁剪（`excludeTools`）**与**动态扩展钩子（`pi.on("tool_call", ...)`）**，并用 `pi.registerTool()` 给会话挂载了自定义工具。在 [8.5 课](/lessons/8.5-cli-modes) 中，我们又看到同一个 `session_start` 扩展如何在 `print`、`rpc` 与 `interactive` 三种模式下通过 `ctx.hasUI` / `ctx.ui` 优雅降级。
+
+这一课我们在 `packages/nano-pi-coding-agent/src/core/extensions.ts` 中亲手实现这套扩展机制，并接入 `DefaultResourceLoader` 与 `AgentSession`。
+
+## 扩展加载与调度链路
+
+扩展系统由三个轻量的层次组成：
+
+```mermaid
+flowchart TD
+    RL["DefaultResourceLoader.reload()"] --> L["loadExtensions() 加载内存工厂与磁盘脚本"]
+    L --> R["ExtensionRunner 保存 handlers 与 tools"]
+    R -->|"getRegisteredTools() + excludeTools"| T["最终生效工具集"]
+    R -->|"emitToolCall()"| B["Agent.beforeToolCall 拦截高危调用"]
+    S["session.bindExtensions({ uiContext })"] -->|"bindUI() + emitSessionStart()"| UI["更新 ctx.hasUI 与 ctx.ui"]
+```
+
+1. **统一注册接口（`ExtensionAPI`）**：每个扩展都是一个 `(pi: ExtensionAPI) => void | Promise<void>` 工厂函数，既可以通过 `extensionFactories` 直接传内存函数，也可以通过 `additionalExtensionPaths`（以及下一课 CLI 的 `--extension`）用 `pathToFileURL` + `import()` 从磁盘动态加载默认导出。
+2. **自定义工具适配（`defineTool()` / `getRegisteredTools()`）**：扩展工具的 `parameters` 直接复用第 3 章的 `nano-pi-schema`，`execute` 末尾多出一个 `ctx: ExtensionContext` 参数。`ExtensionRunner.getRegisteredTools()` 把它适配成标准的 `AgentTool`，与内置工具合并后再统一应用 `excludeTools` 静态裁剪。
+3. **动态守卫与 UI 解耦（`ExtensionRunner`）**：
+   - `emitToolCall()` 接入 `Agent` 的 `beforeToolCall` 钩子：按扩展加载顺序依次调用处理器，只要有任意一个返回 `{ block: true, reason }`，立即短路拦截，底层 `Agent` 会把原因包装为 `isError: true` 的工具结果回传给模型。
+   - `session.bindExtensions({ uiContext? })` 负责把宿主 UI 注入扩展运行时并触发 `session_start`：纯 SDK / `print` 模式下 `ctx.hasUI === false`（`ctx.ui` 为安全空实现）；下一课的 `rpc` 模式和 9.6 的 `interactive` 模式则只需传入各自的 `uiContext` 即可自动激活全部 UI 扩展。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/9.4 9.4-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-coding-agent/extensions/guarded-session.test.ts` 中启用两条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全三处 `TODO`：
+>
+> 1. `packages/nano-pi-coding-agent/src/core/extensions.ts` 的 `loadExtensions()`：支持内存 `extensionFactories` 与磁盘 `additionalExtensionPaths`（`pathToFileURL` 动态 `import` 默认导出），逐个运行工厂并收集 `handlers` 与 `tools`；
+> 2. `packages/nano-pi-coding-agent/src/core/extensions.ts` 的 `ExtensionRunner.emitSessionStart()` 与 `emitToolCall()`：按顺序分发事件，`tool_call` 遇到首个 `{ block: true, reason }` 立即短路返回；
+> 3. `packages/nano-pi-coding-agent/src/core/session.ts` 的扩展工具装配与 `beforeToolCall` 接线：合并 `baseTools` 与扩展工具、应用 `excludeTools` 静态裁剪，并把 `extensionRunner.emitToolCall()` 接到 `Agent` 的 `beforeToolCall` 钩子。
+>
+> 完成后删除临时的 `biome-ignore` 注释与 `void resolveExtensionPath;`，运行检查、测试与本地演示：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="9.4-extensions" tag="9.4-solution" />

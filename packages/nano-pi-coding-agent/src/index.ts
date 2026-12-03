@@ -21,6 +21,26 @@ export {
 	UPDATE_SUMMARIZATION_PROMPT,
 } from "./core/compaction.ts";
 export {
+	type BuiltinToolInputMap,
+	createNoopUIContext,
+	defineTool,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type ExtensionEventHandlerMap,
+	type ExtensionFactory,
+	type ExtensionNotificationType,
+	ExtensionRunner,
+	type ExtensionUIContext,
+	isToolCallEventType,
+	type LoadedExtension,
+	loadExtensions,
+	resolveExtensionPath,
+	type SessionStartEvent,
+	type ToolCallEvent,
+	type ToolCallEventResult,
+	type ToolDefinition,
+} from "./core/extensions.ts";
+export {
 	type ContextFile,
 	DefaultResourceLoader,
 	type PromptToolSummary,
@@ -29,6 +49,7 @@ export {
 } from "./core/resources.ts";
 export {
 	AgentSession,
+	type BindExtensionsOptions,
 	type CreateAgentSessionOptions,
 	createAgentSession,
 } from "./core/session.ts";
