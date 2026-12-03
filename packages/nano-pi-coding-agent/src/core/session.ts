@@ -12,6 +12,7 @@ import {
 	prepareCompaction,
 	compact as runCompaction,
 } from "./compaction.ts";
+import { ExtensionRunner, type ExtensionUIContext } from "./extensions.ts";
 import { DefaultResourceLoader, type ResourceLoader } from "./resources.ts";
 import { SessionManager } from "./session-manager.ts";
 import { SettingsManager } from "./settings.ts";
@@ -29,6 +30,13 @@ export type CreateAgentSessionOptions = {
 	/** 可选自定义工具列表；未传时默认挂载内置四件套（`read`/`bash`/`edit`/`write`）。 */
 	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组因函数参数逆变需要 any，与 nano-pi-agent-core 一致
 	tools?: AgentTool<any>[];
+	/** 可选静态工具裁剪名单：从合并后的内置工具与扩展工具中剔除这些名称。 */
+	excludeTools?: string[];
+};
+
+/** `session.bindExtensions()` 的绑定选项。 */
+export type BindExtensionsOptions = {
+	uiContext?: ExtensionUIContext;
 };
 
 /**
@@ -42,6 +50,7 @@ export class AgentSession {
 	public readonly settingsManager: SettingsManager;
 	public readonly resourceLoader: ResourceLoader;
 	public readonly sessionManager: SessionManager;
+	public readonly extensionRunner: ExtensionRunner;
 	private readonly unsubscribePersistence: () => void;
 
 	constructor(params: {
@@ -50,18 +59,30 @@ export class AgentSession {
 		settingsManager: SettingsManager;
 		resourceLoader: ResourceLoader;
 		sessionManager: SessionManager;
+		extensionRunner: ExtensionRunner;
 	}) {
 		this.agent = params.agent;
 		this.cwd = params.cwd;
 		this.settingsManager = params.settingsManager;
 		this.resourceLoader = params.resourceLoader;
 		this.sessionManager = params.sessionManager;
+		this.extensionRunner = params.extensionRunner;
 		// 监听底层 Agent 产出的每条完整消息（user / assistant / toolResult），自动追加到会话树。
 		this.unsubscribePersistence = this.agent.subscribe((event) => {
 			if (event.type === "message_end") {
 				this.sessionManager.appendMessage(event.message);
 			}
 		});
+	}
+
+	/**
+	 * 绑定宿主 UI 上下文并触发全部扩展的 `session_start` 事件。
+	 * - 在 `rpc` / `interactive` 模式下传入 `uiContext` 使 `ctx.hasUI === true`；
+	 * - 在 `print` / 纯 SDK 模式下不传 `uiContext` 则保持 `ctx.hasUI === false`。
+	 */
+	async bindExtensions(options: BindExtensionsOptions = {}): Promise<void> {
+		this.extensionRunner.bindUI(options.uiContext);
+		await this.extensionRunner.emitSessionStart();
 	}
 
 	/** 当前活跃上下文中的所有消息。 */
@@ -160,8 +181,25 @@ export async function createAgentSession(
 	}
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory(options.cwd);
 
-	// 2. 准备工具列表与系统提示词，并从 sessionManager 重建当前分支的历史消息；
-	const tools = options.tools ?? createCodingTools(options.cwd);
+	// 2. 准备扩展调度器、工具列表与系统提示词，并从 sessionManager 重建当前分支的历史消息；
+	const loadedExtensions = resourceLoader.getExtensions();
+	const extensionRunner = new ExtensionRunner(loadedExtensions, options.cwd);
+	const baseTools = options.tools ?? createCodingTools(options.cwd);
+
+	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组需要 any
+	const tools: AgentTool<any>[] = baseTools;
+	let beforeToolCall: Agent["beforeToolCall"];
+
+	if (loadedExtensions.length > 0 || (options.excludeTools?.length ?? 0) > 0) {
+		// 1. 合并 baseTools 与 extensionRunner.getRegisteredTools()；
+		// 2. 若 options.excludeTools 非空，过滤掉名称在 excludeSet 中的工具；
+		// 3. 若 loadedExtensions.length > 0，配置 beforeToolCall 钩子：
+		//    调用 extensionRunner.emitToolCall({ type: "tool_call", toolName: toolCall.name, toolCallId: toolCall.id, input: args })，
+		//    当返回值 result?.block === true 时返回 { block: true, reason: result.reason }。
+		// TODO: 合并扩展工具、应用 excludeTools 静态裁剪并接入 beforeToolCall 扩展守卫
+		throw new Error("TODO: 尚未实现扩展工具装配与 beforeToolCall 接线");
+	}
+
 	const systemPrompt = resourceLoader.buildSystemPrompt(tools);
 	const initialMessages = sessionManager.buildSessionContext().messages;
 
@@ -174,6 +212,7 @@ export async function createAgentSession(
 			messages: initialMessages,
 		},
 		streamFn: options.streamFn,
+		beforeToolCall,
 	});
 
 	return {
@@ -183,6 +222,7 @@ export async function createAgentSession(
 			settingsManager,
 			resourceLoader,
 			sessionManager,
+			extensionRunner,
 		}),
 	};
 }

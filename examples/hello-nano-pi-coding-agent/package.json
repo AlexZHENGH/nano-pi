@@ -3,10 +3,11 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:compaction",
+		"dev": "pnpm run dev:extensions",
 		"dev:session": "node --env-file-if-exists=../../.env session/cli.ts",
 		"dev:persistence": "node --env-file-if-exists=../../.env persistence/cli.ts",
-		"dev:compaction": "node --env-file-if-exists=../../.env compaction/cli.ts"
+		"dev:compaction": "node --env-file-if-exists=../../.env compaction/cli.ts",
+		"dev:extensions": "node --env-file-if-exists=../../.env extensions/cli.ts"
 	},
 	"dependencies": {
 		"nano-pi-agent-core": "workspace:*",
