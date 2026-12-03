@@ -1,5 +1,4 @@
 import { isAbsolute, resolve } from "node:path";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到 pathToFileURL，完成后删除这一行
 import { pathToFileURL } from "node:url";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "nano-pi-agent-core";
 import type { Schema, Static } from "nano-pi-schema";
@@ -159,15 +158,48 @@ export async function loadExtensions(options: {
 	}
 
 	// 1. 准备待执行的 { path, factory } 列表：
-	//    - 对 extensionFactories，以 `<inline:${index}>` 作为 path 加入列表；
-	//    - 对 additionalExtensionPaths，用 resolveExtensionPath(options.cwd, p) 转绝对路径后
-	//      通过 await import(pathToFileURL(absPath).href) 动态加载，取 mod.default 作为 factory（非函数时抛错）；
-	// 2. 逐个构造空的 handlers（{ tool_call: [], session_start: [] }）与 tools 数组，
-	//    向 factory(api) 注入 { on(event, handler), registerTool(def) } 并 await 执行；
-	// 3. 返回收集完成的 LoadedExtension[]。
-	// TODO: 加载内存工厂与磁盘扩展脚本，收集全部 handlers 与 tools
-	void resolveExtensionPath;
-	throw new Error("TODO: 尚未实现 loadExtensions()");
+	const entries: Array<{ path: string; factory: ExtensionFactory }> = [];
+	for (const [index, factory] of factories.entries()) {
+		entries.push({ path: `<inline:${index}>`, factory });
+	}
+	for (const rawPath of paths) {
+		const absPath = resolveExtensionPath(options.cwd, rawPath);
+		const mod = (await import(pathToFileURL(absPath).href)) as {
+			default?: unknown;
+		};
+		if (typeof mod.default !== "function") {
+			throw new Error(`扩展文件必须默认导出 ExtensionFactory 函数：${absPath}`);
+		}
+		entries.push({ path: absPath, factory: mod.default as ExtensionFactory });
+	}
+
+	// 2. 逐个执行工厂函数，收集注册的事件处理器与自定义工具；
+	const loaded: LoadedExtension[] = [];
+	for (const { path, factory } of entries) {
+		const handlers: LoadedExtension["handlers"] = {
+			tool_call: [],
+			session_start: [],
+		};
+		const tools: LoadedExtension["tools"] = [];
+
+		const api: ExtensionAPI = {
+			on(event, handler) {
+				if (event === "tool_call") {
+					handlers.tool_call.push(handler as ExtensionEventHandlerMap["tool_call"]);
+				} else if (event === "session_start") {
+					handlers.session_start.push(handler as ExtensionEventHandlerMap["session_start"]);
+				}
+			},
+			registerTool(definition) {
+				tools.push(definition);
+			},
+		};
+
+		await factory(api);
+		loaded.push({ path, handlers, tools });
+	}
+
+	return loaded;
 }
 
 /**
@@ -234,26 +266,29 @@ export class ExtensionRunner {
 	 * 按扩展加载顺序依次触发全部 `session_start` 处理器。
 	 */
 	async emitSessionStart(): Promise<void> {
-		// 1. 若没有任何扩展注册了 session_start，直接返回；
-		// 2. 构造 ctx = this.createContext() 与 event = { type: "session_start" as const }，
-		//    按顺序 await 每个扩展的 session_start 处理器。
-		// TODO: 按顺序分发 session_start 生命周期事件
-		throw new Error("TODO: 尚未实现 ExtensionRunner.emitSessionStart()");
+		const ctx = this.createContext();
+		const event: SessionStartEvent = { type: "session_start" };
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.session_start) {
+				await handler(event, ctx);
+			}
+		}
 	}
 
 	/**
 	 * 按扩展加载顺序依次触发全部 `tool_call` 处理器；
 	 * 一旦某个处理器返回 `{ block: true, reason }`，立即短路返回该拦截结果。
 	 */
-	async emitToolCall(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		event: ToolCallEvent,
-	): Promise<ToolCallEventResult | undefined> {
-		// 1. 构造 ctx = this.createContext()；
-		// 2. 遍历所有扩展的 handlers.tool_call，依次 await handler(event, ctx)；
-		// 3. 若某个处理器返回了 result?.block === true，立即返回 { block: true, reason: result.reason }；
-		// 4. 全部放行时返回 undefined。
-		// TODO: 按顺序分发 tool_call 事件并在命中 block 时短路拦截
-		throw new Error("TODO: 尚未实现 ExtensionRunner.emitToolCall()");
+	async emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
+		const ctx = this.createContext();
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.tool_call) {
+				const result = await handler(event, ctx);
+				if (result?.block === true) {
+					return { block: true, reason: result.reason };
+				}
+			}
+		}
+		return undefined;
 	}
 }
