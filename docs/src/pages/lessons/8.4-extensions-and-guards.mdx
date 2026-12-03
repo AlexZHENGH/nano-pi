@@ -1,0 +1,70 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "8.4 编写扩展与安全守卫"
+description: "通过 ExtensionAPI 为 Coding Agent 注册自定义工具与 tool_call 权限守卫，理解静态工具裁剪与运行期动态拦截的职责边界。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+前面三课我们已经打通了 `AgentSession` 的内置工具、JSONL 持久化与上下文压缩。但在真实工程落地时，团队很快会遇到两类个性化需求：
+
+- **安全边界**：希望保留 `bash`、`write`、`edit` 的生产力，同时在运行期拦住 `rm -rf`、`sudo` 或修改 `.env`、`.git` 以及越界写工作区外路径等高危操作；
+- **领域能力**：希望给模型补充项目专属工具（例如查询内部配置、汇总工作区状态），而不是把业务代码硬编码进框架核心。
+
+`@earendil-works/pi-coding-agent` 把这两类需求统一收口到了 **扩展系统（Extensions）**（详见官方 [Extensions 文档](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/docs/extensions.md)）。
+
+## 静态工具裁剪 vs 运行期动态守卫
+
+在控制工具权限时，SDK 提供了两道互补的防线：
+
+1. **启动期静态裁剪（`excludeTools` / `tools`）**：在 `createAgentSession({ excludeTools: ["write", "edit"] })` 中直接把某些工具从活跃列表中移除。模型压根看不到它们的 Schema，适用于“纯只读审查”这类一刀切场景。
+2. **运行期动态守卫（`pi.on("tool_call", ...)`）**：工具本身仍对模型可见，但在每次真正执行前都会触发 `tool_call` 事件。扩展可以根据参数内容决定放行，或返回 `{ block: true, reason }` 阻止执行——此时工具不会触碰磁盘或 Shell，Pi 会把 `reason` 作为 `isError: true` 的工具结果返回给模型，让模型据此改用安全方案。
+
+```mermaid
+flowchart TD
+    Model["模型发起 toolCall"] --> Check{"tool_call 守卫检查"}
+    Check -- "返回 { block: true, reason }" --> Blocked["跳过真实执行，返回 isError + reason 给模型"]
+    Check -- "返回 undefined（放行）" --> Run["执行内置工具或扩展工具"]
+    Run --> Result["返回真实 toolResult 给模型"]
+```
+
+## 编写一个同时兼容 SDK 与 CLI 的扩展模块
+
+Pi 扩展的标准形态是一个默认导出的工厂函数 `ExtensionFactory`：`(pi: ExtensionAPI) => void | Promise<void>`。我们在 `examples/hello-pi-coding-agent/extensions/safety-guard.ts` 中编写 `export default function safetyGuardExtension(pi: ExtensionAPI)`，这样：
+
+- 本课在 SDK 中通过 `DefaultResourceLoader({ extensionFactories: [safetyGuardExtension] })` 直接挂载；
+- 下一课在 CLI 中无需改一行代码，直接传 `--extension extensions/safety-guard.ts` 即可复用到真实终端里。
+
+在 `safetyGuardExtension(pi)` 内部，我们主要用到两个核心 API：
+
+- **`pi.on("tool_call", (event, ctx) => ...)`**：配合官方类型守卫 `isToolCallEventType("bash", event)`、`isToolCallEventType("write", event)` 与 `isToolCallEventType("edit", event)`，TypeScript 会自动把 `event.input` 收窄为对应工具的参数类型（如 `event.input.command` 或 `event.input.path`），无需手写类型断言。
+- **`pi.registerTool(defineTool({ ... }))`**：用 `typebox` 的 `Type` 声明参数 Schema，注册自定义只读工具 `project_stats`。注册后它会像内置工具一样自动进入 `session.getActiveToolNames()` 与系统提示词。
+
+> [!NOTE]
+>
+> 除了本课在纯 SDK 环境下使用的 `tool_call` 与 `registerTool`，`ExtensionAPI` 在交互式终端模式（`tui`）下还提供 `ctx.ui.confirm`、`pi.registerCommand`、`pi.registerShortcut` 等 UI 交互能力。本课刻意保持扩展无 UI 依赖，确保它在无头 SDK、批处理脚本与 CLI 模式下都能稳定生效。
+
+## 挂载到 `AgentSession`
+
+编写好扩展后，只需在创建 `DefaultResourceLoader` 时传入 `extensionFactories: [safetyGuardExtension]` 并调用 `await resourceLoader.reload()`，再把 `resourceLoader` 交给 `createAgentSession()` 即可。之后通过 `session.subscribe()` 监听 `tool_execution_start` 与 `tool_execution_end`，就能实时观察每一次工具调用是被放行还是被守卫拦截。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/8.4 8.4-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-coding-agent/extensions/guarded-session.test.ts` 中启用两条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再依次补全两处 `TODO`：
+>
+> 1. 打开 `examples/hello-pi-coding-agent/extensions/safety-guard.ts`，在 `safetyGuardExtension(pi)` 中注册 `pi.on("tool_call", ...)`（拦截命中的高危 `bash` 命令与受保护路径写入）与自定义工具 `project_stats`；
+> 2. 打开 `examples/hello-pi-coding-agent/extensions/guarded-session.ts`，在 `runGuardedSession(options)` 中用 `DefaultResourceLoader({ ..., extensionFactories: [safetyGuardExtension] })` 挂载扩展并创建会话，订阅 `tool_execution_start` / `tool_execution_end` 收集记录后运行 `session.prompt(options.prompt)`。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查、测试与本地演示：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="8.4-extensions-and-guards" tag="8.4-solution" />
