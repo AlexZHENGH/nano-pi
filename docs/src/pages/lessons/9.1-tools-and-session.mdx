@@ -1,0 +1,47 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "9.1 实现内置工具与最小会话"
+description: "基于 nano-pi-schema 与 nano-pi-agent-core 实现 read/write/edit/bash 四件套、两层 SettingsManager、AGENTS.md 加载器与最小 AgentSession。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+从这一课开始，我们在 `packages/nano-pi-coding-agent` 里动手搭建自己的 Coding Agent。第一步先做出能真正在代码仓库里读文件、改代码、跑测试的最小闭环——对应第 8.1 课用官方包跑通的 `createAgentSession()` 场景。
+
+## 内置四件套的工程细节
+
+同样是包装 `fs` 与 `child_process`，面向大模型的编程工具必须处理三个实战边界：
+
+1. **输出截断方向（`src/tools/truncate.ts`）**：单个大文件或冗长测试日志很容易瞬间吃光上下文。`read` 使用 `truncateHead()`（保留前 `2000` 行 / `50KB`，并提示模型用 `offset` 分页续读）；`bash` 使用 `truncateTail()`（保留尾部，因为报错堆栈和测试汇总几乎总在末尾）。
+2. **精确唯一匹配替换（`src/tools/edit.ts`）**：`edit` 要求 `oldText` 在目标文件中**恰好出现 1 次**。出现 0 次说明模型记错了代码，超过 1 次说明片段太短有歧义——两种情况都必须立刻抛错让模型补充上下文重试，绝不能静默改错位置。
+3. **命令取消与超时（`src/tools/bash.ts`）**：`bash` 接收 `AbortSignal` 与可选 `timeout`，被中止或非零退出码时直接抛错并附带截断后的合并输出，让底层 `Agent` 自动标记 `isError: true` 回传给模型。
+
+## 两层配置、项目上下文与 `AgentSession`
+
+在工具之上，`src/core/` 用三个小模块完成会话总装：
+
+- **`SettingsManager`（`src/core/settings.ts`）**：分别读取用户目录 `agentDir/settings.json` 与项目目录 `cwd/.pi/settings.json`，用 `deepMergeSettings()` 做递归合并——项目级覆盖用户级，而像 `compaction` 这样的嵌套对象只覆盖同名子字段，不抹掉另一层里已有的配置。
+- **`ResourceLoader` 与 `DefaultResourceLoader`（`src/core/resources.ts`）**：定义资源加载器抽象，并由 `DefaultResourceLoader` 加载 `AGENTS.md`，拼出包含 `<tools>`、`<rules>` 与 `<project_context>` 的标准 Coding Agent 系统提示词。
+- **`AgentSession` 与 `createAgentSession()`（`src/core/session.ts`）**：把配置、系统提示词、默认四件套工具和第 5 章实现的 `Agent` 组装在一起，对外暴露简洁的 `prompt()`、`subscribe()`、`getActiveToolNames()`、`getLastAssistantText()` 与 `dispose()`。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/9.1 9.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-coding-agent/session/coding-session.test.ts` 中启用三条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再依次补全 `packages/nano-pi-coding-agent/src/` 中的三处 `TODO`：
+>
+> 1. `tools/edit.ts`：读取目标文件，统计 `params.oldText` 出现次数（0 次或多于 1 次均抛出明确错误），恰好 1 次时替换为 `params.newText` 并写回磁盘；
+> 2. `core/settings.ts`：在 `SettingsManager.create(cwd, agentDir)` 中读取用户级与项目级 `settings.json`，调用 `deepMergeSettings()` 深度合并；
+> 3. `core/session.ts`：在 `createAgentSession(options)` 中准备 `settingsManager`、`resourceLoader`、工具集与系统提示词，实例化 `Agent` 并包装返回 `{ session }`。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查、测试与本地演示：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="9.1-tools-and-session" tag="9.1-solution" />

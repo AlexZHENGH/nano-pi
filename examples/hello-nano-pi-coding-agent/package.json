@@ -1,0 +1,16 @@
+{
+	"name": "hello-nano-pi-coding-agent",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:session",
+		"dev:session": "node --env-file-if-exists=../../.env session/cli.ts"
+	},
+	"dependencies": {
+		"nano-pi-agent-core": "workspace:*",
+		"nano-pi-ai": "workspace:*",
+		"nano-pi-coding-agent": "workspace:*",
+		"nano-pi-schema": "workspace:*",
+		"nano-pi-tui": "workspace:*"
+	}
+}

@@ -1,0 +1,14 @@
+{
+	"name": "nano-pi-coding-agent",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"dependencies": {
+		"nano-pi-agent-core": "workspace:*",
+		"nano-pi-ai": "workspace:*",
+		"nano-pi-schema": "workspace:*",
+		"nano-pi-tui": "workspace:*"
+	}
+}
