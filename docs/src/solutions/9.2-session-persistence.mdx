@@ -1,0 +1,80 @@
+三处实现共同构成了追加式 JSONL 会话树的读写、延迟 flush 与分支回溯闭环：
+
+1. **打开并重建索引（`SessionManager.open()`）**：
+
+```ts
+export function parseSessionLines(rawLines: string[]) {
+	const header = JSON.parse(rawLines[0] ?? "") as SessionHeader;
+	const fileEntries: FileEntry[] = [header];
+	const byId = new Map<string, SessionEntry>();
+	let leafId: string | null = null;
+
+	for (let i = 1; i < rawLines.length; i++) {
+		const entry = JSON.parse(rawLines[i] ?? "") as SessionEntry;
+		fileEntries.push(entry);
+		byId.set(entry.id, entry);
+		leafId = entry.id;
+	}
+
+	return { header, fileEntries, byId, leafId };
+}
+```
+
+2. **延迟 flush 与单行追加（`persistEntry()`）**：
+
+```ts
+export function persistSessionEntry(
+	state: {
+		sessionFile: string;
+		flushed: boolean;
+		fileEntries: FileEntry[];
+		hasConversation(): boolean;
+	},
+	entry: SessionEntry,
+): void {
+	if (!state.flushed) {
+		if (!state.hasConversation()) {
+			return;
+		}
+		mkdirSync(dirname(state.sessionFile), { recursive: true });
+		const fd = openSync(state.sessionFile, "wx");
+		try {
+			for (const item of state.fileEntries) {
+				writeFileSync(fd, `${JSON.stringify(item)}\n`, "utf8");
+			}
+		} finally {
+			closeSync(fd);
+		}
+		state.flushed = true;
+		return;
+	}
+	appendFileSync(state.sessionFile, `${JSON.stringify(entry)}\n`, "utf8");
+}
+```
+
+3. **拨回叶节点与沿 `parentId` 回溯（`branch()` / `getBranch()`）**：
+
+```ts
+export function walkBranch(
+	byId: ReadonlyMap<string, SessionEntry>,
+	targetId: string | null,
+): SessionEntry[] {
+	if (!targetId) {
+		return [];
+	}
+	const path: SessionEntry[] = [];
+	const visited = new Set<string>();
+	let current = byId.get(targetId);
+
+	while (current && !visited.has(current.id)) {
+		visited.add(current.id);
+		path.push(current);
+		current = current.parentId ? byId.get(current.parentId) : undefined;
+	}
+
+	path.reverse();
+	return path;
+}
+```
+
+`openSync(this.sessionFile, "wx")` 保证首次 flush 只会创建新文件、不会意外覆盖同名旧会话；而在 `appendMessage()` 外层配合 `try / catch` 回滚，可以确保磁盘与内存树始终保持父子引用一致。

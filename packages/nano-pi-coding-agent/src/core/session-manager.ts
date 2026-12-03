@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到这些文件系统函数，完成后删除这一行
 import {
 	appendFileSync,
 	closeSync,
@@ -9,7 +8,6 @@ import {
 	readFileSync,
 	writeFileSync,
 } from "node:fs";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到 dirname，完成后删除这一行
 import { dirname, join, resolve } from "node:path";
 import type { AgentMessage } from "nano-pi-agent-core";
 
@@ -168,16 +166,55 @@ export class SessionManager {
 	/**
 	 * 从磁盘打开已存在的 JSONL 会话文件，重建节点索引并定位到最后一条条目的 `leafId`。
 	 */
-	static open(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		sessionFile: string,
-	): SessionManager {
+	static open(sessionFile: string): SessionManager {
 		// 1. 解析 sessionFile 绝对路径并确认文件存在（不存在时抛出清晰错误）；
+		const resolvedFile = resolve(sessionFile);
+		if (!existsSync(resolvedFile)) {
+			throw new Error(`会话文件不存在：${resolvedFile}`);
+		}
+
 		// 2. 按行读取非空内容并 JSON.parse，校验首行必须为 type === "session" 的 SessionHeader；
+		const rawLines = readFileSync(resolvedFile, "utf8")
+			.split("\n")
+			.map((line) => line.trim())
+			.filter((line) => line.length > 0);
+		if (rawLines.length === 0) {
+			throw new Error(`会话文件为空：${resolvedFile}`);
+		}
+
+		const firstRecord = JSON.parse(rawLines[0] ?? "") as Partial<FileEntry>;
+		if (
+			firstRecord.type !== "session" ||
+			typeof firstRecord.id !== "string" ||
+			typeof firstRecord.cwd !== "string"
+		) {
+			throw new Error(`会话文件首行不是有效的 session header：${resolvedFile}`);
+		}
+		const header = firstRecord as SessionHeader;
+
 		// 3. 遍历后续行，逐条加入 fileEntries 与 byId 映射，并把 leafId 推进到最后一条条目的 id；
+		const fileEntries: FileEntry[] = [header];
+		const byId = new Map<string, SessionEntry>();
+		let leafId: string | null = null;
+
+		for (let i = 1; i < rawLines.length; i++) {
+			const entry = JSON.parse(rawLines[i] ?? "") as SessionEntry;
+			fileEntries.push(entry);
+			byId.set(entry.id, entry);
+			leafId = entry.id;
+		}
+
 		// 4. 返回已置 persist: true、flushed: true 的 SessionManager 实例。
-		// TODO: 解析 JSONL 会话文件并重建内存树索引与 leafId
-		throw new Error("TODO: 尚未实现 SessionManager.open()");
+		return new SessionManager({
+			cwd: header.cwd,
+			sessionFile: resolvedFile,
+			persist: true,
+			header,
+			fileEntries,
+			byId,
+			leafId,
+			flushed: true,
+		});
 	}
 
 	/** 返回当前会话的工作目录。 */
@@ -230,13 +267,27 @@ export class SessionManager {
 	 *   用独占创建模式（`"wx"`）写入 `fileEntries` 中的全部行（header + 已累计条目）并置 `flushed = true`；
 	 * - 已 flush 后，直接用 `appendFileSync()` 追加当前单行 JSONL。
 	 */
-	private persistEntry(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		entry: SessionEntry,
-	): void {
-		// TODO: 实现延迟 flush 与后续单行追加落盘
-		void this.hasConversation;
-		throw new Error("TODO: 尚未实现 SessionManager.persistEntry()");
+	private persistEntry(entry: SessionEntry): void {
+		if (!this.persist || !this.sessionFile) {
+			return;
+		}
+		if (!this.flushed) {
+			if (!this.hasConversation()) {
+				return;
+			}
+			mkdirSync(dirname(this.sessionFile), { recursive: true });
+			const fd = openSync(this.sessionFile, "wx");
+			try {
+				for (const item of this.fileEntries) {
+					writeFileSync(fd, `${JSON.stringify(item)}\n`, "utf8");
+				}
+			} finally {
+				closeSync(fd);
+			}
+			this.flushed = true;
+			return;
+		}
+		appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`, "utf8");
 	}
 
 	/** 将新消息追加为当前叶节点的子节点，推进 `leafId` 并在持久化模式下落盘。 */
@@ -269,28 +320,39 @@ export class SessionManager {
 	/**
 	 * 将当前叶节点指针 `leafId` 拨回指定历史条目，使后续追加的消息在同一份文件中长出新分支。
 	 */
-	branch(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		entryId: string,
-	): void {
+	branch(entryId: string): void {
 		// 1. 检查 this.byId.has(entryId)，不存在时抛出明确错误；
+		if (!this.byId.has(entryId)) {
+			throw new Error(`无法分叉：未找到历史条目 ${entryId}`);
+		}
 		// 2. 将 this.leafId 更新为 entryId（不修改任何既有条目）。
-		// TODO: 校验历史节点并将 leafId 拨回该节点
-		throw new Error("TODO: 尚未实现 SessionManager.branch()");
+		this.leafId = entryId;
 	}
 
 	/**
 	 * 返回从根到目标节点（默认当前 `leafId`）的有序路径。
 	 */
-	getBranch(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		fromId?: string,
-	): SessionEntry[] {
+	getBranch(fromId?: string): SessionEntry[] {
 		// 1. 确定起点 targetId = fromId ?? this.leafId；若为 null 则返回空数组；
+		const targetId = fromId ?? this.leafId;
+		if (!targetId) {
+			return [];
+		}
+
 		// 2. 从 this.byId.get(targetId) 出发沿 parentId 向上遍历（注意用 Set 防环），收集经过的条目；
+		const path: SessionEntry[] = [];
+		const visited = new Set<string>();
+		let current = this.byId.get(targetId);
+
+		while (current && !visited.has(current.id)) {
+			visited.add(current.id);
+			path.push(current);
+			current = current.parentId ? this.byId.get(current.parentId) : undefined;
+		}
+
 		// 3. 将结果反转为“从根到叶”的顺序返回。
-		// TODO: 沿 parentId 往根回溯并反转得到当前分支路径
-		throw new Error("TODO: 尚未实现 SessionManager.getBranch()");
+		path.reverse();
+		return path;
 	}
 
 	/**
