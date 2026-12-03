@@ -8,7 +8,6 @@ import type {
 import {
 	type AgentSession,
 	type CompactionResult,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	createAgentSession,
 	DefaultResourceLoader,
 	type ModelRuntime,
@@ -201,7 +200,6 @@ export function attachLlmRequestObserver(
  * 3. 在瘦身后的上下文上继续执行 `followUpPrompt` 并返回对比数据。
  */
 export async function runCompactionWorkflow(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: CompactSessionOptions,
 ): Promise<CompactSessionOutcome> {
 	// 1. 构建 SettingsManager.inMemory({ compaction: { enabled: true, keepRecentTokens: options.keepRecentTokens ?? 1, reserveTokens: 1 } })、
@@ -209,21 +207,68 @@ export async function runCompactionWorkflow(
 	//    再调用 createAgentSession(...) 创建会话；若传入了观察回调，调用 attachLlmRequestObserver(...) 挂载观测器。
 	//    顺序执行每一条 options.initialPrompts（await session.prompt(p)），记录 messagesBeforeCompact = session.messages.length，
 	//    然后调用 const compaction = await session.compact(options.customInstructions)，记录 messagesAfterCompact = session.messages.length。
-	// TODO: 创建持久化会话、跑完多轮对话并调用 session.compact()
-
-	// 2. 订阅 session.subscribe()（或调用 session.getLastAssistantText()）获取压缩后追问的助手回复：
-	//    调用 await session.prompt(options.followUpPrompt)，
-	//    在 finally 中 session.dispose() 释放资源，返回 CompactSessionOutcome。
-	// TODO: 在压缩后的上下文上执行 followUpPrompt 并返回对比结果
-	return {
-		sessionFile: "",
-		messagesBeforeCompact: 0,
-		messagesAfterCompact: 0,
+	const settingsManager = SettingsManager.inMemory({
 		compaction: {
-			summary: "",
-			firstKeptEntryId: "",
-			tokensBefore: 0,
+			enabled: true,
+			keepRecentTokens: options.keepRecentTokens ?? 1,
+			reserveTokens: 1,
 		},
-		followUpReply: "",
-	};
+	});
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		settingsManager,
+	});
+	await resourceLoader.reload();
+
+	const sessionManager = SessionManager.create(options.cwd, options.sessionDir);
+	const { session } = await createAgentSession({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		modelRuntime: options.modelRuntime,
+		model: options.model,
+		settingsManager,
+		resourceLoader,
+		sessionManager,
+	});
+
+	let currentStage = "初始化";
+	attachLlmRequestObserver(
+		session,
+		() => currentStage,
+		options.onLlmRequest,
+		options.onLlmResponse,
+	);
+
+	try {
+		for (const [index, prompt] of options.initialPrompts.entries()) {
+			currentStage = `第 ${index + 1} 轮对话（压缩前）`;
+			await session.prompt(prompt);
+		}
+		const messagesBeforeCompact = session.messages.length;
+		currentStage = "session.compact() 摘要请求";
+		const compaction = await session.compact(options.customInstructions);
+		const messagesAfterCompact = session.messages.length;
+
+		// 2. 订阅 session.subscribe()（或调用 session.getLastAssistantText()）获取压缩后追问的助手回复：
+		//    调用 await session.prompt(options.followUpPrompt)，
+		//    在 finally 中 session.dispose() 释放资源，返回 CompactSessionOutcome。
+		currentStage = `第 ${options.initialPrompts.length + 1} 轮追问（压缩后）`;
+		await session.prompt(options.followUpPrompt);
+		const followUpReply = (session.getLastAssistantText() ?? "").trim();
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) {
+			throw new Error("持久化会话未生成有效的 sessionFile");
+		}
+
+		return {
+			sessionFile,
+			messagesBeforeCompact,
+			messagesAfterCompact,
+			compaction,
+			followUpReply,
+		};
+	} finally {
+		session.dispose();
+	}
 }

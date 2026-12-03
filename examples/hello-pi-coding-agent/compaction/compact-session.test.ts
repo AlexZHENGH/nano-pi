@@ -26,7 +26,7 @@ function flattenContextText(messages: readonly unknown[]): string {
 }
 
 describe("pi-coding-agent 上下文压缩（session.compact()）", () => {
-	it.skip("session.compact() 向 JSONL 追加 compaction 摘要而不删旧历史，后续请求与重开会话均携带瘦身后的上下文", async () => {
+	it("session.compact() 向 JSONL 追加 compaction 摘要而不删旧历史，后续请求与重开会话均携带瘦身后的上下文", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const sessionDir = join(workspace.rootDir, "sessions");
 		try {
