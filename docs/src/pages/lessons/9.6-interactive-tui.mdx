@@ -1,0 +1,54 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "9.6 实现交互式终端界面"
+description: "将第 7 章实现的 nano-pi-tui 接入 AgentSession 与 cli.ts，完成扩展状态栏、工具卡片、/tree 与 /compact 斜杠命令以及交互式全屏 Coding Agent 收官。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+到这里，整个 `nano-pi` 项目的四块拼图都已经各就各位：`nano-pi-ai`（第 3 章）、`nano-pi-agent-core`（第 5 章）、`nano-pi-tui`（第 7 章）和 `nano-pi-coding-agent` 内核与无头模式（9.1～9.5）。
+
+这最后一课把第 7 章亲手写的 `TuiAltScreen`、`VStack`、`ScrollView`、`Input`、`Loader` 与 `Box` 套在 `AgentSession` 之上，完成 **`interactive` 交互式终端模式**，并把 `src/cli.ts` 的三条模式分支彻底收口。
+
+## 全栈合体结构
+
+```mermaid
+flowchart TD
+    CLI["cli.ts（print / rpc / interactive）"] --> IM["modes/interactive.ts"]
+    IM --> TUI["nano-pi-tui（TuiAltScreen / ScrollView / Input / Loader）"]
+    IM -->|"bindExtensions({ uiContext })"| EXT["ExtensionRunner（ctx.ui → 状态栏与通知）"]
+    IM -->|"prompt() / compact() / branch()"| SES["AgentSession + SessionManager"]
+    SES --> CORE["nano-pi-agent-core + nano-pi-ai"]
+```
+
+这一课把前五节分散验证的能力全部收束到一个可日常交互的终端界面里：
+
+1. **扩展 UI 承接（`createInteractiveUIContext()`）**：绑定 `uiContext` 后 `ctx.hasUI === true`，`ctx.ui.setStatus(key, text)` 会聚合展示在底部状态栏，`ctx.ui.notify(message, type)` 会作为通知条目追加进消息区——至此，同一个 `session-banner.ts` 扩展在 `print`（静默）、`rpc`（`extension_ui_request`）与 `interactive`（状态栏 + 通知）三种模式下的行为差异完整跑通。
+2. **斜杠命令串联内核（`handleSlashCommand()`）**：
+   - `/tree`：列出当前 JSONL 会话树的全部节点并标出当前活跃叶节点 `*`；
+   - `/tree <entryId>`：调用 `session.sessionManager.branch(entryId)` 拨回分支，同步用 `buildSessionContext().messages` 替换 `session.agent.state.messages` 并重绘界面；
+   - `/compact [自定义指令]`：调用 `await session.compact(instructions)` 压缩历史上下文并打印摘要信息；
+   - `/quit` / `/exit`：优雅退出备用屏并释放会话。
+3. **ANSI 图标、流式工具卡片与防误触快捷键**：顶部左上角用青绿色 ANSI 块字符绘制 `π` 图标，右侧并排展示模型、已挂载工具与常用斜杠命令；消息区沿用第 7.4 课的实时订阅与原地更新工具卡片模式，支持运行中通过 `Escape` 立即中止、运行中输入引导（`steer`），退出以 `/quit` 为主，`Ctrl+C` 则采用官方同款防误触设计（输入框非空时先清空输入，空输入时需在 1.5 秒内双击才退出）。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/9.6 9.6-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-coding-agent/interactive/interactive.test.ts` 中启用三条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全三处 `TODO`：
+>
+> 1. `packages/nano-pi-coding-agent/src/modes/interactive.ts` 的 `createInteractiveUIContext()`：维护扩展状态 `Map`，实现 `setStatus(key, text)` 与 `notify(message, type)` 回调触发；
+> 2. `packages/nano-pi-coding-agent/src/modes/interactive.ts` 的 `handleSlashCommand()`：实现 `/quit`（`/exit`）、`/compact [自定义指令]` 与 `/tree [entryId]`（含切分支后同步重建 `session.agent.state.messages`）；
+> 3. `packages/nano-pi-coding-agent/src/modes/interactive.ts` 的 `submitLine()` 与 `addInputListener()`（分发斜杠命令 / `prompt` / `steer`，拦截 `Escape` 中止与防误触 `Ctrl+C` 退出），并在 `packages/nano-pi-coding-agent/src/cli.ts` 的 `interactive` 分支接入 `runInteractiveMode(session, { initialPrompt: args.prompt })`。
+>
+> 完成后删除临时的 `biome-ignore` 注释与 `void ...` 占位行，运行检查、测试并在本地终端体验全屏交互式 Coding Agent：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="9.6-interactive-tui" tag="9.6-solution" />
