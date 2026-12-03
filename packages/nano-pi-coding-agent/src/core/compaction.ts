@@ -270,24 +270,58 @@ export function findTurnStartIndex(
  * - 若切点落在 `assistant` 上，说明劈开了当前轮次（`isSplitTurn: true`），需同时返回该轮起始 `user` 的 `turnStartIndex`。
  */
 export function findCutPoint(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	entries: SessionEntry[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	startIndex: number,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	endIndex: number,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	keepRecentTokens: number,
 ): CutPointResult {
 	// 1. 收集 [startIndex, endIndex) 内所有满足 isValidCutPointEntry() 的合法切点下标；
-	//    若为空则直接返回 { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false }；
+	const cutPoints: number[] = [];
+	for (let i = startIndex; i < endIndex; i++) {
+		const entry = entries[i];
+		if (entry && isValidCutPointEntry(entry)) {
+			cutPoints.push(i);
+		}
+	}
+	if (cutPoints.length === 0) {
+		return {
+			firstKeptEntryIndex: startIndex,
+			turnStartIndex: -1,
+			isSplitTurn: false,
+		};
+	}
+
 	// 2. 从 endIndex - 1 倒序遍历到 startIndex，累加每条 message 的 estimateTokens(entry.message)；
-	//    每当累计值 >= keepRecentTokens 时，找到 >= 当前下标 i 的第一个合法切点作为 cutIndex 并跳出；
-	//    若整段总 token 都未达到 keepRecentTokens，cutIndex 保持为第一个合法切点 cutPoints[0]；
-	// 3. 检查 entries[cutIndex]：如果不是 user 消息，则 isSplitTurn = true，
-	//    调用 findTurnStartIndex(entries, cutIndex, startIndex) 得到 turnStartIndex；否则为 -1 / false。
-	// TODO: 实现倒序预算累加与 Split Turn 切点判定
-	throw new Error("TODO: 尚未实现 findCutPoint()");
+	let accumulatedTokens = 0;
+	let cutIndex = cutPoints[0] ?? startIndex;
+	for (let i = endIndex - 1; i >= startIndex; i--) {
+		const entry = entries[i];
+		if (!entry || entry.type !== "message") {
+			continue;
+		}
+		accumulatedTokens += estimateTokens(entry.message);
+		if (accumulatedTokens >= keepRecentTokens) {
+			// 找 >= 当前下标 i 的第一个合法切点（若当前落在 toolResult，则会自然落到下一个合法切点或前面的 assistant）。
+			for (const candidate of cutPoints) {
+				if (candidate >= i) {
+					cutIndex = candidate;
+					break;
+				}
+			}
+			break;
+		}
+	}
+
+	// 3. 检查 entries[cutIndex]：如果不是 user 消息，则 isSplitTurn = true，回溯该轮起始 user 下标。
+	const cutEntry = entries[cutIndex];
+	const isUserMessage = cutEntry?.type === "message" && cutEntry.message.role === "user";
+	const turnStartIndex = isUserMessage ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
+
+	return {
+		firstKeptEntryIndex: cutIndex,
+		turnStartIndex,
+		isSplitTurn: !isUserMessage && turnStartIndex !== -1,
+	};
 }
 
 /**
@@ -472,17 +506,48 @@ export async function generateTurnPrefixSummary(
  *   3. 用 `` `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixText}` `` 合并成最终摘要。
  */
 export async function compact(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	preparation: CompactionPreparation,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	model: Model,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	streamFn: StreamFn,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	customInstructions?: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	signal?: AbortSignal,
 ): Promise<CompactionResult> {
-	// TODO: 实现常规单请求摘要与 Split Turn 双请求合并摘要
-	throw new Error("TODO: 尚未实现 compact()");
+	const {
+		firstKeptEntryId,
+		messagesToSummarize,
+		turnPrefixMessages,
+		isSplitTurn,
+		tokensBefore,
+		previousSummary,
+	} = preparation;
+
+	let summary: string;
+	if (isSplitTurn && turnPrefixMessages.length > 0) {
+		// 半轮切割双请求：先总结已完成历史（若无已完成历史则沿用前次摘要），再单独总结当前轮前半段并拼接。
+		let historyText = previousSummary ?? "No prior history.";
+		if (messagesToSummarize.length > 0) {
+			historyText = await generateSummary(messagesToSummarize, model, streamFn, {
+				customInstructions,
+				previousSummary,
+				signal,
+			});
+		}
+		const turnPrefixText = await generateTurnPrefixSummary(turnPrefixMessages, model, streamFn, {
+			customInstructions,
+			signal,
+		});
+		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixText}`;
+	} else {
+		summary = await generateSummary(messagesToSummarize, model, streamFn, {
+			customInstructions,
+			previousSummary,
+			signal,
+		});
+	}
+
+	return {
+		summary,
+		firstKeptEntryId,
+		tokensBefore,
+	};
 }

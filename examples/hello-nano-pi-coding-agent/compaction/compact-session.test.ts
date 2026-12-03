@@ -28,7 +28,7 @@ function messageText(msg: AgentMessage | undefined): string {
 }
 
 describe("nano-pi-coding-agent 上下文压缩（session.compact() 与 Split Turn 双请求）", () => {
-	it.skip("常规多轮压缩：使用官方提示词生成摘要、追加 compaction 条目且重新 open() 后上下文保持瘦身", async () => {
+	it("常规多轮压缩：使用官方提示词生成摘要、追加 compaction 条目且重新 open() 后上下文保持瘦身", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const sessionDir = join(workspace.rootDir, "sessions");
 		try {
@@ -132,7 +132,7 @@ describe("nano-pi-coding-agent 上下文压缩（session.compact() 与 Split Tur
 		}
 	});
 
-	it.skip("Split Turn 双请求：切点落在长轮次中间的 assistant 时发两次独立摘要请求，截断超长 toolResult 并用 Turn Context 拼接", async () => {
+	it("Split Turn 双请求：切点落在长轮次中间的 assistant 时发两次独立摘要请求，截断超长 toolResult 并用 Turn Context 拼接", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const sessionManager = SessionManager.inMemory(workspace.cwd);
@@ -267,7 +267,7 @@ describe("nano-pi-coding-agent 上下文压缩（session.compact() 与 Split Tur
 		}
 	});
 
-	it.skip("连续二次压缩：第二次 compact() 自动将首次摘要放入 <previous-summary> 做增量更新", async () => {
+	it("连续二次压缩：第二次 compact() 自动将首次摘要放入 <previous-summary> 做增量更新", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const scripted = createScriptedStream([

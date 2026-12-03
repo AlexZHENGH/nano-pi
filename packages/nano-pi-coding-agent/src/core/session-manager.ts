@@ -10,7 +10,6 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AgentMessage } from "nano-pi-agent-core";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到摘要包装常量，完成后删除这一行
 import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX } from "./compaction.ts";
 
 /** 当前 JSONL 会话文件格式版本号，与官方 `pi-coding-agent` 保持一致。 */
@@ -419,11 +418,42 @@ export class SessionManager {
 		}
 
 		// 1. 取出 latestCompaction = path[latestCompactionIndex]（type === "compaction"），
-		//    构造首条摘要消息：{ role: "user", content: COMPACTION_SUMMARY_PREFIX + latestCompaction.summary + COMPACTION_SUMMARY_SUFFIX, timestamp: Date.parse(latestCompaction.timestamp) || Date.now() }；
+		//    构造首条摘要消息；
+		const latestCompaction = path[latestCompactionIndex];
+		if (!latestCompaction || latestCompaction.type !== "compaction") {
+			return { messages: [] };
+		}
+
+		const messages: AgentMessage[] = [
+			{
+				role: "user",
+				content: COMPACTION_SUMMARY_PREFIX + latestCompaction.summary + COMPACTION_SUMMARY_SUFFIX,
+				timestamp: Date.parse(latestCompaction.timestamp) || Date.now(),
+			},
+		];
+
 		// 2. 在 path[0..latestCompactionIndex) 中找到 id === latestCompaction.firstKeptEntryId 的下标，
 		//    将从该下标到 latestCompactionIndex 之间的所有 message 条目加入结果；
+		let foundFirstKept = false;
+		for (let i = 0; i < latestCompactionIndex; i++) {
+			const entry = path[i];
+			if (!entry) continue;
+			if (entry.id === latestCompaction.firstKeptEntryId) {
+				foundFirstKept = true;
+			}
+			if (foundFirstKept && entry.type === "message") {
+				messages.push(entry.message);
+			}
+		}
+
 		// 3. 再将 path[latestCompactionIndex + 1 .. path.length) 之间（压缩之后新产生）的所有 message 条目加入结果并返回。
-		// TODO: 基于最新 compaction 条目重建压缩后的消息上下文
-		throw new Error("TODO: 尚未实现压缩分支的 buildSessionContext()");
+		for (let i = latestCompactionIndex + 1; i < path.length; i++) {
+			const entry = path[i];
+			if (entry?.type === "message") {
+				messages.push(entry.message);
+			}
+		}
+
+		return { messages };
 	}
 }

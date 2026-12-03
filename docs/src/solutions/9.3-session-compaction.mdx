@@ -1,0 +1,154 @@
+三处实现分别补齐了“切点判定”“双请求 Split Turn 摘要”和“追加式压缩上下文重建”：
+
+1. **倒序切点与 Split Turn 判定（`compaction.ts` 的 `findCutPoint()`）**：
+
+```ts
+export function findCutPoint(
+	entries: SessionEntry[],
+	startIndex: number,
+	endIndex: number,
+	keepRecentTokens: number,
+): CutPointResult {
+	const cutPoints: number[] = [];
+	for (let i = startIndex; i < endIndex; i++) {
+		const entry = entries[i];
+		if (entry && isValidCutPointEntry(entry)) {
+			cutPoints.push(i);
+		}
+	}
+	if (cutPoints.length === 0) {
+		return {
+			firstKeptEntryIndex: startIndex,
+			turnStartIndex: -1,
+			isSplitTurn: false,
+		};
+	}
+
+	let accumulatedTokens = 0;
+	let cutIndex = cutPoints[0] ?? startIndex;
+	for (let i = endIndex - 1; i >= startIndex; i--) {
+		const entry = entries[i];
+		if (!entry || entry.type !== "message") continue;
+		accumulatedTokens += estimateTokens(entry.message);
+		if (accumulatedTokens >= keepRecentTokens) {
+			for (const candidate of cutPoints) {
+				if (candidate >= i) {
+					cutIndex = candidate;
+					break;
+				}
+			}
+			break;
+		}
+	}
+
+	const cutEntry = entries[cutIndex];
+	const isUserMessage =
+		cutEntry?.type === "message" && cutEntry.message.role === "user";
+	const turnStartIndex = isUserMessage
+		? -1
+		: findTurnStartIndex(entries, cutIndex, startIndex);
+
+	return {
+		firstKeptEntryIndex: cutIndex,
+		turnStartIndex,
+		isSplitTurn: !isUserMessage && turnStartIndex !== -1,
+	};
+}
+```
+
+2. **常规与 Split Turn 双请求摘要（`compaction.ts` 的 `compact()`）**：
+
+```ts
+export async function compact(
+	preparation: CompactionPreparation,
+	model: Model,
+	streamFn: StreamFn,
+	customInstructions?: string,
+	signal?: AbortSignal,
+): Promise<CompactionResult> {
+	const {
+		firstKeptEntryId,
+		messagesToSummarize,
+		turnPrefixMessages,
+		isSplitTurn,
+		tokensBefore,
+		previousSummary,
+	} = preparation;
+
+	let summary: string;
+	if (isSplitTurn && turnPrefixMessages.length > 0) {
+		let historyText = previousSummary ?? "No prior history.";
+		if (messagesToSummarize.length > 0) {
+			historyText = await generateSummary(
+				messagesToSummarize,
+				model,
+				streamFn,
+				{ customInstructions, previousSummary, signal },
+			);
+		}
+		const turnPrefixText = await generateTurnPrefixSummary(
+			turnPrefixMessages,
+			model,
+			streamFn,
+			{ customInstructions, signal },
+		);
+		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixText}`;
+	} else {
+		summary = await generateSummary(messagesToSummarize, model, streamFn, {
+			customInstructions,
+			previousSummary,
+			signal,
+		});
+	}
+
+	return { summary, firstKeptEntryId, tokensBefore };
+}
+```
+
+3. **追加式上下文重建（`session-manager.ts` 的 `buildSessionContext()`）**：
+
+```ts
+export function rebuildCompactedMessages(
+	path: SessionEntry[],
+	latestCompactionIndex: number,
+): AgentMessage[] {
+	const latestCompaction = path[latestCompactionIndex];
+	if (!latestCompaction || latestCompaction.type !== "compaction") {
+		return [];
+	}
+
+	const messages: AgentMessage[] = [
+		{
+			role: "user",
+			content:
+				COMPACTION_SUMMARY_PREFIX +
+				latestCompaction.summary +
+				COMPACTION_SUMMARY_SUFFIX,
+			timestamp: Date.parse(latestCompaction.timestamp) || Date.now(),
+		},
+	];
+
+	let foundFirstKept = false;
+	for (let i = 0; i < latestCompactionIndex; i++) {
+		const entry = path[i];
+		if (!entry) continue;
+		if (entry.id === latestCompaction.firstKeptEntryId) {
+			foundFirstKept = true;
+		}
+		if (foundFirstKept && entry.type === "message") {
+			messages.push(entry.message);
+		}
+	}
+
+	for (let i = latestCompactionIndex + 1; i < path.length; i++) {
+		const entry = path[i];
+		if (entry?.type === "message") {
+			messages.push(entry.message);
+		}
+	}
+
+	return messages;
+}
+```
+
+倒序累加时只从 `cutPoints` 中挑选 `>= i` 的首个合法切点，就能确保切刀永远不会落在 `toolResult` 上；一旦切点落在 `assistant` 上，其后紧跟的 `toolResult` 自然完整保留，而前半段工具调用则由第二次 `TURN_PREFIX_SUMMARIZATION_PROMPT` 请求提炼衔接。
