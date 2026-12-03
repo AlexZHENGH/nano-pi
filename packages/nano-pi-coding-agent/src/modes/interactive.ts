@@ -4,7 +4,6 @@ import {
 	Container,
 	Input,
 	Loader,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到 matchesKey，完成后删除这一行
 	matchesKey,
 	ProcessTerminal,
 	ScrollView,
@@ -101,13 +100,19 @@ export function createInteractiveUIContext(callbacks: {
 	onNotify(message: string, type: ExtensionNotificationType): void;
 }): ExtensionUIContext {
 	const statuses = new Map<string, string>();
-	// 1. setStatus(key, text)：text 为 undefined 或空串时删除 key，否则写入 statuses.set(key, text)，
-	//    然后调用 callbacks.onStatusChange(statuses)；
-	// 2. notify(message, type = "info")：调用 callbacks.onNotify(message, type)。
-	// TODO: 实现交互式终端的 ExtensionUIContext（setStatus 与 notify）
-	void statuses;
-	void callbacks;
-	throw new Error("TODO: 尚未实现 createInteractiveUIContext()");
+	return {
+		setStatus(key, text) {
+			if (!text) {
+				statuses.delete(key);
+			} else {
+				statuses.set(key, text);
+			}
+			callbacks.onStatusChange(statuses);
+		},
+		notify(message, type = "info") {
+			callbacks.onNotify(message, type);
+		},
+	};
 }
 
 /**
@@ -119,20 +124,65 @@ export function createInteractiveUIContext(callbacks: {
  *   替换 `session.agent.state.messages`，调用 `handlers.rebuildMessages()` 重绘消息区并提示切换成功。
  */
 export async function handleSlashCommand(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	session: AgentSession,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	rawLine: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	handlers: {
 		appendNotice(text: string): void;
 		rebuildMessages(): void;
 		requestExit(): void;
 	},
 ): Promise<boolean> {
-	// TODO: 实现 /quit、/compact 与 /tree（查看与切分支）斜杠命令
-	void formatSessionTreeLines;
-	throw new Error("TODO: 尚未实现 handleSlashCommand()");
+	const trimmed = rawLine.trim();
+	if (!trimmed.startsWith("/")) {
+		return false;
+	}
+
+	const spaceIndex = trimmed.indexOf(" ");
+	const cmd = (spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex)).toLowerCase();
+	const arg = spaceIndex === -1 ? "" : trimmed.slice(spaceIndex + 1).trim();
+
+	if (cmd === "/quit" || cmd === "/exit") {
+		handlers.requestExit();
+		return true;
+	}
+
+	if (cmd === "/tree") {
+		if (!arg) {
+			handlers.appendNotice(`--- 会话树 ---\n${formatSessionTreeLines(session)}`);
+			return true;
+		}
+		try {
+			session.sessionManager.branch(arg);
+			const rebuilt = session.sessionManager.buildSessionContext();
+			session.agent.state.messages = [...rebuilt.messages];
+			handlers.rebuildMessages();
+			handlers.appendNotice(
+				`[info] 已切换到分支节点 ${arg}（当前上下文消息数：${session.messages.length}）`,
+			);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			handlers.appendNotice(`[error] 切换分支失败：${message}`);
+		}
+		return true;
+	}
+
+	if (cmd === "/compact") {
+		try {
+			const before = session.messages.length;
+			const result = await session.compact(arg || undefined);
+			handlers.rebuildMessages();
+			handlers.appendNotice(
+				`[info] 上下文压缩完成：消息数 ${before} → ${session.messages.length}（firstKept=${result.firstKeptEntryId}，tokensBefore≈${result.tokensBefore}）`,
+			);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			handlers.appendNotice(`[error] 上下文压缩失败：${message}`);
+		}
+		return true;
+	}
+
+	handlers.appendNotice(`[warning] 未知命令：${cmd}（支持 /tree、/compact、/quit）`);
+	return true;
 }
 
 /**
@@ -300,18 +350,38 @@ export function createInteractiveTui(
 		options.onExit?.();
 	};
 
-	const submitLine = async (
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		raw: string,
-	): Promise<void> => {
-		// 1. 去除首尾空白，空字符串直接忽略；
-		// 2. 先调用 await handleSlashCommand(session, trimmed, { appendNotice, rebuildMessages, requestExit })，
-		//    若返回 true 则结束；
-		// 3. 若 session.agent.state.isStreaming 为 true，调用 session.agent.steer(...) 引导并追加提示；
-		//    否则追加 `你: ${trimmed}` 到消息区并 await session.prompt(trimmed)（出错时用 appendNotice 显示错误）。
-		// TODO: 实现输入提交（斜杠命令分发 + 普通 prompt / steer）
-		void requestExit;
-		throw new Error("TODO: 尚未实现 submitLine()");
+	const submitLine = async (raw: string): Promise<void> => {
+		const trimmed = raw.trim();
+		if (!trimmed) {
+			return;
+		}
+
+		const handled = await handleSlashCommand(session, trimmed, {
+			appendNotice,
+			rebuildMessages,
+			requestExit,
+		});
+		if (handled) {
+			return;
+		}
+
+		if (session.agent.state.isStreaming) {
+			session.agent.steer({
+				role: "user",
+				content: trimmed,
+				timestamp: Date.now(),
+			});
+			appendNotice(`你（引导）: ${trimmed}`);
+			return;
+		}
+
+		appendNotice(`你: ${trimmed}`);
+		try {
+			await session.prompt(trimmed);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			appendNotice(`[error] 执行失败：${message}`);
+		}
 	};
 
 	input.onSubmit = (value) => {
@@ -319,10 +389,32 @@ export function createInteractiveTui(
 		void submitLine(value);
 	};
 
-	// TODO: 通过 tui.addInputListener() 拦截 Escape（中止运行）与防误触 Ctrl+C
-	// （输入框非空时先清空；输入框为空时首次提示“再按一次 Ctrl+C 或输入 /quit 退出”，1.5 秒内再按一次才退出），
-	// 并通过 tui.setFocus(input) 让输入框获得焦点。
-	const removeInputListener = tui.addInputListener(() => undefined);
+	// 防误触 Ctrl+C：输入框非空时先清空输入；输入框为空时首次提示，1.5 秒内再按一次才退出。
+	let lastCtrlCAt = 0;
+	const removeInputListener = tui.addInputListener((data) => {
+		if (matchesKey(data, "ctrl+c")) {
+			if (input.getValue().length > 0) {
+				input.setValue("");
+				lastCtrlCAt = 0;
+				tui.requestRender();
+				return { consume: true };
+			}
+			const now = Date.now();
+			if (now - lastCtrlCAt <= 1500) {
+				requestExit();
+			} else {
+				lastCtrlCAt = now;
+				setBaseStatus("再按一次 Ctrl+C 或输入 /quit 退出");
+			}
+			return { consume: true };
+		}
+		if (matchesKey(data, "escape") && session.agent.state.isStreaming) {
+			session.abort();
+			appendNotice("[info] 已请求中止当前输出");
+			return { consume: true };
+		}
+		return undefined;
+	});
 	tui.setFocus(input);
 
 	return {
