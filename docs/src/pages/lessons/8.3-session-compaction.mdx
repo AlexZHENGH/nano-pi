@@ -1,0 +1,125 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "8.3 压缩长会话上下文"
+description: "理解 Coding Agent 如何在不删除 JSONL 历史的前提下，用 session.compact() 将早期对话压缩为摘要条目，让长会话持续运行在上下文窗口内。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在真实的代码仓库里，Agent 读几个文件、跑几轮测试，很快就会积累上万 token 的工具输出。如果放任上下文线性增长，不仅推理变慢、费用飙升，最终还会撞上模型的上下文窗口上限；但如果我们粗暴地把早期消息直接从数组里 `slice` 删掉，模型又会忘记项目的关键背景与前半段做过的改动。
+
+`@earendil-works/pi-coding-agent` 的解法是 **追加式上下文压缩（Compaction）**（详见官方 [Compaction 文档](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/docs/compaction.md)）。
+
+## 压缩如何做到“上下文瘦身，但历史零丢失”？
+
+调用 `await session.compact(customInstructions?)`（对应交互界面的 `/compact`）时，内部按顺序执行四步：按 `keepRecentTokens` 找到切点 `firstKeptEntryId` → 调模型把切点之前的消息总结为 `summary` → 向 JSONL 末尾追加一条 `type: "compaction"`（`cmp`）条目 → 后续从最新 `cmp` 的 `summary` 与 `firstKeptEntryId` 之后的近期消息重建上下文（下图改编自官方 Compaction 文档）：
+
+```text
+压缩前（JSONL 条目 0..9）：
+
+  entry:  0     1     2     3      4     5     6      7      8     9
+        ┌─────┬─────┬─────┬──────┬─────┬─────┬──────┬──────┬─────┬─────┐
+        │ hdr │ usr │ ast │ tool │ usr │ ast │ tool │ tool │ ast │ tool│
+        └─────┴─────┴─────┴──────┴─────┴─────┴──────┴──────┴─────┴─────┘
+                └───────┬────────┘ └───────────────┬──────────────┘
+                    待总结的早期消息               保留的近期消息
+                                   ↑
+                          firstKeptEntryId (entry 4)
+
+压缩后（不删旧行，只在末尾追加 entry 10：cmp）：
+
+  entry:  0     1     2     3      4     5     6      7      8     9     10
+        ┌─────┬─────┬─────┬──────┬─────┬─────┬──────┬──────┬─────┬─────┬─────┐
+        │ hdr │ usr │ ast │ tool │ usr │ ast │ tool │ tool │ ast │ tool│ cmp │
+        └─────┴─────┴─────┴──────┴─────┴─────┴──────┴──────┴─────┴─────┴─────┘
+                └───────┬────────┘ └────────────────────────┬─────────────────┘
+                 留在磁盘，不再发送                          参与重建模型上下文
+                                   ↑
+                         从 firstKeptEntryId 起保留
+
+模型实际看到的 Context（summary 被提到保留消息之前）：
+
+        ┌────────┬─────────┬─────┬─────┬──────┬──────┬─────┬──────┐
+        │ system │ summary │ usr │ ast │ tool │ tool │ ast │ tool │
+        └────────┴─────────┴─────┴─────┴──────┴──────┴─────┴──────┘
+             ↑        ↑     └──────────────────┬──────────────────┘
+          系统提示   来自 cmp          firstKeptEntryId 起保留的消息
+```
+
+关键设计在于第 3、4 步：
+- **JSONL 文件依然只追加不删改**：所有早期原始消息都完整保留在磁盘上，方便审计、回溯或随时 `branch()`；
+- **下次发给模型的 `Context` 从最新 `compaction` 起重建**：`SessionManager.buildSessionContext()` 会找到当前分支上最新一条 `compaction` 条目，把它的 `summary` 放在最前面，再拼接 `firstKeptEntryId` 之后的近期消息——因此无论当场继续 `prompt()`，还是进程退出后重新 `SessionManager.open()`，发给模型的上下文都自动保持瘦身状态。
+
+## 爆窗了为什么还能让同一个模型做摘要？
+
+看到这里容易产生一个疑问：如果原会话已经接近甚至超过 `contextWindow`，再让同一个模型去总结，岂不是火上浇油？
+
+关键在于 Pi **不是**把原对话原封不动发回去再追加一句“请总结”，而是发起一个**全新的单轮独立请求**，并在序列化待总结历史时做四步大幅“脱水”：
+
+1. **只取切点之前的消息**：`firstKeptEntryId` 之后的近期消息不送去总结（默认先扣掉约 `20000` tokens 的 `keepRecentTokens`）；
+2. **卸掉原系统提示与工具定义**：换用极短的摘要专用提示词，不携带 `AGENTS.md` 以及 `read`、`edit`、`bash` 等工具的 JSON Schema；
+3. **截断每条 `toolResult`**：只保留每条工具输出的前 `2000` 个字符，直接砍掉 Coding Agent 上下文膨胀的最大头（文件内容、测试日志与命令输出）；
+4. **丢弃推理块与图片并拍平为纯文本**：跳过所有 `thinking` 块与图片内容，把对话拍平成 `[User]` / `[Assistant]` / `[Tool result]` 纯文本放进单条 `user` 消息里。
+
+也正因为这种设计，Pi **不会截断 `user` / `assistant` 正文，也不做分块递归摘要**：绝大多数因工具输出堆积导致的爆窗都能顺利压缩；但如果爆窗来自超长纯文本对话（例如在编辑器里直接粘贴了极长文本——Pi 只在界面上折叠显示，提交时仍全量展开），摘要请求本身也可能超限失败并终止自动重试。
+
+### 半轮切割（Split Turn）与架构演进
+
+真实 Coding Agent 的一轮对话往往包含连续多次 `assistant` → `toolResult` 调用（读文件、改代码、跑测试），单轮就可能占满 `keepRecentTokens`。因此切点 `firstKeptEntryId` 可以落在 `user`，也可以落在某条 `assistant` 上（但绝不落在 `toolResult` 上）。
+
+当切点落在某条 `assistant` 上时，这一轮就被从中间劈成了两半，历史分成三段：
+
+1. **已完成的历史轮次**：被劈开那一轮之前的所有完整对话；
+2. **当前轮的前半段**：本轮开头的 `user` 到切点之前的所有消息（将被丢弃原文）；
+3. **当前轮的后半段**：从切点 `firstKeptEntryId` 起保留下来的原文消息（不参与总结）。
+
+在当前版本的 `@earendil-works/pi-coding-agent` 中，遇到 Split Turn 会发**两次**独立的摘要请求（规则见官方 [compaction.md](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/docs/compaction.md#L100-L127)，实现见 [coding-agent/src/core/compaction/compaction.ts](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/src/core/compaction/compaction.ts#L982-L1021)）：先用主模板总结第 1 段（产出 `Goal / Progress / Key Decisions`），再单独总结第 2 段（产出 `Original Request / Progress So Far / Context Needed to Continue`），最后用 `**Turn Context (split turn):**` 拼接成一条摘要，以衔接原样保留的第 3 段。
+
+官方文档未明说为何拆成两次请求；从两套提示词模板的差异推测，设计意图很可能是将“跨轮次的长期项目检查点（含 `<previous-summary>` 增量更新）”与“当前未完结轮次的局部前情”分开提炼，避免正在进行中的工具调用细节被长历史稀释。但这种双请求拆分也有明显短板：第 2 段与第 1 段的上下文是完全割裂的——如果本轮用户的输入只是一句依赖前文的“好的，按方案改吧”加上若干 `edit` 调用，单独总结第 2 段时模型并不知道“按什么方案”，容易写出缺少前情的空泛摘要。
+
+在 Pi 官方新版重写的 `pi-durable` 中，已去除双请求 Split Turn：无论切点落在 `user` 还是 `assistant`，一律将切点之前的全部消息合进**单次**摘要请求（见 [durable/src/harness/compaction.ts](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/durable/src/harness/compaction.ts#L165-L194)）。
+
+> [!NOTE]
+>
+> 除了本课演练的手动 `session.compact()`，`AgentSession` 在开启 `compaction.enabled` 后还会在三种情况下**自动触发压缩**（从常见到异常）：
+> 1. **接近上限（阈值触发）**：本轮正常结束且未超限，但估算或实际用量达到 `contextWindow - reserveTokens`，在 `agent_end` 后静默压缩，为下一轮腾出空间；
+> 2. **已超上限，但本轮回复完整返回**：本轮已正常结束（`stopReason === "stop"`），但统计到的总 token 超过 `contextWindow`，保留本轮结果并立即压缩，不重试；
+> 3. **已超上限，且本轮失败或被截断**：服务端返回上下文超限错误，或回复因窗口不足中途截断，撤销这条未完成的助手消息，压缩后再自动重试该轮（最多一次）。
+
+## 压缩参数与边界情况
+
+> [!WARNING]
+>
+> `compaction` 默认按主流大模型窗口设定了绝对值：`reserveTokens: 16384`、`keepRecentTokens: 20000`。Pi 在读取配置时只校验它们是否为非负安全整数，**不会**结合当前模型的 `contextWindow` 做联合校验。以下参数不一致的场景都不会在配置时报错，而是在运行时暴露：
+>
+> - **`contextWindow - reserveTokens <= keepRecentTokens`**（例如 32K 小窗口模型沿用默认 `16384` / `20000`）：达到自动压缩阈值时，历史累计 token 仍不足 `keepRecentTokens`，找不到合法切点会静默跳过压缩，继续对话将直接撞上 `contextWindow` 触发溢出错误。
+> - **`reserveTokens >= contextWindow`**：触发阈值 `contextWindow - reserveTokens <= 0`，几乎每轮结束都会满足触发条件，导致频繁尝试压缩。
+> - **`reserveTokens === 0`**：配置允许为 `0`，但触发阈值直接贴紧 `contextWindow`，完全不留安全余量，只能等到真正超限后再被动走溢出恢复。
+> - **单轮新增 token 超过 `reserveTokens`**：阈值检查只在回合边界执行；虽然内置工具会对单次输出做截断（如 `2000` 行 / `50KB`），但同一轮内连续多次工具调用或粘贴超长内容，仍可能直接跨过阈值打穿窗口（若服务端返回的溢出报错格式未被识别，会直接失败）。
+> - **多模型切换但未配 `compaction.modelOverrides`**：全局参数是绝对值，从 200K/1M 模型切到小窗口模型时会立刻触发前两条问题；反之，1M 大窗口模型若未单独调高 `reserveTokens`，则会拖到接近窗口尽头才压缩。
+> - **自定义 `models.json` 中的 `contextWindow` 大于后端实际窗口**（如本地推理服务开多并发槽位拆分了上下文，但配置仍写总窗口）：Pi 按配置值算阈值，不会提前压缩，最终由后端直接报错或截断。
+
+遇到不同窗口大小的模型时，应在 `settings.json` 中通过 `compaction.modelOverrides["provider/modelId"]` 为对应模型单独设定 `reserveTokens` 和 `keepRecentTokens`（例如小窗口模型设为 `2048` / `4096`）。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/8.3 8.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-coding-agent/compaction/compact-session.test.ts` 中启用验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-coding-agent/compaction/compact-session.ts` 补全两处 `TODO`：
+>
+> 1. 使用 `SettingsManager.inMemory({ compaction: { enabled: true, keepRecentTokens: options.keepRecentTokens ?? 1, reserveTokens: 1 } })`、`DefaultResourceLoader` 与 `SessionManager.create(options.cwd, options.sessionDir)` 创建会话；顺序跑完 `options.initialPrompts`，记录压缩前的 `session.messages.length`，再调用 `await session.compact(options.customInstructions)` 并记录压缩后的 `session.messages.length`。
+> 2. 在瘦身后的上下文上调用 `await session.prompt(options.followUpPrompt)`，获取助手最终回复，在 `finally` 中调用 `session.dispose()` 并返回对比结果。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查、测试与本地演示：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+>
+> 运行 `pnpm dev` 后，每次真实发给模型的请求与响应都会按顺序落盘到 `examples/hello-pi-coding-agent/output/compaction/req-*/`（内含平级的 `request/` 与 `response/` 两个子目录）。建议对照查看压缩前轮次、`req-*-compact/`（若因单条回复较长触发了 Split Turn，会出现连续两个 `compact` 目录）与压缩后追问目录，直观核对系统提示词、工具定义与 `<summary>` 的变化。
+
+<LessonSolution slug="8.3-session-compaction" tag="8.3-solution" />

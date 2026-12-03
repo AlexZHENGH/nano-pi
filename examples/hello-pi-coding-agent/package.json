@@ -3,9 +3,10 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:persistence",
+		"dev": "pnpm run dev:compaction",
 		"dev:session": "node --env-file-if-exists=../../.env session/cli.ts",
-		"dev:persistence": "node --env-file-if-exists=../../.env persistence/cli.ts"
+		"dev:persistence": "node --env-file-if-exists=../../.env persistence/cli.ts",
+		"dev:compaction": "node --env-file-if-exists=../../.env compaction/cli.ts"
 	},
 	"dependencies": {
 		"@earendil-works/pi-ai": "1.7.0",
