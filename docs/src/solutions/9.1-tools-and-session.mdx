@@ -1,0 +1,67 @@
+三处实现分别补齐了“安全编辑”“两层配置合并”和“会话总装”：
+
+1. **精确唯一匹配替换（`tools/edit.ts`）**：
+
+```ts
+const content = readFileSync(targetPath, "utf8");
+if (!params.oldText) {
+	throw new Error(`edit 失败：oldText 不能为空（文件：${params.path}）`);
+}
+const parts = content.split(params.oldText);
+const matchCount = parts.length - 1;
+if (matchCount === 0) {
+	throw new Error(`edit 失败：在 ${params.path} 中未找到精确匹配的 oldText`);
+}
+if (matchCount > 1) {
+	throw new Error(
+		`edit 失败：在 ${params.path} 中匹配到 ${matchCount} 处 oldText，请补充更多上下文确保唯一匹配`,
+	);
+}
+writeFileSync(targetPath, parts.join(params.newText), "utf8");
+```
+
+2. **两层配置深度合并（`core/settings.ts`）**：
+
+```ts
+const userSettings = readOptionalJsonFile(join(agentDir, "settings.json"));
+const projectSettings = readOptionalJsonFile(join(cwd, ".pi", "settings.json"));
+const merged = deepMergeSettings(userSettings, projectSettings);
+const manager = new SettingsManager(merged);
+```
+
+3. **会话总装（`core/session.ts`）**：
+
+```ts
+export async function createAgentSession(
+	options: CreateAgentSessionOptions,
+): Promise<{ session: AgentSession }> {
+	const settingsManager =
+		options.settingsManager ??
+		SettingsManager.create(options.cwd, options.agentDir);
+	let resourceLoader = options.resourceLoader;
+	if (!resourceLoader) {
+		resourceLoader = new DefaultResourceLoader({
+			cwd: options.cwd,
+			agentDir: options.agentDir,
+			settingsManager,
+		});
+		await resourceLoader.reload();
+	}
+	const tools = options.tools ?? createCodingTools(options.cwd);
+	const systemPrompt = resourceLoader.buildSystemPrompt(tools);
+	const agent = new Agent({
+		initialState: { model: options.model, systemPrompt, tools },
+		streamFn: options.streamFn,
+	});
+	return {
+		session: new AgentSession({
+			agent,
+			cwd: options.cwd,
+			settingsManager,
+			resourceLoader,
+		}),
+	};
+}
+```
+
+用 `content.split(oldText)` 既能一步算出精确匹配次数，又能避免 `String.prototype.replace` 中 `$&`、`$1` 等特殊替换符导致的意外转义。

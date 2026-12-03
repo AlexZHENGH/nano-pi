@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from "node:fs";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { join } from "node:path";
 
 /** 上下文压缩配置项（与官方 `pi-coding-agent` 字段名对齐）。 */
@@ -77,17 +76,15 @@ export class SettingsManager {
 	}
 
 	/** 从磁盘读取用户级与项目级 `settings.json` 并按“项目覆盖用户”规则深度合并。 */
-	static create(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		cwd: string,
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		agentDir: string,
-	): SettingsManager {
+	static create(cwd: string, agentDir: string): SettingsManager {
 		// 1. 分别调用 readOptionalJsonFile(join(agentDir, "settings.json")) 读取用户配置、
 		//    readOptionalJsonFile(join(cwd, ".pi", "settings.json")) 读取项目配置；
+		const userSettings = readOptionalJsonFile(join(agentDir, "settings.json"));
+		const projectSettings = readOptionalJsonFile(join(cwd, ".pi", "settings.json"));
+
 		// 2. 用 deepMergeSettings(userSettings, projectSettings) 深度合并并返回 new SettingsManager(merged)。
-		// TODO: 实现用户级与项目级 settings.json 的两层深度合并
-		return new SettingsManager({});
+		const merged = deepMergeSettings(userSettings, projectSettings);
+		return new SettingsManager(merged);
 	}
 
 	/** 创建纯内存配置实例（常用于单元测试与无状态脚本）。 */
