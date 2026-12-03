@@ -3,11 +3,12 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:extensions",
+		"dev": "pnpm run dev:pi-cli",
 		"dev:session": "node --env-file-if-exists=../../.env session/cli.ts",
 		"dev:persistence": "node --env-file-if-exists=../../.env persistence/cli.ts",
 		"dev:compaction": "node --env-file-if-exists=../../.env compaction/cli.ts",
-		"dev:extensions": "node --env-file-if-exists=../../.env extensions/cli.ts"
+		"dev:extensions": "node --env-file-if-exists=../../.env extensions/cli.ts",
+		"dev:pi-cli": "node --env-file-if-exists=../../.env pi-cli/cli.ts"
 	},
 	"dependencies": {
 		"@earendil-works/pi-ai": "1.7.0",

@@ -1,0 +1,104 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "8.5 三种 CLI 运行模式"
+description: "在不污染宿主机配置的前提下，以隔离 --agent-dir 启动本地 pi CLI，实战体验 interactive、print 与 rpc 三种运行模式并叠加复用扩展。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+前面四课我们一直停留在 `@earendil-works/pi-coding-agent` 的 **SDK 层（`src/core/`）**。作为第 8 章的收官，这一课切到它的另一半——**CLI 运行模式（`src/modes/`）**（详见官方 [CLI Integration 文档](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/docs/cli-integration.md) 与 [RPC 协议文档](https://github.com/earendil-works/pi/blob/5a14e69c067d40dfbff4f2fff7d3b34c897e2dc9/packages/coding-agent/docs/rpc.md)）。
+
+无论哪种模式，底层驱动的都是同一个 `AgentSession`、同一套工具和同一份扩展；区别只在于**外层壳如何收发输入输出**：
+
+| 运行模式 | 启动参数 | 通信通道 | 典型场景 |
+| --- | --- | --- | --- |
+| `interactive` | `pi`（默认） | 接管当前 TTY（完整 TUI） | 开发者日常交互式编码 |
+| `print` | `pi -p "<prompt>"` | 命令行参数入、stdout 出，跑完即退出 | CI 脚本、批处理与管道组合 |
+| `rpc` | `pi --mode rpc` | 长连接 NDJSON（`stdin` 发命令、`stdout` 推事件与响应） | IDE 插件、桌面端或任意非 JS 语言集成 |
+
+## 隔离运行环境与双扩展挂载
+
+直接执行 `pi` 时，它会读取宿主机 `~/.pi/agent` 下的全局配置、登录态与扩展。为了在教学、自动化测试或服务端集成中做到**完全隔离且零手配**，三种模式共用同一套启动底座：
+
+1. **调用子包本地二进制**：直接定位 `examples/hello-pi-coding-agent/node_modules/.bin/pi`，不要求宿主机全局安装 `pi`。
+2. **用 `--agent-dir <tmp>` 隔离配置**：在临时目录自动写入一份标准 `models.json`（把 `.env` 中的 OpenAI 兼容端点映射为 `my-provider`），同时加上 `--offline --no-mcp --no-skills --no-prompt-templates --no-themes`，既不碰 `~/.pi/agent`，也不触发启动期网络探测。
+3. **叠加挂载两份扩展**：`--extension` 可以多次传入。我们同时传入 `--no-extensions --extension extensions/safety-guard.ts --extension pi-cli/session-banner.ts`：
+   - **`safety-guard.ts`**（零修改复用 8.4）：提供自定义工具 `project_stats` 与 `tool_call` 权限守卫；
+   - **`session-banner.ts`**（本课新增的 20 行 UI 扩展）：在 `session_start` 事件中先检查 `if (!ctx.hasUI) return;`，再调用单向 UI 接口 `ctx.ui.setStatus()` 与 `ctx.ui.notify()`，便于对比同一份 UI 扩展在三种模式下的不同表现。
+
+## 三种 CLI 运行模式
+
+### `interactive` 模式：把全部积木拼成完整终端助手
+
+`interactive` 模式就是直接运行 `pi` 看到的终端应用——它既是 Pi 现阶段的最终产品形态，也是前面第 2~8 章所有底层模块汇合在一起的终点。进入界面后，每一块交互能力都直接对应前面学过的模块：
+
+- **流式推理与模型切换**（`/model`、`/thinking`、`Ctrl+P`）：底层由 `pi-ai` 驱动（第 2~3 章）；
+- **工具调用卡片、运行中按 `Escape` 中止、中途插入转向与排队**：底层由 `pi-agent-core` 的事件流与控制队列驱动（第 4~5 章）；
+- **全屏备用屏、可滚动对话视口、多行编辑器、状态栏与通知浮层**：底层由 `pi-tui` 的组件树与差量渲染驱动（第 6~7 章）；
+- **内置编程工具、`AGENTS.md` 注入、会话树导航（`/tree`）、手动压缩（`/compact`）与插件守卫**：底层由 `pi-coding-agent` SDK 与扩展系统驱动（第 8 章）。
+
+运行本课的 `pnpm dev` 时，启动器会以 `stdio: "inherit"` 把终端控制权完全交给官方 `pi`，并传入初始验证提示词。进入 TUI 后建议按顺序亲手试一遍：
+
+1. **观察启动与自动验证**：`ctx.hasUI === true`，底部状态栏会出现 `session-banner` 写入的 `nano-pi 守卫已启用` 与启动通知，对话区会自动跑完第一轮——调用 `project_stats`（放行）并尝试写 `.env`（被 `safety-guard` 拦截）；
+2. **体验会话管理斜杠命令**：输入 `/tree` 查看刚才这轮对话在 JSONL 树里的节点结构，输入 `/compact` 触发一次手动压缩，或输入 `/help` 浏览全部内置命令与快捷键；
+3. **继续自由交互**：此时你仍在同一个隔离临时工作区中，可以直接输入“帮我修复 `math.js` 并运行测试”体验完整编码闭环；结束后输入 `/quit` 或按 `Ctrl+C` 退出，临时目录会自动清理。
+
+### `print` 模式：面向脚本与 CI 的一次性调用
+
+`print` 模式（`pi -p "<prompt>"`）适合 Shell 脚本、CI 流水线或任意非 JS 程序调用：它开箱包办了参数解析、配置加载与退出码，无需像 SDK 那样手动组装 `ModelRuntime` 与 `AgentSession`，跑完即退出。
+
+- **输出格式**：默认 `--mode text` 只向标准输出打印最终文本回复；加上 `--mode json` 则逐行输出原始 NDJSON 事件流。
+- **UI 扩展行为**：`ctx.hasUI === false`，`session-banner.ts` 会自动跳过 `setStatus` 与 `notify`，确保标准输出不被界面提示污染。
+
+### `rpc` 模式：面向 IDE 与跨语言宿主的 NDJSON 长连接
+
+当外部程序（例如 VS Code 插件、Python/Go 服务）需要长期复用同一个 `AgentSession` 时，反复拉起 `pi -p` 开销太大，此时应使用 `--mode rpc`：
+
+- **发送命令**：向子进程 `stdin` 写入一行 JSON 加换行符（NDJSON），附带自定义 `id` 便于关联响应，例如 `{"id":"1","type":"get_state"}\n` 或 `{"id":"2","type":"prompt","message":"..."}\n`；
+- **接收帧**：从 `stdout` 按行解析 JSON——`type === "response"` 且匹配 `id` 的是命令回执（官方类型 `RpcResponse`），其余（`JsonAgentSessionEvent | RpcExtensionUIRequest`）是实时推送的会话事件与扩展 UI 请求帧；
+- **UI 扩展行为**：`ctx.hasUI === true`，`pi --mode rpc` 会把 `session-banner.ts` 的 `ctx.ui` 调用转成 `type: "extension_ui_request"` 帧推给宿主进程（单向的 `notify` / `setStatus` 可由宿主按需消费；若是 `await ctx.ui.confirm()` 等双向交互弹窗，则需要宿主回传 `extension_ui_response` 才会继续执行）。
+
+> [!TIP]
+>
+> `@earendil-works/pi-coding-agent` 已经导出了完整的 RPC 类型（`RpcCommand`、`RpcResponse`、`RpcSessionState`、`JsonAgentSessionEvent`、`RpcExtensionUIRequest`）以及现成的 `RpcClient`。本课为了帮读者看清底层 NDJSON 协议（同时也方便迁移到 Python/Go 等非 JS 宿主），保留了手写教学版 `PiRpcClient.request()`，但类型全部直接复用官方导出。
+
+```mermaid
+sequenceDiagram
+    participant Host as 宿主进程（PiRpcClient）
+    participant Pi as pi --mode rpc 子进程
+    Pi-->>Host: stdout: extension_ui_request（启动状态/通知）
+    Host->>Pi: stdin: get_state（id=1）
+    Pi-->>Host: stdout: response（id=1，模型与会话状态）
+    Host->>Pi: stdin: prompt（id=2）
+    Pi-->>Host: stdout: response（id=2，started）
+    Pi-->>Host: stdout: tool_execution_start / tool_execution_end
+    Pi-->>Host: stdout: message_end / agent_end
+```
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/8.5 8.5-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-coding-agent/pi-cli/pi-cli.test.ts` 中启用两条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再打开 `examples/hello-pi-coding-agent/pi-cli/pi-cli.ts` 补全两处 `TODO`：
+>
+> 1. 在 `buildPiArgs(options)` 中组装隔离参数（`--agent-dir`、`--model`、`--no-mcp` 等）、扩展参数（`--no-extensions --extension <path>`）与 `print` / `rpc` / `interactive` 三种模式专属参数；
+> 2. 在 `PiRpcClient.request(command, timeoutMs)` 中生成递增 `id`，登记 `this.pending`（带超时清理），并将 `{ id, ...command }` 以单行 NDJSON 写入 `this.child.stdin`。
+>
+> 完成后删除临时的 `biome-ignore` 注释，运行检查与测试：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> ```
+>
+> 接着用三种方式体验真实官方 `pi` CLI（均挂载同一组隔离配置、双扩展与验证提示词）：
+>
+> ```sh
+> pnpm dev              # 默认进入官方 interactive TUI
+> pnpm dev -- print     # 非交互批处理模式（pi -p）
+> pnpm dev -- rpc       # 长连接 NDJSON 协议模式（pi --mode rpc）
+> ```
+
+<LessonSolution slug="8.5-cli-modes" tag="8.5-solution" />
