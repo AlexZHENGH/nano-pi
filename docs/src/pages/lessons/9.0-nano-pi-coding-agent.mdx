@@ -1,0 +1,30 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "9. 实现 nano-pi-coding-agent"
+description: "基于自研的 nano-pi-ai、nano-pi-schema、nano-pi-agent-core 与 nano-pi-tui，零第三方依赖从零实现完整的 Coding Agent：内置工具、JSONL 会话树、双请求 Split Turn 压缩、扩展系统与三种 CLI 运行模式。"
+---
+
+第 8 章通过官方 `@earendil-works/pi-coding-agent` 摸清了 Coding Agent“SDK（`src/core`）+ CLI 运行模式（`src/modes`）”的双层架构。本章在 `packages/nano-pi-coding-agent` 中，**仅依赖本项目前几章亲手实现的四个底层包**（`nano-pi-ai`、`nano-pi-schema`、`nano-pi-agent-core`、`nano-pi-tui`）与 Node.js 内置模块，零第三方运行时依赖从零实现一套完整的 Coding Agent，并在 `examples/hello-nano-pi-coding-agent` 中逐课验收。
+
+## 架构对照与精简边界
+
+`nano-pi-coding-agent` 的双层分层与依赖方向与 [第 8 章总览](/lessons/8.0-pi-coding-agent) 中的架构图完全一致，只是将底层子包从 `@earendil-works/pi-*` 全部替换为前几章自研的 `nano-pi-*` 四件套：`nano-pi-ai` 负责协议与流式调用，`nano-pi-schema` 负责工具参数 Schema，`nano-pi-agent-core` 负责 Agent 循环与工具调度，`nano-pi-tui` 仅被 `interactive` 模式依赖。
+
+为了让核心脉络清晰可读，本章完整实现了 Coding Agent 的核心闭环，并刻意省略了外围工程设施：
+
+| 模块 | 本章实现范围 | 相比官方包刻意省略 |
+| --- | --- | --- |
+| 内置工具与配置 | `read` / `write` / `edit` / `bash`、两层 `SettingsManager`、`AGENTS.md` 注入 | `grep` / `find` / `ls`、OAuth 认证与模型目录网络同步 |
+| 会话持久化 | 追加式 JSONL 树（`create` / `open` / `branch` / `buildSessionContext`） | 会话导出 HTML、多版本迁移脚本 |
+| 上下文压缩 | 切点查找、`toolResult` 截断脱水、含 Split Turn 的双请求摘要 | 溢出自动重试与自动阈值后台压缩 |
+| 扩展系统 | `pi.on("tool_call" \| "session_start")`、`pi.registerTool()`、`excludeTools`、`ctx.hasUI` / `ctx.ui` | 包管理器（`pi install`）、MCP 客户端、快捷键与主题钩子 |
+| CLI 运行模式 | `print`（`-p`，`text`/`json`）、`rpc`（NDJSON 服务端）、`interactive`（`nano-pi-tui`） | 交互式模型选择器弹窗、多行富文本编辑器、主题切换 |
+
+## 本章路线
+
+- **9.1 实现内置工具与最小会话**。用 `nano-pi-schema` 实现 `read`、`write`、`edit`、`bash` 四件套（含输出截断与唯一匹配校验），实现 `SettingsManager` 两层 JSON 合并与 `AGENTS.md` 自动注入，封装 `createAgentSession()` 跑通本地修 bug 闭环。
+- **9.2 实现会话持久化与分支**。实现只追加的 JSONL 日志（`session` 头、`message` 条目与 `id` / `parentId` 树结构），支持 `create()`、`open()`、`branch()` 与 `buildSessionContext()`，实现跨进程断点续聊与同文件分叉。
+- **9.3 实现上下文压缩**。参照官方 `pi-coding-agent` 实现切点查找、`toolResult` 截断脱水、历史轮次与半轮前缀（Split Turn）双请求摘要，并向 JSONL 追加 `compaction` 条目重建瘦身后的上下文。
+- **9.4 实现扩展系统**。实现 `pi.on("tool_call" | "session_start")`、`pi.registerTool()`、`excludeTools` 静态裁剪以及 `ctx.hasUI` / `ctx.ui` 抽象，让安全守卫与自定义工具像官方一样可插拔运行。
+- **9.5 实现无头 CLI 与 RPC 模式**。实现命令行参数解析、单次非交互 `print` 模式（支持 `text` / `json` 输出）以及长连接 `rpc` 模式（NDJSON `stdin`/`stdout` 服务端，支持 `get_state` / `prompt` / `abort` / `compact` 与 `extension_ui_request` 转发）。
+- **9.6 实现交互式终端界面**。用第 7 章亲手写的 `nano-pi-tui` 套在 `AgentSession` 之上，实现对话滚动区、工具调用卡片、底部状态栏/通知（承接 `ctx.ui`）、`/tree` / `/compact` / `/quit` 斜杠命令与 `Escape` 中止，完成 Coding Agent 收官。
