@@ -8,6 +8,7 @@ import {
 import { contentText, type Model } from "nano-pi-ai";
 import { createCodingTools } from "../tools/index.ts";
 import { DefaultResourceLoader, type ResourceLoader } from "./resources.ts";
+import { SessionManager } from "./session-manager.ts";
 import { SettingsManager } from "./settings.ts";
 
 /** 创建 `AgentSession` 的配置选项。 */
@@ -18,6 +19,8 @@ export type CreateAgentSessionOptions = {
 	streamFn: StreamFn;
 	settingsManager?: SettingsManager;
 	resourceLoader?: ResourceLoader;
+	/** 可选会话持久化管理器；未传时默认使用内存会话 `SessionManager.inMemory(cwd)`。 */
+	sessionManager?: SessionManager;
 	/** 可选自定义工具列表；未传时默认挂载内置四件套（`read`/`bash`/`edit`/`write`）。 */
 	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组因函数参数逆变需要 any，与 nano-pi-agent-core 一致
 	tools?: AgentTool<any>[];
@@ -33,17 +36,27 @@ export class AgentSession {
 	public readonly cwd: string;
 	public readonly settingsManager: SettingsManager;
 	public readonly resourceLoader: ResourceLoader;
+	public readonly sessionManager: SessionManager;
+	private readonly unsubscribePersistence: () => void;
 
 	constructor(params: {
 		agent: Agent;
 		cwd: string;
 		settingsManager: SettingsManager;
 		resourceLoader: ResourceLoader;
+		sessionManager: SessionManager;
 	}) {
 		this.agent = params.agent;
 		this.cwd = params.cwd;
 		this.settingsManager = params.settingsManager;
 		this.resourceLoader = params.resourceLoader;
+		this.sessionManager = params.sessionManager;
+		// 监听底层 Agent 产出的每条完整消息（user / assistant / toolResult），自动追加到会话树。
+		this.unsubscribePersistence = this.agent.subscribe((event) => {
+			if (event.type === "message_end") {
+				this.sessionManager.appendMessage(event.message);
+			}
+		});
 	}
 
 	/** 当前活跃上下文中的所有消息。 */
@@ -87,8 +100,9 @@ export class AgentSession {
 		this.agent.abort();
 	}
 
-	/** 释放会话资源（当前中止活跃运行，供 `try ... finally` 统一调用）。 */
+	/** 释放会话资源（退订持久化监听并中止活跃运行，供 `try ... finally` 统一调用）。 */
 	dispose(): void {
+		this.unsubscribePersistence();
 		this.agent.abort();
 	}
 }
@@ -99,8 +113,7 @@ export class AgentSession {
 export async function createAgentSession(
 	options: CreateAgentSessionOptions,
 ): Promise<{ session: AgentSession }> {
-	// 1. 解析 settingsManager（默认 SettingsManager.create(options.cwd, options.agentDir)）与
-	//    resourceLoader（若未传入则新建 DefaultResourceLoader 并 await resourceLoader.reload()）；
+	// 1. 解析 settingsManager、resourceLoader 与 sessionManager；
 	const settingsManager =
 		options.settingsManager ?? SettingsManager.create(options.cwd, options.agentDir);
 	let resourceLoader = options.resourceLoader;
@@ -112,19 +125,20 @@ export async function createAgentSession(
 		});
 		await resourceLoader.reload();
 	}
+	const sessionManager = options.sessionManager ?? SessionManager.inMemory(options.cwd);
 
-	// 2. 准备工具列表 tools = options.tools ?? createCodingTools(options.cwd)，
-	//    调用 resourceLoader.buildSystemPrompt(tools) 构建系统提示词；
+	// 2. 准备工具列表与系统提示词，并从 sessionManager 重建当前分支的历史消息；
 	const tools = options.tools ?? createCodingTools(options.cwd);
 	const systemPrompt = resourceLoader.buildSystemPrompt(tools);
+	const initialMessages = sessionManager.buildSessionContext().messages;
 
-	// 3. 实例化 new Agent({ initialState: { model: options.model, systemPrompt, tools }, streamFn: options.streamFn })，
-	//    包装成 new AgentSession({ agent, cwd: options.cwd, settingsManager, resourceLoader }) 返回。
+	// 3. 实例化底层 Agent 并包装成 AgentSession 返回。
 	const agent = new Agent({
 		initialState: {
 			model: options.model,
 			systemPrompt,
 			tools,
+			messages: initialMessages,
 		},
 		streamFn: options.streamFn,
 	});
@@ -135,6 +149,7 @@ export async function createAgentSession(
 			cwd: options.cwd,
 			settingsManager,
 			resourceLoader,
+			sessionManager,
 		}),
 	};
 }

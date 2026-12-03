@@ -1,0 +1,312 @@
+import { randomUUID } from "node:crypto";
+// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到这些文件系统函数，完成后删除这一行
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
+// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到 dirname，完成后删除这一行
+import { dirname, join, resolve } from "node:path";
+import type { AgentMessage } from "nano-pi-agent-core";
+
+/** 当前 JSONL 会话文件格式版本号，与官方 `pi-coding-agent` 保持一致。 */
+export const CURRENT_SESSION_VERSION = 3;
+
+/** JSONL 首行的会话头元数据。 */
+export type SessionHeader = {
+	type: "session";
+	version: number;
+	id: string;
+	timestamp: string;
+	cwd: string;
+};
+
+/** 树节点公共字段：每条条目都有唯一 `id` 与指向父节点的 `parentId`（首条为 `null`）。 */
+export type SessionEntryBase = {
+	type: string;
+	id: string;
+	parentId: string | null;
+	timestamp: string;
+};
+
+/** 对话消息节点，记录一轮对话中产生的 `user`、`assistant` 或 `toolResult` 消息。 */
+export type SessionMessageEntry = SessionEntryBase & {
+	type: "message";
+	message: AgentMessage;
+};
+
+/**
+ * 会话树条目联合类型。
+ * 与官方 `pi-coding-agent` 的差异：当前仅包含 `SessionMessageEntry`，
+ * 后续上下文压缩一节将在此联合类型中增量加入 `CompactionEntry`。
+ */
+export type SessionEntry = SessionMessageEntry;
+
+/** JSONL 文件中的任意一行：首行为 `SessionHeader`，后续为 `SessionEntry`。 */
+export type FileEntry = SessionHeader | SessionEntry;
+
+/** `buildSessionContext()` 返回的活跃分支上下文。 */
+export type SessionContext = {
+	messages: AgentMessage[];
+};
+
+/** 生成 8 位短十六进制节点 ID，避免与已有节点冲突。 */
+function generateEntryId(existing: ReadonlyMap<string, SessionEntry>): string {
+	for (let i = 0; i < 100; i++) {
+		const id = randomUUID().slice(0, 8);
+		if (!existing.has(id)) {
+			return id;
+		}
+	}
+	return randomUUID();
+}
+
+/** 根据时间戳与会话 ID 生成安全、按时间有序的 JSONL 文件名。 */
+function buildSessionFilename(timestamp: string, sessionId: string): string {
+	const safeTimestamp = timestamp.replace(/[:.]/g, "-");
+	return `${safeTimestamp}_${sessionId}.jsonl`;
+}
+
+/**
+ * 追加式 JSONL 会话树管理器：
+ * - 磁盘上以“首行 `session` 头 + 每行一条 `SessionEntry`”存储，只追加不改写旧行；
+ * - 内存中维护 `byId` 索引与当前叶节点指针 `leafId`，支持通过 `branch(entryId)` 在同一份文件中分叉探索；
+ * - 采用延迟 flush 策略：新建持久化会话时仅在内存中准备 header，直到出现真实对话消息（`user` 或 `assistant`）
+ *   才创建文件并一次性写入 header 与已累计条目，避免空会话在磁盘留下垃圾文件。
+ *
+ * 与官方 `pi-coding-agent` 的差异：省略了旧版本格式迁移（v1/v2 → v3）、文件锁、
+ * `session_info` / `label` / `model_change` 等附加条目类型与分支摘要节点。
+ */
+export class SessionManager {
+	private readonly cwd: string;
+	private readonly sessionFile: string | undefined;
+	private readonly persist: boolean;
+	private header: SessionHeader;
+	private fileEntries: FileEntry[];
+	private byId: Map<string, SessionEntry>;
+	private leafId: string | null;
+	private flushed: boolean;
+
+	private constructor(params: {
+		cwd: string;
+		sessionFile: string | undefined;
+		persist: boolean;
+		header: SessionHeader;
+		fileEntries: FileEntry[];
+		byId: Map<string, SessionEntry>;
+		leafId: string | null;
+		flushed: boolean;
+	}) {
+		this.cwd = params.cwd;
+		this.sessionFile = params.sessionFile;
+		this.persist = params.persist;
+		this.header = params.header;
+		this.fileEntries = params.fileEntries;
+		this.byId = params.byId;
+		this.leafId = params.leafId;
+		this.flushed = params.flushed;
+	}
+
+	/**
+	 * 创建一个落盘到 `sessionDir` 的新持久化会话管理器。
+	 * 注意：遵循延迟 flush 策略，调用此时不会立即在磁盘创建 `.jsonl` 文件，
+	 * 直到追加第一条 `user` 或 `assistant` 消息时才会建目录并落盘。
+	 */
+	static create(cwd: string, sessionDir: string): SessionManager {
+		const resolvedCwd = resolve(cwd);
+		const resolvedDir = resolve(sessionDir);
+		const id = randomUUID();
+		const timestamp = new Date().toISOString();
+		const header: SessionHeader = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id,
+			timestamp,
+			cwd: resolvedCwd,
+		};
+		const sessionFile = join(resolvedDir, buildSessionFilename(timestamp, id));
+		return new SessionManager({
+			cwd: resolvedCwd,
+			sessionFile,
+			persist: true,
+			header,
+			fileEntries: [header],
+			byId: new Map(),
+			leafId: null,
+			flushed: false,
+		});
+	}
+
+	/**
+	 * 创建一个仅存在于内存中的会话管理器（不写磁盘，适合单元测试或临时脚本）。
+	 */
+	static inMemory(cwd = process.cwd()): SessionManager {
+		const resolvedCwd = resolve(cwd);
+		const header: SessionHeader = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: randomUUID(),
+			timestamp: new Date().toISOString(),
+			cwd: resolvedCwd,
+		};
+		return new SessionManager({
+			cwd: resolvedCwd,
+			sessionFile: undefined,
+			persist: false,
+			header,
+			fileEntries: [header],
+			byId: new Map(),
+			leafId: null,
+			flushed: false,
+		});
+	}
+
+	/**
+	 * 从磁盘打开已存在的 JSONL 会话文件，重建节点索引并定位到最后一条条目的 `leafId`。
+	 */
+	static open(
+		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+		sessionFile: string,
+	): SessionManager {
+		// 1. 解析 sessionFile 绝对路径并确认文件存在（不存在时抛出清晰错误）；
+		// 2. 按行读取非空内容并 JSON.parse，校验首行必须为 type === "session" 的 SessionHeader；
+		// 3. 遍历后续行，逐条加入 fileEntries 与 byId 映射，并把 leafId 推进到最后一条条目的 id；
+		// 4. 返回已置 persist: true、flushed: true 的 SessionManager 实例。
+		// TODO: 解析 JSONL 会话文件并重建内存树索引与 leafId
+		throw new Error("TODO: 尚未实现 SessionManager.open()");
+	}
+
+	/** 返回当前会话的工作目录。 */
+	getCwd(): string {
+		return this.cwd;
+	}
+
+	/** 返回会话头元数据。 */
+	getHeader(): SessionHeader {
+		return this.header;
+	}
+
+	/** 返回持久化 JSONL 文件路径；内存模式返回 `undefined`。 */
+	getSessionFile(): string | undefined {
+		return this.sessionFile;
+	}
+
+	/** 返回当前叶节点 `id`；空会话返回 `null`。 */
+	getLeafId(): string | null {
+		return this.leafId;
+	}
+
+	/** 返回全部条目（不含首行 `session` 头）。 */
+	getEntries(): SessionEntry[] {
+		return this.fileEntries.filter((item): item is SessionEntry => item.type !== "session");
+	}
+
+	/** 返回累计条目数量（不含首行 `session` 头）。 */
+	getEntryCount(): number {
+		return this.byId.size;
+	}
+
+	/** 按节点 `id` 查找单个条目。 */
+	getEntry(id: string): SessionEntry | undefined {
+		return this.byId.get(id);
+	}
+
+	/** 判断当前会话是否已包含至少一条 `user` 或 `assistant` 消息，用于触发延迟 flush。 */
+	private hasConversation(): boolean {
+		return this.fileEntries.some(
+			(item) =>
+				item.type === "message" &&
+				(item.message.role === "user" || item.message.role === "assistant"),
+		);
+	}
+
+	/**
+	 * 将新追加的条目写入磁盘：
+	 * - 尚未 flush 时，若 `hasConversation()` 仍为 `false` 则暂不落盘；一旦满足条件则建目录、
+	 *   用独占创建模式（`"wx"`）写入 `fileEntries` 中的全部行（header + 已累计条目）并置 `flushed = true`；
+	 * - 已 flush 后，直接用 `appendFileSync()` 追加当前单行 JSONL。
+	 */
+	private persistEntry(
+		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+		entry: SessionEntry,
+	): void {
+		// TODO: 实现延迟 flush 与后续单行追加落盘
+		void this.hasConversation;
+		throw new Error("TODO: 尚未实现 SessionManager.persistEntry()");
+	}
+
+	/** 将新消息追加为当前叶节点的子节点，推进 `leafId` 并在持久化模式下落盘。 */
+	appendMessage(message: AgentMessage): string {
+		const entry: SessionMessageEntry = {
+			type: "message",
+			id: generateEntryId(this.byId),
+			parentId: this.leafId,
+			timestamp: new Date().toISOString(),
+			message,
+		};
+		const previousLeafId = this.leafId;
+		this.fileEntries.push(entry);
+		this.byId.set(entry.id, entry);
+		this.leafId = entry.id;
+		try {
+			if (this.persist && this.sessionFile) {
+				this.persistEntry(entry);
+			}
+		} catch (error) {
+			// 落盘失败时回滚内存树，避免后续条目指向磁盘上不存在的父节点。
+			this.fileEntries.pop();
+			this.byId.delete(entry.id);
+			this.leafId = previousLeafId;
+			throw error;
+		}
+		return entry.id;
+	}
+
+	/**
+	 * 将当前叶节点指针 `leafId` 拨回指定历史条目，使后续追加的消息在同一份文件中长出新分支。
+	 */
+	branch(
+		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+		entryId: string,
+	): void {
+		// 1. 检查 this.byId.has(entryId)，不存在时抛出明确错误；
+		// 2. 将 this.leafId 更新为 entryId（不修改任何既有条目）。
+		// TODO: 校验历史节点并将 leafId 拨回该节点
+		throw new Error("TODO: 尚未实现 SessionManager.branch()");
+	}
+
+	/**
+	 * 返回从根到目标节点（默认当前 `leafId`）的有序路径。
+	 */
+	getBranch(
+		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
+		fromId?: string,
+	): SessionEntry[] {
+		// 1. 确定起点 targetId = fromId ?? this.leafId；若为 null 则返回空数组；
+		// 2. 从 this.byId.get(targetId) 出发沿 parentId 向上遍历（注意用 Set 防环），收集经过的条目；
+		// 3. 将结果反转为“从根到叶”的顺序返回。
+		// TODO: 沿 parentId 往根回溯并反转得到当前分支路径
+		throw new Error("TODO: 尚未实现 SessionManager.getBranch()");
+	}
+
+	/**
+	 * 根据当前活跃分支重建应发送给模型的消息上下文。
+	 */
+	buildSessionContext(): SessionContext {
+		if (!this.leafId) {
+			return { messages: [] };
+		}
+		const path = this.getBranch(this.leafId);
+		const messages: AgentMessage[] = [];
+		for (const entry of path) {
+			if (entry.type === "message") {
+				messages.push(entry.message);
+			}
+		}
+		return { messages };
+	}
+}

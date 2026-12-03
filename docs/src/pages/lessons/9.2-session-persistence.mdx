@@ -1,0 +1,71 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "9.2 实现会话持久化与分支"
+description: "实现支持延迟 flush、跨进程断点恢复与同文件 branch() 分叉探索的 SessionManager，并接入 AgentSession 自动落盘。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在 [8.2 课](/lessons/8.2-session-persistence) 中我们用官方 `SessionManager` 跑通了“跨进程断点续聊”和“同文件分叉探索”。这一课我们在 `packages/nano-pi-coding-agent/src/core/session-manager.ts` 里亲手实现这套追加式 JSONL 会话树，并把它接到上一课完成的 `AgentSession` 中。
+
+## 追加式 JSONL 树的核心设计
+
+一份 `.jsonl` 会话文件由两部分组成：
+
+1. **首行 `SessionHeader`（`type: "session"`）**：记录格式版本号 `version: 3`、会话 `id`、创建时间与工作目录 `cwd`。
+2. **后续每行一条 `SessionEntry`**：每条记录都有自己的 `id` 和指向父节点的 `parentId`（首条为 `null`）。只向文件末尾追加新行，绝不改写历史行。
+
+```mermaid
+flowchart TD
+    H["L1: session header"] --> U1["L2: user (id=U1, parent=null)"]
+    U1 --> A1["L3: assistant (id=A1, parent=U1)"]
+    A1 -->|"默认继续"| U2A["L4: user (id=U2, parent=A1)"]
+    U2A --> A2A["L5: assistant (id=A2, parent=U2)"]
+    A1 -->|"branch(A1) 后"| U2B["L6: user (id=U3, parent=A1)"]
+    U2B --> A2B["L7: assistant (id=A3, parent=U3)"]
+```
+
+在运行时，`SessionManager` 在内存中额外维护三份状态：
+
+- `fileEntries`：完整文件行列表（首元素为 `header`，后续为全部条目）；
+- `byId`：`Map<string, SessionEntry>`，支持 `O(1)` 节点查找与沿 `parentId` 回溯；
+- `leafId`：当前活跃分支的叶节点指针（类似 Git 的 `HEAD`）。调用 `branch(entryId)` 只拨回 `leafId`，不改动任何既有条目；`getBranch()` 从 `leafId` 一路沿 `parentId` 往根回溯再反转，就能精确还原当前分支发给模型的消息序列。
+
+## 延迟 flush 与内存一致性
+
+与官方 `pi-coding-agent` 一致，持久化会话采用**延迟 flush** 策略：
+
+- `SessionManager.create(cwd, sessionDir)` 只在内存中准备好 `SessionHeader` 与目标文件路径，置 `flushed = false`，**不会提前在磁盘创建空文件**（避免用户刚打开会话就退出时留下大量垃圾文件）。
+- 当 `appendMessage()` 追加条目后，若尚未 `flushed` 且 `fileEntries` 中已出现至少一条 `user` 或 `assistant` 消息，才一次性创建目录、用 `"wx"`（独占创建）写入 `fileEntries` 中的全部行，并将 `flushed` 置为 `true`。
+- 之后再追加新条目时，直接用 `appendFileSync()` 往文件末尾追加单行 JSONL。
+- 如果磁盘写入抛错，`appendMessage()` 会立刻把内存中的 `fileEntries`、`byId` 与 `leafId` 回滚到追加前的状态，避免后续节点指向磁盘上不存在的 `parentId`。
+
+## 自动接入 `AgentSession`
+
+在 `src/core/session.ts` 中，我们已经在题目代码里为你接好了会话生命周期：
+
+- `createAgentSession()` 省略 `sessionManager` 时默认回退到 `SessionManager.inMemory(options.cwd)`，完全兼容 9.1 的用法；
+- 启动时读取 `sessionManager.buildSessionContext().messages` 注入 `Agent` 的 `initialState.messages`；
+- `AgentSession` 构造时订阅底层 `Agent` 的 `message_end` 事件，自动把每一条完成的 `user`、`assistant` 与 `toolResult` 消息追加进 `sessionManager`，并在 `dispose()` 时取消该订阅。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/9.2 9.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-coding-agent/persistence/session-store.test.ts` 中启用三条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全 `packages/nano-pi-coding-agent/src/core/session-manager.ts` 中的三处 `TODO`：
+>
+> 1. `SessionManager.open(sessionFile)`：校验文件存在、逐行解析 JSONL、校验首行 `type === "session"`，重建 `fileEntries` / `byId` / `leafId` 并置 `flushed = true`；
+> 2. `persistEntry(entry)`：实现延迟 flush（首次出现真实对话消息时创建目录并以 `"wx"` 写入 header 与全部已累计条目，置 `flushed = true`）及之后的单行 `appendFileSync()` 追加；
+> 3. `branch(entryId)` 与 `getBranch(fromId?)`：校验目标节点存在并拨回 `leafId`，以及沿 `parentId` 往根回溯（用 `Set` 防环）并反转为从根到叶的顺序。
+>
+> 完成后删除临时的 `biome-ignore` 注释与 `void this.hasConversation;`，运行检查、测试与本地演示：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="9.2-session-persistence" tag="9.2-solution" />
