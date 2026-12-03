@@ -79,6 +79,16 @@ export {
 	SettingsManager,
 } from "./core/settings.ts";
 export {
+	createInteractiveTui,
+	createInteractiveUIContext,
+	formatSessionTreeLines,
+	handleSlashCommand,
+	type InteractiveModeOptions,
+	type InteractiveTuiApp,
+	type InteractiveTuiOptions,
+	runInteractiveMode,
+} from "./modes/interactive.ts";
+export {
 	type PrintModeOptions,
 	runPrintMode,
 } from "./modes/print.ts";
