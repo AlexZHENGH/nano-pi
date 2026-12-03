@@ -1,0 +1,57 @@
+在 `examples/hello-pi-coding-agent/compaction/compact-session.ts` 中，通过设置较小的 `keepRecentTokens`、调用 `session.compact()` 并继续 `session.prompt()` 完成压缩流程：
+
+```ts
+import {
+	createAgentSession,
+	DefaultResourceLoader,
+	type ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+
+export async function compactExample(options: {
+	cwd: string;
+	agentDir: string;
+	sessionDir: string;
+	modelRuntime: ModelRuntime;
+	model: Model<Api>;
+}) {
+	const settingsManager = SettingsManager.inMemory({
+		compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 1 },
+	});
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		settingsManager,
+	});
+	await resourceLoader.reload();
+
+	const sessionManager = SessionManager.create(options.cwd, options.sessionDir);
+	const { session } = await createAgentSession({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		modelRuntime: options.modelRuntime,
+		model: options.model,
+		settingsManager,
+		resourceLoader,
+		sessionManager,
+	});
+
+	try {
+		await session.prompt("第 1 轮背景");
+		await session.prompt("第 2 轮背景");
+		await session.prompt("第 3 轮背景");
+		const compaction = await session.compact("保留关键事实");
+		await session.prompt("请复述关键事实");
+		return { compaction, reply: session.getLastAssistantText() ?? "" };
+	} finally {
+		session.dispose();
+	}
+}
+```
+
+实现要点：
+
+- **`keepRecentTokens` 决定切点位置**：压缩算法会从当前叶节点往回累计 token，直到达到 `keepRecentTokens` 预算后确定 `firstKeptEntryId`，把切点之前的所有轮次交给模型总结。
+- **`session.getLastAssistantText()`**：除了通过 `session.subscribe()` 监听 `message_end`，在只需读取最终文本的场景下可以直接使用官方 SDK 提供的便捷方法 `session.getLastAssistantText()`。
