@@ -1,4 +1,10 @@
 export {
+	type CliMode,
+	formatCliHelp,
+	type ParsedCliArgs,
+	parseCliArgs,
+} from "./cli-args.ts";
+export {
 	COMPACTION_SUMMARY_PREFIX,
 	COMPACTION_SUMMARY_SUFFIX,
 	type CompactionPreparation,
@@ -72,6 +78,21 @@ export {
 	readOptionalJsonFile,
 	SettingsManager,
 } from "./core/settings.ts";
+export {
+	type PrintModeOptions,
+	runPrintMode,
+} from "./modes/print.ts";
+export {
+	createRpcUIContext,
+	handleRpcCommand,
+	type RpcCommand,
+	type RpcExtensionUIRequest,
+	type RpcModeOptions,
+	type RpcResponse,
+	type RpcSessionState,
+	runRpcMode,
+	writeNdjson,
+} from "./modes/rpc.ts";
 export {
 	createBashTool,
 	createCodingTools,

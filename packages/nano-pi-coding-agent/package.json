@@ -3,7 +3,11 @@
 	"private": true,
 	"type": "module",
 	"exports": {
-		".": "./src/index.ts"
+		".": "./src/index.ts",
+		"./cli": "./src/cli.ts"
+	},
+	"bin": {
+		"nano-pi": "./src/cli.ts"
 	},
 	"dependencies": {
 		"nano-pi-agent-core": "workspace:*",
