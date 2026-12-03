@@ -10,6 +10,8 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AgentMessage } from "nano-pi-agent-core";
+// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到摘要包装常量，完成后删除这一行
+import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX } from "./compaction.ts";
 
 /** 当前 JSONL 会话文件格式版本号，与官方 `pi-coding-agent` 保持一致。 */
 export const CURRENT_SESSION_VERSION = 3;
@@ -38,11 +40,21 @@ export type SessionMessageEntry = SessionEntryBase & {
 };
 
 /**
- * 会话树条目联合类型。
- * 与官方 `pi-coding-agent` 的差异：当前仅包含 `SessionMessageEntry`，
- * 后续上下文压缩一节将在此联合类型中增量加入 `CompactionEntry`。
+ * 上下文压缩摘要节点：记录压缩摘要、保留原文的起点 `firstKeptEntryId` 与压缩前估算 token 数。
+ * 追加到 JSONL 末尾而不删除旧消息，重建上下文时由最新压缩节点接管历史前缀。
  */
-export type SessionEntry = SessionMessageEntry;
+export type CompactionEntry = SessionEntryBase & {
+	type: "compaction";
+	summary: string;
+	firstKeptEntryId: string;
+	tokensBefore: number;
+};
+
+/**
+ * 会话树条目联合类型（包含对话消息节点与上下文压缩节点）。
+ * 与官方 `pi-coding-agent` 的差异：省略了 `model_change`、`thinking_level_change`、`label` 与 `branch_summary` 等附加条目。
+ */
+export type SessionEntry = SessionMessageEntry | CompactionEntry;
 
 /** JSONL 文件中的任意一行：首行为 `SessionHeader`，后续为 `SessionEntry`。 */
 export type FileEntry = SessionHeader | SessionEntry;
@@ -290,15 +302,8 @@ export class SessionManager {
 		appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`, "utf8");
 	}
 
-	/** 将新消息追加为当前叶节点的子节点，推进 `leafId` 并在持久化模式下落盘。 */
-	appendMessage(message: AgentMessage): string {
-		const entry: SessionMessageEntry = {
-			type: "message",
-			id: generateEntryId(this.byId),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
-			message,
-		};
+	/** 将任意节点追加为当前叶节点的子节点，推进 `leafId` 并在落盘失败时回滚内存树。 */
+	private appendEntry(entry: SessionEntry): string {
 		const previousLeafId = this.leafId;
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
@@ -315,6 +320,32 @@ export class SessionManager {
 			throw error;
 		}
 		return entry.id;
+	}
+
+	/** 将新消息追加为当前叶节点的子节点，推进 `leafId` 并在持久化模式下落盘。 */
+	appendMessage(message: AgentMessage): string {
+		const entry: SessionMessageEntry = {
+			type: "message",
+			id: generateEntryId(this.byId),
+			parentId: this.leafId,
+			timestamp: new Date().toISOString(),
+			message,
+		};
+		return this.appendEntry(entry);
+	}
+
+	/** 将上下文压缩摘要追加为当前叶节点的子节点，不删改任何旧条目。 */
+	appendCompaction(summary: string, firstKeptEntryId: string, tokensBefore: number): string {
+		const entry: CompactionEntry = {
+			type: "compaction",
+			id: generateEntryId(this.byId),
+			parentId: this.leafId,
+			timestamp: new Date().toISOString(),
+			summary,
+			firstKeptEntryId,
+			tokensBefore,
+		};
+		return this.appendEntry(entry);
 	}
 
 	/**
@@ -356,19 +387,43 @@ export class SessionManager {
 	}
 
 	/**
-	 * 根据当前活跃分支重建应发送给模型的消息上下文。
+	 * 根据当前活跃分支重建应发送给模型的消息上下文：
+	 * - 若当前分支不含 `compaction` 条目，直接按顺序返回分支上的全部 `message`；
+	 * - 若存在 `compaction` 条目，取最新一条将其 `summary` 包装为前置 `user` 消息，
+	 *   再依次拼接从 `firstKeptEntryId` 起保留的近期消息与压缩后新增的消息。
 	 */
 	buildSessionContext(): SessionContext {
 		if (!this.leafId) {
 			return { messages: [] };
 		}
 		const path = this.getBranch(this.leafId);
-		const messages: AgentMessage[] = [];
-		for (const entry of path) {
-			if (entry.type === "message") {
-				messages.push(entry.message);
+
+		// 查找当前分支上最新一条 compaction 条目。
+		let latestCompactionIndex = -1;
+		for (let i = path.length - 1; i >= 0; i--) {
+			if (path[i]?.type === "compaction") {
+				latestCompactionIndex = i;
+				break;
 			}
 		}
-		return { messages };
+
+		// 没有压缩条目时，沿用原有逻辑直接返回全部消息。
+		if (latestCompactionIndex === -1) {
+			const messages: AgentMessage[] = [];
+			for (const entry of path) {
+				if (entry.type === "message") {
+					messages.push(entry.message);
+				}
+			}
+			return { messages };
+		}
+
+		// 1. 取出 latestCompaction = path[latestCompactionIndex]（type === "compaction"），
+		//    构造首条摘要消息：{ role: "user", content: COMPACTION_SUMMARY_PREFIX + latestCompaction.summary + COMPACTION_SUMMARY_SUFFIX, timestamp: Date.parse(latestCompaction.timestamp) || Date.now() }；
+		// 2. 在 path[0..latestCompactionIndex) 中找到 id === latestCompaction.firstKeptEntryId 的下标，
+		//    将从该下标到 latestCompactionIndex 之间的所有 message 条目加入结果；
+		// 3. 再将 path[latestCompactionIndex + 1 .. path.length) 之间（压缩之后新产生）的所有 message 条目加入结果并返回。
+		// TODO: 基于最新 compaction 条目重建压缩后的消息上下文
+		throw new Error("TODO: 尚未实现压缩分支的 buildSessionContext()");
 	}
 }

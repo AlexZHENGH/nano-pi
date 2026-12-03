@@ -7,6 +7,11 @@ import {
 } from "nano-pi-agent-core";
 import { contentText, type Model } from "nano-pi-ai";
 import { createCodingTools } from "../tools/index.ts";
+import {
+	type CompactionResult,
+	prepareCompaction,
+	compact as runCompaction,
+} from "./compaction.ts";
 import { DefaultResourceLoader, type ResourceLoader } from "./resources.ts";
 import { SessionManager } from "./session-manager.ts";
 import { SettingsManager } from "./settings.ts";
@@ -93,6 +98,34 @@ export class AgentSession {
 			}
 		}
 		return undefined;
+	}
+
+	/**
+	 * 手动触发上下文压缩：按 `compaction.keepRecentTokens` 切分历史、调用模型生成摘要、
+	 * 将 `CompactionEntry` 追加到会话树并即时替换内存中 `Agent` 的活跃消息列表。
+	 */
+	async compact(customInstructions?: string, signal?: AbortSignal): Promise<CompactionResult> {
+		const entries = this.sessionManager.getBranch();
+		const settings = this.settingsManager.getCompactionSettings();
+		const preparation = prepareCompaction(entries, settings);
+		if (!preparation) {
+			throw new Error("当前会话没有可压缩的历史消息");
+		}
+		const result = await runCompaction(
+			preparation,
+			this.agent.state.model,
+			this.agent.streamFn,
+			customInstructions,
+			signal,
+		);
+		this.sessionManager.appendCompaction(
+			result.summary,
+			result.firstKeptEntryId,
+			result.tokensBefore,
+		);
+		const rebuilt = this.sessionManager.buildSessionContext();
+		this.agent.state.messages = [...rebuilt.messages];
+		return result;
 	}
 
 	/** 中止当前正在进行的模型输出或工具调用。 */
