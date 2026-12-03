@@ -1,0 +1,110 @@
+三处实现把扩展加载、事件拦截与 `AgentSession` 工具装配串成了完整闭环：
+
+1. **加载内存工厂与磁盘扩展脚本（`extensions.ts` 的 `loadExtensions()`）**：
+
+```ts
+export async function loadExtensions(options: {
+	cwd: string;
+	extensionFactories?: ExtensionFactory[];
+	additionalExtensionPaths?: string[];
+}): Promise<LoadedExtension[]> {
+	const entries: Array<{ path: string; factory: ExtensionFactory }> = [];
+	for (const [index, factory] of (options.extensionFactories ?? []).entries()) {
+		entries.push({ path: `<inline:${index}>`, factory });
+	}
+	for (const rawPath of options.additionalExtensionPaths ?? []) {
+		const absPath = resolveExtensionPath(options.cwd, rawPath);
+		const mod = (await import(pathToFileURL(absPath).href)) as {
+			default?: unknown;
+		};
+		if (typeof mod.default !== "function") {
+			throw new Error(`扩展文件必须默认导出 ExtensionFactory 函数：${absPath}`);
+		}
+		entries.push({ path: absPath, factory: mod.default as ExtensionFactory });
+	}
+
+	const loaded: LoadedExtension[] = [];
+	for (const { path, factory } of entries) {
+		const handlers: LoadedExtension["handlers"] = {
+			tool_call: [],
+			session_start: [],
+		};
+		const tools: LoadedExtension["tools"] = [];
+		await factory({
+			on(event, handler) {
+				if (event === "tool_call") {
+					handlers.tool_call.push(
+						handler as ExtensionEventHandlerMap["tool_call"],
+					);
+				} else if (event === "session_start") {
+					handlers.session_start.push(
+						handler as ExtensionEventHandlerMap["session_start"],
+					);
+				}
+			},
+			registerTool(definition) {
+				tools.push(definition);
+			},
+		});
+		loaded.push({ path, handlers, tools });
+	}
+	return loaded;
+}
+```
+
+2. **顺序分发与 `tool_call` 短路拦截（`ExtensionRunner`）**：
+
+```ts
+export async function dispatchToolCall(
+	extensions: LoadedExtension[],
+	event: ToolCallEvent,
+	ctx: ExtensionContext,
+): Promise<ToolCallEventResult | undefined> {
+	for (const ext of extensions) {
+		for (const handler of ext.handlers.tool_call) {
+			const result = await handler(event, ctx);
+			if (result?.block === true) {
+				return { block: true, reason: result.reason };
+			}
+		}
+	}
+	return undefined;
+}
+```
+
+3. **工具合并、`excludeTools` 静态裁剪与 `beforeToolCall` 接线（`session.ts`）**：
+
+```ts
+export function wireExtensionTools(
+	baseTools: AgentTool[],
+	extensionRunner: ExtensionRunner,
+	excludeTools: string[] = [],
+) {
+	const merged = [...baseTools, ...extensionRunner.getRegisteredTools()];
+	const excludeSet = new Set(excludeTools);
+	const tools =
+		excludeSet.size > 0
+			? merged.filter((tool) => !excludeSet.has(tool.name))
+			: merged;
+
+	const beforeToolCall: Agent["beforeToolCall"] = async ({
+		toolCall,
+		args,
+	}) => {
+		const result = await extensionRunner.emitToolCall({
+			type: "tool_call",
+			toolName: toolCall.name,
+			toolCallId: toolCall.id,
+			input: (args ?? {}) as Record<string, unknown>,
+		});
+		if (result?.block === true) {
+			return { block: true, reason: result.reason };
+		}
+		return undefined;
+	};
+
+	return { tools, beforeToolCall };
+}
+```
+
+`beforeToolCall` 是我们在第 5 章 `nano-pi-agent-core` 里就已经埋好的底层钩子；扩展系统无需侵入 `Agent` 循环，就能在任何工具真正执行前拦截危险调用并把原因以 `isError: true` 回传给模型。

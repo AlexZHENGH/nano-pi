@@ -187,17 +187,30 @@ export async function createAgentSession(
 	const baseTools = options.tools ?? createCodingTools(options.cwd);
 
 	// biome-ignore lint/suspicious/noExplicitAny: 异构工具数组需要 any
-	const tools: AgentTool<any>[] = baseTools;
+	let tools: AgentTool<any>[] = baseTools;
 	let beforeToolCall: Agent["beforeToolCall"];
 
 	if (loadedExtensions.length > 0 || (options.excludeTools?.length ?? 0) > 0) {
-		// 1. 合并 baseTools 与 extensionRunner.getRegisteredTools()；
-		// 2. 若 options.excludeTools 非空，过滤掉名称在 excludeSet 中的工具；
-		// 3. 若 loadedExtensions.length > 0，配置 beforeToolCall 钩子：
-		//    调用 extensionRunner.emitToolCall({ type: "tool_call", toolName: toolCall.name, toolCallId: toolCall.id, input: args })，
-		//    当返回值 result?.block === true 时返回 { block: true, reason: result.reason }。
-		// TODO: 合并扩展工具、应用 excludeTools 静态裁剪并接入 beforeToolCall 扩展守卫
-		throw new Error("TODO: 尚未实现扩展工具装配与 beforeToolCall 接线");
+		// 1. 合并内置工具与扩展注册的自定义工具；
+		const merged = [...baseTools, ...extensionRunner.getRegisteredTools()];
+		// 2. 按 excludeTools 做静态能力裁剪；
+		const excludeSet = new Set(options.excludeTools ?? []);
+		tools = excludeSet.size > 0 ? merged.filter((tool) => !excludeSet.has(tool.name)) : merged;
+		// 3. 将 extensionRunner.emitToolCall() 接入底层 Agent 的 beforeToolCall 钩子；
+		if (loadedExtensions.length > 0) {
+			beforeToolCall = async ({ toolCall, args }) => {
+				const result = await extensionRunner.emitToolCall({
+					type: "tool_call",
+					toolName: toolCall.name,
+					toolCallId: toolCall.id,
+					input: (args ?? {}) as Record<string, unknown>,
+				});
+				if (result?.block === true) {
+					return { block: true, reason: result.reason };
+				}
+				return undefined;
+			};
+		}
 	}
 
 	const systemPrompt = resourceLoader.buildSystemPrompt(tools);

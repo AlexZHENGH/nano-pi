@@ -18,7 +18,7 @@ import safetyGuardExtension from "./safety-guard.ts";
 const currentDir = dirname(fileURLToPath(import.meta.url));
 
 describe("nano-pi-coding-agent 扩展系统（ExtensionAPI、tool_call 拦截与 ctx.ui）", () => {
-	it.skip("内存扩展工厂 + excludeTools：挂载自定义工具、静态裁剪内置工具并拦截危险调用", async () => {
+	it("内存扩展工厂 + excludeTools：挂载自定义工具、静态裁剪内置工具并拦截危险调用", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const settingsManager = SettingsManager.inMemory();
@@ -114,7 +114,7 @@ describe("nano-pi-coding-agent 扩展系统（ExtensionAPI、tool_call 拦截与
 		}
 	});
 
-	it.skip("磁盘动态加载 + bindExtensions()：无头模式静默跳过，绑定 uiContext 后触发 session_start 状态栏与通知", async () => {
+	it("磁盘动态加载 + bindExtensions()：无头模式静默跳过，绑定 uiContext 后触发 session_start 状态栏与通知", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const settingsManager = SettingsManager.inMemory();
