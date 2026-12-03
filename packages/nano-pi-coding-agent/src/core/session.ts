@@ -1,4 +1,3 @@
-// biome-ignore lint/style/useImportType: 完成 TODO 后将用到 Agent 值导入，完成后删除这一行
 import {
 	Agent,
 	type AgentEventListener,
@@ -7,11 +6,8 @@ import {
 	type StreamFn,
 } from "nano-pi-agent-core";
 import { contentText, type Model } from "nano-pi-ai";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { createCodingTools } from "../tools/index.ts";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到 DefaultResourceLoader，完成后删除这一行
 import { DefaultResourceLoader, type ResourceLoader } from "./resources.ts";
-// biome-ignore lint/style/useImportType: 完成 TODO 后将用到 SettingsManager 值导入，完成后删除这一行
 import { SettingsManager } from "./settings.ts";
 
 /** 创建 `AgentSession` 的配置选项。 */
@@ -101,15 +97,44 @@ export class AgentSession {
  * 组装配置、项目上下文、内置编程工具与底层 `Agent`，返回可直接交互的 `AgentSession`。
  */
 export async function createAgentSession(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: CreateAgentSessionOptions,
 ): Promise<{ session: AgentSession }> {
 	// 1. 解析 settingsManager（默认 SettingsManager.create(options.cwd, options.agentDir)）与
 	//    resourceLoader（若未传入则新建 DefaultResourceLoader 并 await resourceLoader.reload()）；
+	const settingsManager =
+		options.settingsManager ?? SettingsManager.create(options.cwd, options.agentDir);
+	let resourceLoader = options.resourceLoader;
+	if (!resourceLoader) {
+		resourceLoader = new DefaultResourceLoader({
+			cwd: options.cwd,
+			agentDir: options.agentDir,
+			settingsManager,
+		});
+		await resourceLoader.reload();
+	}
+
 	// 2. 准备工具列表 tools = options.tools ?? createCodingTools(options.cwd)，
 	//    调用 resourceLoader.buildSystemPrompt(tools) 构建系统提示词；
+	const tools = options.tools ?? createCodingTools(options.cwd);
+	const systemPrompt = resourceLoader.buildSystemPrompt(tools);
+
 	// 3. 实例化 new Agent({ initialState: { model: options.model, systemPrompt, tools }, streamFn: options.streamFn })，
 	//    包装成 new AgentSession({ agent, cwd: options.cwd, settingsManager, resourceLoader }) 返回。
-	// TODO: 组装两层配置、项目上下文、内置工具与底层 Agent
-	throw new Error("TODO: 尚未实现 createAgentSession()");
+	const agent = new Agent({
+		initialState: {
+			model: options.model,
+			systemPrompt,
+			tools,
+		},
+		streamFn: options.streamFn,
+	});
+
+	return {
+		session: new AgentSession({
+			agent,
+			cwd: options.cwd,
+			settingsManager,
+			resourceLoader,
+		}),
+	};
 }

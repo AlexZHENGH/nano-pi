@@ -15,7 +15,7 @@ import {
 } from "../shared/scripted-stream.ts";
 
 describe("nano-pi-coding-agent 内置工具、两层配置与最小 AgentSession", () => {
-	it.skip("SettingsManager 深度合并用户与项目配置，DefaultResourceLoader 注入 AGENTS.md", async () => {
+	it("SettingsManager 深度合并用户与项目配置，DefaultResourceLoader 注入 AGENTS.md", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			writeFileSync(
@@ -78,7 +78,7 @@ describe("nano-pi-coding-agent 内置工具、两层配置与最小 AgentSession
 		}
 	});
 
-	it.skip("edit 工具要求 oldText 精确且唯一匹配，0 处或多处匹配时拒绝修改", async () => {
+	it("edit 工具要求 oldText 精确且唯一匹配，0 处或多处匹配时拒绝修改", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const samplePath = join(workspace.cwd, "dup.txt");
@@ -112,7 +112,7 @@ describe("nano-pi-coding-agent 内置工具、两层配置与最小 AgentSession
 		}
 	});
 
-	it.skip("createAgentSession() 驱动内置 read → edit → bash 修复 clamp() bug 并通过 node --test", async () => {
+	it("createAgentSession() 驱动内置 read → edit → bash 修复 clamp() bug 并通过 node --test", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const { streamFn } = createScriptedStream([
 			makeAssistantMessage(
