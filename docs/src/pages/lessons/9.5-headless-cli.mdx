@@ -1,0 +1,54 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "9.5 实现无头 CLI 与 RPC 模式"
+description: "在 AgentSession 之上封装零依赖 CLI 参数解析、无头 print 模式（text/json）与 NDJSON 长连接 rpc 服务端。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+前四课我们把 `nano-pi-coding-agent` 的 SDK 内核（内置工具、两层配置、追加式 JSONL 会话、上下文压缩、扩展系统）全部建好了。从这一课起，我们开始往内核外面套上真正的 **CLI 运行外壳**：先实现面向脚本、CI 与外部 IDE 宿主的两套无头模式——`print`（`-p`）与 `rpc`（`--mode rpc`），下一课再把第 7 章实现的 `nano-pi-tui` 接成 `interactive` 模式。
+
+## 一份内核，多种外壳
+
+`src/cli.ts` 负责把命令行参数解析成配置并装配出统一的 `AgentSession`，再按 `--mode` 分发到对应模式模块：
+
+```mermaid
+flowchart TD
+    A["cli.ts: parseCliArgs()"] --> S["createAgentSession()"]
+    S -->|"text / json"| P["modes/print.ts（hasUI = false）"]
+    S -->|"rpc"| R["modes/rpc.ts（NDJSON stdin/stdout + extension_ui_request）"]
+    S -->|"interactive（9.6）"| I["modes/interactive.ts（nano-pi-tui）"]
+```
+
+两种无头模式的协议边界非常清晰：
+
+1. **`print` 模式（`src/modes/print.ts`）**：
+   - 运行前调用 `await session.bindExtensions()`（不传 `uiContext`），使 `ctx.hasUI === false`，像 `session-banner.ts` 这样的 UI 扩展会自动静默跳过；
+   - `mode === "text"`：跑完单次 `session.prompt(prompt)` 后直接打印最终助手文本；
+   - `mode === "json"`：订阅 `session.subscribe()`，将每一个 `AgentEvent` 编码为单行 JSON 实时输出到 `stdout`，方便下游脚本逐行解析工具调用与流式增量。
+2. **`rpc` 模式（`src/modes/rpc.ts`）**：
+   - 宿主进程通过 `stdin` 发送单行 NDJSON 命令（`get_state`、`prompt`、`abort`、`compact`），服务端通过 `stdout` 推送三类 NDJSON 帧：`response`（命令回执）、`AgentEvent`（流式与工具事件）以及 `extension_ui_request`（把扩展的 `ctx.ui.setStatus` / `ctx.ui.notify` 转译为协议帧推送给宿主）；
+   - `prompt` 命令先立即返回 `response` 再异步执行 `session.prompt()`，因此宿主在流式输出中途仍可随时发送 `abort` 命令打断当前轮次。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/9.5 9.5-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-coding-agent/cli-modes/cli-modes.test.ts` 中启用四条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全三处 `TODO`：
+>
+> 1. `packages/nano-pi-coding-agent/src/cli-args.ts` 的 `parseCliArgs()`：解析 `-p/--print`、`--mode`、`--cwd`、`--agent-dir`、`--session-dir`、`--no-session`、`--offline`、`-e/--extension`、`--exclude-tool`、`-h/--help` 与位置参数提示词；
+> 2. `packages/nano-pi-coding-agent/src/modes/print.ts` 的 `runPrintMode()`：无头绑定扩展，按 `text` / `json` 两种格式输出单次会话结果；
+> 3. `packages/nano-pi-coding-agent/src/modes/rpc.ts` 的 `createRpcUIContext()` 与 `handleRpcCommand()`：将 `ctx.ui` 转为 `extension_ui_request` 帧，并分发 `get_state`、`prompt`、`abort`、`compact` 四条 RPC 命令。
+>
+> 完成后删除临时的 `biome-ignore` 注释与 `void ...` 占位行，运行检查、测试与本地演示（默认演示 `rpc` 模式，也可传 `pnpm dev -- print` 体验 `print` 模式）：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> pnpm dev -- print
+> ```
+
+<LessonSolution slug="9.5-headless-cli" tag="9.5-solution" />
