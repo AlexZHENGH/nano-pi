@@ -37,7 +37,7 @@ function collectStream(stream: PassThrough): () => string {
 }
 
 describe("nano-pi-coding-agent 无头 CLI 与 RPC 模式", () => {
-	it.skip("parseCliArgs() 正确解析 print / json / rpc 模式、重复扩展与裁剪参数以及位置提示词", () => {
+	it("parseCliArgs() 正确解析 print / json / rpc 模式、重复扩展与裁剪参数以及位置提示词", () => {
 		const printArgs = parseCliArgs(
 			[
 				"--",
@@ -71,7 +71,7 @@ describe("nano-pi-coding-agent 无头 CLI 与 RPC 模式", () => {
 		expect(() => parseCliArgs(["--mode", "unknown"])).toThrow();
 	});
 
-	it.skip("runPrintMode() 支持 text 与 json 两种无头输出，且 ctx.hasUI === false", async () => {
+	it("runPrintMode() 支持 text 与 json 两种无头输出，且 ctx.hasUI === false", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const settingsManager = SettingsManager.inMemory();
@@ -142,7 +142,7 @@ describe("nano-pi-coding-agent 无头 CLI 与 RPC 模式", () => {
 		}
 	});
 
-	it.skip("runRpcMode() 通过内存 NDJSON 流处理 get_state / prompt / compact，并推送 extension_ui_request", async () => {
+	it("runRpcMode() 通过内存 NDJSON 流处理 get_state / prompt / compact，并推送 extension_ui_request", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const settingsManager = SettingsManager.inMemory({
@@ -240,7 +240,7 @@ describe("nano-pi-coding-agent 无头 CLI 与 RPC 模式", () => {
 		}
 	});
 
-	it.skip("真实子进程握手：启动 cli.ts --mode rpc --offline --no-session 并完成 get_state 与 extension_ui_request 交互", async () => {
+	it("真实子进程握手：启动 cli.ts --mode rpc --offline --no-session 并完成 get_state 与 extension_ui_request 交互", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const child = spawn(

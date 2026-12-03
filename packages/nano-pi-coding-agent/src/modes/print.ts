@@ -20,11 +20,27 @@ export type PrintModeOptions = {
  * 5. 在 `finally` 中取消事件订阅。
  */
 export async function runPrintMode(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	session: AgentSession,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: PrintModeOptions,
 ): Promise<void> {
-	// TODO: 实现无头 print 模式的 text 与 json 两种输出
-	throw new Error("TODO: 尚未实现 runPrintMode()");
+	const output = options.output ?? process.stdout;
+	// 无头 print 模式不提供宿主 UI（ctx.hasUI === false）。
+	await session.bindExtensions();
+
+	const unsubscribe =
+		options.mode === "json"
+			? session.subscribe((event) => {
+					output.write(`${JSON.stringify(event)}\n`);
+				})
+			: undefined;
+
+	try {
+		await session.prompt(options.prompt);
+		if (options.mode === "text") {
+			const reply = session.getLastAssistantText() ?? "";
+			output.write(`${reply}\n`);
+		}
+	} finally {
+		unsubscribe?.();
+	}
 }
