@@ -1,12 +1,10 @@
 import { readdirSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import {
 	defineTool,
+	type ExtensionAPI,
 	isToolCallEventType,
 } from "@earendil-works/pi-coding-agent";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { Type } from "typebox";
 
 /** 禁止通过 `bash` 工具直接执行的高危命令模式。 */
@@ -81,19 +79,69 @@ export function listWorkspaceEntries(
  * 既可在 SDK 中通过 `DefaultResourceLoader({ extensionFactories: [safetyGuardExtension] })` 挂载，
  * 也可在 CLI 中通过 `pi --extension extensions/safety-guard.ts` 直接加载。
  */
-export default function safetyGuardExtension(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	pi: ExtensionAPI,
-): void {
+export default function safetyGuardExtension(pi: ExtensionAPI): void {
 	// 1. 注册 `tool_call` 事件守卫：
 	//    - 若 isToolCallEventType("bash", event)，调用 matchDangerousCommand(event.input.command)，
 	//      命中时返回 { block: true, reason }；
 	//    - 若 isToolCallEventType("write", event) || isToolCallEventType("edit", event)，
 	//      调用 matchProtectedWritePath(ctx.cwd, event.input.path)，命中时返回 { block: true, reason }。
-	// TODO: 注册 pi.on("tool_call", ...) 拦截高危 bash 命令与受保护路径写入
+	pi.on("tool_call", (event, ctx) => {
+		if (isToolCallEventType("bash", event)) {
+			const reason = matchDangerousCommand(event.input.command);
+			if (reason) {
+				return { block: true, reason };
+			}
+		}
+
+		if (
+			isToolCallEventType("write", event) ||
+			isToolCallEventType("edit", event)
+		) {
+			const reason = matchProtectedWritePath(ctx.cwd, event.input.path);
+			if (reason) {
+				return { block: true, reason };
+			}
+		}
+
+		return undefined;
+	});
+
 	// 2. 使用 pi.registerTool(defineTool({ ... })) 注册自定义只读工具 `project_stats`：
 	//    - parameters: Type.Object({ includeHidden: Type.Optional(Type.Boolean({ description: "是否包含隐藏文件" })) })
 	//    - execute: 调用 listWorkspaceEntries(ctx.cwd, Boolean(params.includeHidden))，
 	//      返回包含条目清单与受保护路径规则的文本结果与 details。
-	// TODO: 注册自定义只读工具 project_stats
+	pi.registerTool(
+		defineTool({
+			name: "project_stats",
+			label: "Project Stats",
+			description: "统计当前工作区顶层条目，并列出当前生效的受保护路径规则。",
+			promptSnippet: "Inspect workspace top-level entries and protected paths",
+			parameters: Type.Object({
+				includeHidden: Type.Optional(
+					Type.Boolean({ description: "是否包含以点号开头的隐藏文件或目录" }),
+				),
+			}),
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				const entries = listWorkspaceEntries(
+					ctx.cwd,
+					Boolean(params.includeHidden),
+				);
+				const summary = [
+					`工作区目录：${ctx.cwd}`,
+					`顶层条目（共 ${entries.length} 项）：${entries.join(", ") || "(空)"}`,
+					`受保护路径规则：${PROTECTED_PATH_SEGMENTS.join(", ")}`,
+				].join("\n");
+
+				return {
+					content: [{ type: "text", text: summary }],
+					details: {
+						cwd: ctx.cwd,
+						entryCount: entries.length,
+						entries,
+						protectedSegments: [...PROTECTED_PATH_SEGMENTS],
+					},
+				};
+			},
+		}),
+	);
 }

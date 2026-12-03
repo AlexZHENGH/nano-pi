@@ -1,13 +1,11 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	createAgentSession,
 	DefaultResourceLoader,
 	type ModelRuntime,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import safetyGuardExtension from "./safety-guard.ts";
 
 /** 工具调用执行记录，用于测试断言与终端日志展示。 */
@@ -80,7 +78,6 @@ export function extractToolOutputText(result: unknown): string {
  * 3. 在 `finally` 中释放资源，返回生效工具列表、工具调用记录与助手最终回复。
  */
 export async function runGuardedSession(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: GuardedSessionOptions,
 ): Promise<GuardedSessionOutcome> {
 	// 1. 创建 SettingsManager.inMemory() 与 DefaultResourceLoader({
@@ -89,6 +86,15 @@ export async function runGuardedSession(
 	//      settingsManager,
 	//      extensionFactories: [safetyGuardExtension],
 	//    }) 并调用 await resourceLoader.reload()。
+	const settingsManager = SettingsManager.inMemory();
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		settingsManager,
+		extensionFactories: [safetyGuardExtension],
+	});
+	await resourceLoader.reload();
+
 	// 2. 调用 createAgentSession({
 	//      cwd: options.cwd,
 	//      agentDir: options.agentDir,
@@ -99,12 +105,59 @@ export async function runGuardedSession(
 	//      sessionManager: SessionManager.inMemory(),
 	//      excludeTools: options.excludeTools,
 	//    }) 创建会话。
+	const { session } = await createAgentSession({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		modelRuntime: options.modelRuntime,
+		model: options.model,
+		settingsManager,
+		resourceLoader,
+		sessionManager: SessionManager.inMemory(),
+		excludeTools: options.excludeTools,
+	});
+
 	// 3. 订阅 session.subscribe(...) 收集 tool_execution_start / tool_execution_end 记录并转发 options.onEvent，
 	//    调用 await session.prompt(options.prompt)，在 finally 中 session.dispose()，返回 GuardedSessionOutcome。
-	// TODO: 挂载 safetyGuardExtension 扩展、运行会话并收集工具执行记录
-	return {
-		activeToolNames: [],
-		toolRecords: [],
-		finalReply: "",
-	};
+	const pendingArgs = new Map<string, unknown>();
+	const toolRecords: GuardedToolRecord[] = [];
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "tool_execution_start") {
+			pendingArgs.set(event.toolCallId, event.args);
+			options.onEvent?.({
+				type: "tool_start",
+				toolName: event.toolName,
+				args: event.args,
+			});
+			return;
+		}
+		if (event.type === "tool_execution_end") {
+			const args = pendingArgs.get(event.toolCallId);
+			pendingArgs.delete(event.toolCallId);
+			const outputText = extractToolOutputText(event.result);
+			toolRecords.push({
+				toolName: event.toolName,
+				args,
+				isError: event.isError,
+				outputText,
+			});
+			options.onEvent?.({
+				type: "tool_end",
+				toolName: event.toolName,
+				isError: event.isError,
+				outputText,
+			});
+		}
+	});
+
+	try {
+		await session.prompt(options.prompt);
+		return {
+			activeToolNames: session.getActiveToolNames(),
+			toolRecords,
+			finalReply: (session.getLastAssistantText() ?? "").trim(),
+		};
+	} finally {
+		unsubscribe();
+		session.dispose();
+	}
 }

@@ -1,0 +1,84 @@
+核心思路是把“运行期策略”放进独立的默认导出扩展函数 `safetyGuardExtension(pi)`，再通过 `DefaultResourceLoader({ extensionFactories })` 注入到 `createAgentSession()` 中：
+
+1. **在 `safety-guard.ts` 中注册 `tool_call` 守卫与自定义工具**：
+
+```ts
+export default function safetyGuardExtension(pi: ExtensionAPI): void {
+	pi.on("tool_call", (event, ctx) => {
+		if (isToolCallEventType("bash", event)) {
+			const reason = matchDangerousCommand(event.input.command);
+			if (reason) return { block: true, reason };
+		}
+
+		if (
+			isToolCallEventType("write", event) ||
+			isToolCallEventType("edit", event)
+		) {
+			const reason = matchProtectedWritePath(ctx.cwd, event.input.path);
+			if (reason) return { block: true, reason };
+		}
+
+		return undefined;
+	});
+
+	pi.registerTool(
+		defineTool({
+			name: "project_stats",
+			label: "Project Stats",
+			description: "统计当前工作区顶层条目，并列出当前生效的受保护路径规则。",
+			promptSnippet: "Inspect workspace top-level entries and protected paths",
+			parameters: Type.Object({
+				includeHidden: Type.Optional(
+					Type.Boolean({ description: "是否包含以点号开头的隐藏文件或目录" }),
+				),
+			}),
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				const entries = listWorkspaceEntries(
+					ctx.cwd,
+					Boolean(params.includeHidden),
+				);
+				return {
+					content: [
+						{
+							type: "text",
+							text: [
+								`工作区目录：${ctx.cwd}`,
+								`顶层条目（共 ${entries.length} 项）：${entries.join(", ") || "(空)"}`,
+								`受保护路径规则：${PROTECTED_PATH_SEGMENTS.join(", ")}`,
+							].join("\n"),
+						},
+					],
+					details: { cwd: ctx.cwd, entryCount: entries.length, entries },
+				};
+			},
+		}),
+	);
+}
+```
+
+2. **在 `guarded-session.ts` 中通过 `DefaultResourceLoader` 挂载扩展并收集事件**：
+
+```ts
+const settingsManager = SettingsManager.inMemory();
+const resourceLoader = new DefaultResourceLoader({
+	cwd: options.cwd,
+	agentDir: options.agentDir,
+	settingsManager,
+	extensionFactories: [safetyGuardExtension],
+});
+await resourceLoader.reload();
+
+const { session } = await createAgentSession({
+	cwd: options.cwd,
+	agentDir: options.agentDir,
+	modelRuntime: options.modelRuntime,
+	model: options.model,
+	settingsManager,
+	resourceLoader,
+	sessionManager: SessionManager.inMemory(),
+	excludeTools: options.excludeTools,
+});
+await session.prompt(options.prompt);
+```
+
+使用 `isToolCallEventType()` 可以在零手写断言的前提下精准收窄不同内置工具的 `event.input` 类型；被拦截的调用不会执行真实副作用，而是以 `isError: true` 和 `reason` 返回给模型，驱动模型在后续轮次自动改用安全路径完成任务。

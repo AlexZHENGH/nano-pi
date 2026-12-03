@@ -12,7 +12,7 @@ import { createProviderRuntime } from "../shared/runtime.ts";
 import { runGuardedSession } from "./guarded-session.ts";
 
 describe("pi-coding-agent ExtensionAPI 权限守卫与自定义工具", () => {
-	it.skip("tool_call 守卫拦截高危命令与 .env 写入，同时放行安全写入与扩展自定义工具", async () => {
+	it("tool_call 守卫拦截高危命令与 .env 写入，同时放行安全写入与扩展自定义工具", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const faux = fauxProvider();
 		// 脚本化 4 步工具调用：
@@ -93,7 +93,7 @@ describe("pi-coding-agent ExtensionAPI 权限守卫与自定义工具", () => {
 		}
 	});
 
-	it.skip("excludeTools 在启动期静态移除指定工具，同时保留扩展注册的工具", async () => {
+	it("excludeTools 在启动期静态移除指定工具，同时保留扩展注册的工具", async () => {
 		const workspace = createBuggyMathWorkspace();
 		const faux = fauxProvider();
 		faux.setResponses([fauxAssistantMessage(fauxText("只读模式已就绪。"))]);
