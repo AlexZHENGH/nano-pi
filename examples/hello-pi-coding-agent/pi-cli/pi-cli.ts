@@ -91,20 +91,51 @@ export function prepareIsolatedAgentDir(
  * - 传入 `extensionPaths` 时加上 `--no-extensions` 并逐个挂载 `--extension <path>`；
  * - 按 `print`（`-p <prompt>`）、`rpc`（`--mode rpc`）、`interactive`（可选初始提示词）追加模式参数。
  */
-export function buildPiArgs(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	options: PiLaunchOptions,
-): string[] {
+export function buildPiArgs(options: PiLaunchOptions): string[] {
 	// 1. 组装基础参数：
 	//    --agent-dir <agentDir> --model <model> --no-mcp --no-skills --no-prompt-templates --no-themes
 	//    若 options.offline !== false 追加 --offline；若 options.noSession 追加 --no-session。
+	const args = [
+		"--agent-dir",
+		options.agentDir,
+		"--model",
+		options.model,
+		"--no-mcp",
+		"--no-skills",
+		"--no-prompt-templates",
+		"--no-themes",
+	];
+	if (options.offline !== false) {
+		args.push("--offline");
+	}
+	if (options.noSession) {
+		args.push("--no-session");
+	}
+
 	// 2. 若 options.extensionPaths 有值，追加 --no-extensions 以及逐个 --extension <path>。
+	if (options.extensionPaths && options.extensionPaths.length > 0) {
+		args.push("--no-extensions");
+		for (const extensionPath of options.extensionPaths) {
+			args.push("--extension", extensionPath);
+		}
+	}
+
 	// 3. 按 options.mode 追加模式参数：
 	//    - "print": 要求 options.prompt 非空，追加 "-p", options.prompt；
 	//    - "rpc": 追加 "--mode", "rpc"；
 	//    - "interactive": 若 options.prompt 非空，追加 options.prompt。
-	// TODO: 组装隔离配置、扩展与三种运行模式的 CLI 参数
-	return [];
+	if (options.mode === "print") {
+		if (!options.prompt?.trim()) {
+			throw new Error("print 模式必须提供非空的 prompt");
+		}
+		args.push("-p", options.prompt);
+	} else if (options.mode === "rpc") {
+		args.push("--mode", "rpc");
+	} else if (options.prompt?.trim()) {
+		args.push(options.prompt);
+	}
+
+	return args;
 }
 
 /**
@@ -123,7 +154,6 @@ export class PiRpcClient {
 		}
 	>();
 	private readonly stderrChunks: string[] = [];
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private nextId = 1;
 
 	constructor(options: {
@@ -187,16 +217,36 @@ export class PiRpcClient {
 	/**
 	 * 向 `pi --mode rpc` 发送一条官方 `RpcCommand`（自动分配递增 `id`），等待对应的 `RpcResponse` 帧返回。
 	 */
-	request(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		command: RpcCommand,
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		timeoutMs = 15_000,
-	): Promise<RpcResponse> {
+	request(command: RpcCommand, timeoutMs = 15_000): Promise<RpcResponse> {
 		// 1. 生成唯一 id = String(this.nextId++)，在 this.pending 中登记 Promise（附带超时清理）；
 		// 2. 将 `{ id, ...command }` 序列化为单行 JSON 加 `\n` 写入 `this.child.stdin.write(...)`。
-		// TODO: 通过 stdin 发送 NDJSON 命令并等待匹配 id 的 response 帧
-		return Promise.reject(new Error("TODO: 尚未实现 PiRpcClient.request()"));
+		const id = String(this.nextId++);
+		return new Promise<RpcResponse>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				this.pending.delete(id);
+				reject(new Error(`RPC 命令 ${command.type}（id=${id}）超时`));
+			}, timeoutMs);
+
+			this.pending.set(id, {
+				resolve: (response) => {
+					clearTimeout(timer);
+					resolve(response);
+				},
+				reject: (error) => {
+					clearTimeout(timer);
+					reject(error);
+				},
+			});
+
+			const line = `${JSON.stringify({ id, ...command })}\n`;
+			this.child.stdin.write(line, "utf8", (error) => {
+				if (error) {
+					clearTimeout(timer);
+					this.pending.delete(id);
+					reject(error);
+				}
+			});
+		});
 	}
 
 	/** 优雅关闭 RPC 子进程并释放标准流监听。 */

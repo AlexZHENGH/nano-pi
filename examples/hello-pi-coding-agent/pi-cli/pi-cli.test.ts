@@ -11,7 +11,7 @@ import {
 } from "./pi-cli.ts";
 
 describe("pi-coding-agent CLI 三种运行模式（print / rpc / interactive）", () => {
-	it.skip("prepareIsolatedAgentDir 生成合法 models.json，buildPiArgs 正确组装三种模式参数", () => {
+	it("prepareIsolatedAgentDir 生成合法 models.json，buildPiArgs 正确组装三种模式参数", () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const modelsPath = prepareIsolatedAgentDir(workspace.agentDir, {
@@ -72,7 +72,7 @@ describe("pi-coding-agent CLI 三种运行模式（print / rpc / interactive）"
 		}
 	});
 
-	it.skip("真实拉起本地 pi --mode rpc 子进程，完成 NDJSON get_state 握手并验证扩展与模型配置", async () => {
+	it("真实拉起本地 pi --mode rpc 子进程，完成 NDJSON get_state 握手并验证扩展与模型配置", async () => {
 		const workspace = createBuggyMathWorkspace();
 		prepareIsolatedAgentDir(workspace.agentDir, {
 			provider: "my-provider",
