@@ -61,7 +61,7 @@ class MemoryTerminal implements Terminal {
 }
 
 describe("nano-pi-coding-agent 交互式终端界面（interactive 模式）", () => {
-	it.skip("扩展 ctx.ui 与工具卡片：渲染状态栏与通知，执行自定义工具并展示被守卫拦截的错误卡片", async () => {
+	it("扩展 ctx.ui 与工具卡片：渲染状态栏与通知，执行自定义工具并展示被守卫拦截的错误卡片", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const settingsManager = SettingsManager.inMemory();
@@ -132,7 +132,7 @@ describe("nano-pi-coding-agent 交互式终端界面（interactive 模式）", (
 		}
 	});
 
-	it.skip("斜杠命令：支持 /tree 查看与切分支，以及 /compact 上下文压缩", async () => {
+	it("斜杠命令：支持 /tree 查看与切分支，以及 /compact 上下文压缩", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			const settingsManager = SettingsManager.inMemory({
@@ -211,7 +211,7 @@ describe("nano-pi-coding-agent 交互式终端界面（interactive 模式）", (
 		}
 	});
 
-	it.skip("快捷键与退出：Escape 中止运行中的响应，/quit 直接退出，Ctrl+C 需先清输入或双击确认", async () => {
+	it("快捷键与退出：Escape 中止运行中的响应，/quit 直接退出，Ctrl+C 需先清输入或双击确认", async () => {
 		const workspace = createBuggyMathWorkspace();
 		try {
 			let abortedSeen = false;

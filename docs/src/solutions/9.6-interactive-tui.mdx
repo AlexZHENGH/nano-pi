@@ -1,0 +1,81 @@
+三处实现把 `nano-pi-tui`、扩展 UI、斜杠命令与 `cli.ts` 完整串联为交互式 Coding Agent：
+
+1. **交互式扩展 UI（`modes/interactive.ts` 的 `createInteractiveUIContext()`）**：
+
+```ts
+export function createInteractiveUIContext(callbacks: {
+	onStatusChange(statuses: ReadonlyMap<string, string>): void;
+	onNotify(message: string, type: ExtensionNotificationType): void;
+}): ExtensionUIContext {
+	const statuses = new Map<string, string>();
+	return {
+		setStatus(key, text) {
+			if (!text) {
+				statuses.delete(key);
+			} else {
+				statuses.set(key, text);
+			}
+			callbacks.onStatusChange(statuses);
+		},
+		notify(message, type = "info") {
+			callbacks.onNotify(message, type);
+		},
+	};
+}
+```
+
+2. **斜杠命令分发（`modes/interactive.ts` 的 `handleSlashCommand()`）**：
+
+```ts
+export async function switchBranchInTui(
+	session: AgentSession,
+	entryId: string,
+	rebuildMessages: () => void,
+): Promise<void> {
+	session.sessionManager.branch(entryId);
+	const rebuilt = session.sessionManager.buildSessionContext();
+	session.agent.state.messages = [...rebuilt.messages];
+	rebuildMessages();
+}
+```
+
+`/tree <entryId>` 切分支后立刻用 `buildSessionContext().messages` 同步替换 `session.agent.state.messages` 并重绘消息区；`/compact [instructions]` 则调用 `session.compact()` 并原地刷新瘦身后的消息流。
+
+3. **输入提交、全局快捷键与 `cli.ts` 合体**：
+
+```ts
+export function bindInteractiveShortcuts(
+	tui: TuiAltScreen,
+	session: AgentSession,
+	input: Input,
+	setBaseStatus: (text: string) => void,
+	onExit: () => void,
+) {
+	let lastCtrlCAt = 0;
+	return tui.addInputListener((data) => {
+		if (matchesKey(data, "ctrl+c")) {
+			if (input.getValue().length > 0) {
+				input.setValue("");
+				lastCtrlCAt = 0;
+				tui.requestRender();
+				return { consume: true };
+			}
+			const now = Date.now();
+			if (now - lastCtrlCAt <= 1500) {
+				onExit();
+			} else {
+				lastCtrlCAt = now;
+				setBaseStatus("再按一次 Ctrl+C 或输入 /quit 退出");
+			}
+			return { consume: true };
+		}
+		if (matchesKey(data, "escape") && session.agent.state.isStreaming) {
+			session.abort();
+			return { consume: true };
+		}
+		return undefined;
+	});
+}
+```
+
+在 `src/cli.ts` 的 `interactive` 分支调用 `await runInteractiveMode(session, { initialPrompt: args.prompt })` 后，`print`、`rpc` 与 `interactive` 三种运行模式共用同一套 `AgentSession` 内核，全章实现收官。

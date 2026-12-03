@@ -8,7 +8,6 @@ import { DefaultResourceLoader } from "./core/resources.ts";
 import { createAgentSession } from "./core/session.ts";
 import { SessionManager } from "./core/session-manager.ts";
 import { SettingsManager } from "./core/settings.ts";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到 runInteractiveMode，完成后删除这一行
 import { runInteractiveMode } from "./modes/interactive.ts";
 import { runPrintMode } from "./modes/print.ts";
 import { runRpcMode } from "./modes/rpc.ts";
@@ -119,8 +118,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 			});
 			return;
 		}
-		// TODO: 在 interactive 分支调用 await runInteractiveMode(session, { initialPrompt: args.prompt })
-		throw new Error("TODO: 尚未接入 interactive 模式");
+		await runInteractiveMode(session, {
+			initialPrompt: args.prompt,
+		});
 	} finally {
 		session.dispose();
 	}
