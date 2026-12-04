@@ -33,7 +33,7 @@ describe("Chord 事务文档、派生与差分监听", () => {
 		expect(result.deltaReplica).toEqual({ output: "ready\n", count: 1 });
 	});
 
-	it.skip("练习验收：BookmarkStore 跨文档原子写入、非法 URL 回滚与派生视图", async () => {
+	it("练习验收：BookmarkStore 跨文档原子写入、非法 URL 回滚与派生视图", async () => {
 		const host = createHost({
 			onError: (error) => {
 				throw error;
@@ -89,7 +89,7 @@ describe("Chord 事务文档、派生与差分监听", () => {
 		}
 	});
 
-	it.skip("练习验收：watch() 收集差分并用 applyImmutable() 重放得到一致副本", async () => {
+	it("练习验收：watch() 收集差分并用 applyImmutable() 重放得到一致副本", async () => {
 		const result = await runBookmarkExercise();
 
 		expect(result.count).toBe(2);

@@ -1,0 +1,108 @@
+## 解答思路
+
+1. **在 `createBookmarkFacet()` 中组合文档、事务与派生**：通过 `self.document()` 领取单例 `BookmarksDoc` 和按键 `DetailsDoc`；在 `save()` 的 `self.tx()` 回调中先修改 `bookmarks` 草稿再校验 `https://`，一旦抛出异常，Chord 会自动回滚整笔事务；`tags` 与 `count` 则通过 `self.derive()` 从 `bookmarks` 纯函数派生。
+2. **在 `runBookmarkExercise()` 中重放 `watch` 差分**：用 `withCancel(context)` 创建可取消监听，拿到初始值 `let replayed = watch.value`，在回调里逐帧把 `call.ops` 喂给 `applyImmutable(replayed, call.ops)`；提交两条合法记录与一条会回滚的非法记录后，取消监听并等待 `watch.closed`，即可确认本地重放副本与源文档完全一致。
+
+## 关键实现
+
+在 `examples/hello-chord/documents/documents.ts` 中补全两处 TODO：
+
+```ts
+export function createBookmarkFacet() {
+	return defineFacet((host) => {
+		host.serve(BookmarkStore, (_, self) => {
+			const bookmarks = self.document(BookmarksDoc);
+			const details = self.document(DetailsDoc);
+
+			return {
+				bookmarks,
+				tags: self.derive([bookmarks], ([b]) =>
+					Array.from(new Set(b.items.map((item) => item.tag))),
+				),
+				count: self.derive([bookmarks], ([b]) => b.items.length),
+				save: async ({ title, tag, url }, ctx) => {
+					return self.tx(async (tx) => {
+						const draft = await tx.draft(bookmarks);
+						const id = draft.next++;
+						draft.items.push({ id, title, tag });
+						if (!url.startsWith("https://")) {
+							throw new Error("书签链接必须使用 https:// 协议");
+						}
+						(await tx.draft(details, String(id))).url = url;
+						return id;
+					}, ctx);
+				},
+				urlOf: async ({ id }, ctx) =>
+					(await details.get(String(id), ctx))?.url ?? "(未找到)",
+			};
+		});
+	});
+}
+```
+
+```ts
+export async function runBookmarkExercise(
+	context: Context = BACKGROUND_CONTEXT,
+): Promise<BookmarkExerciseResult> {
+	const host = createHost({
+		onError: (error) => {
+			throw error;
+		},
+	});
+
+	try {
+		await host.load(
+			[{ name: "@example/bookmark-store", facet: createBookmarkFacet() }],
+			context,
+		);
+
+		const store = await host.get(BookmarkStore, {}, context);
+		const { context: watchCtx, cancel } = withCancel(context);
+		const watch = await store.bookmarks.watch(watchCtx);
+		let replayed = watch.value;
+		const opsBatches: Op[][] = [];
+		watch.start(async (call) => {
+			if (call.kind === "value") {
+				opsBatches.push([...call.ops]);
+				replayed = applyImmutable(replayed, call.ops);
+			}
+		});
+
+		const firstId = await store.save(
+			{ title: "Chord 文档", tag: "chord", url: "https://example.com/chord" },
+			context,
+		);
+		await store.save(
+			{
+				title: "SQLite 指南",
+				tag: "sqlite",
+				url: "https://example.com/sqlite",
+			},
+			context,
+		);
+
+		let rolledBack = false;
+		try {
+			await store.save(
+				{ title: "无效链接", tag: "bad", url: "http://bad.test" },
+				context,
+			);
+		} catch {
+			rolledBack = store.count.value === 2;
+		}
+
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		cancel();
+		await watch.closed;
+
+		const tags = [...store.tags.value];
+		const count = store.count.value;
+		const firstUrl = await store.urlOf({ id: firstId }, context);
+		store.release();
+
+		return { tags, count, firstUrl, rolledBack, opsBatches, replayed };
+	} finally {
+		await host.close(context);
+	}
+}
+```
