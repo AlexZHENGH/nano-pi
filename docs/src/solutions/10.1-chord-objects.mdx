@@ -1,0 +1,76 @@
+## 解答思路
+
+1. **在 `createProfileFacet()` 中注册 `Profile` 工厂**：`host.serve(Profile, ({ role }) => ...)` 接收合约声明的 `params.role`，仅在首次按该角色调用 `host.get()` 时执行一次；返回值中的只读状态用 `constant(role)` 包装，异步方法 `badge` 返回 `` `[${role}] ${name}` ``。
+2. **在 `runProfileExercise()` 中走通活引用生命周期**：连续两次以 `{ role: "admin" }` 调用 `host.get()` 验证同参复用（`events` 中仅出现一条 `profile admin: created`），再用非法入参 `{ name: 123 }` 触发 `isChordError(error, "invalid")`，最后依次 `release()` 两个引用，确认再次读取 `role.value` 时抛出 `isChordError(error, "released")`。
+
+## 关键实现
+
+在 `examples/hello-chord/objects/objects.ts` 中补全两处 TODO：
+
+```ts
+export function createProfileFacet(events: string[]) {
+	return defineFacet((host) => {
+		host.serve(Profile, ({ role }) => {
+			events.push(`profile ${role}: created`);
+			return {
+				role: constant(role),
+				badge: async ({ name }) => `[${role}] ${name}`,
+			};
+		});
+	});
+}
+```
+
+```ts
+export async function runProfileExercise(
+	context: Context = BACKGROUND_CONTEXT,
+): Promise<ProfileExerciseResult> {
+	const events: string[] = [];
+	const host = createHost({
+		onError: (error) => {
+			events.push(`background error: ${String(error)}`);
+		},
+	});
+
+	try {
+		await host.load(
+			[{ name: "@example/profile", facet: createProfileFacet(events) }],
+			context,
+		);
+
+		const first = await host.get(Profile, { role: "admin" }, context);
+		const second = await host.get(Profile, { role: "admin" }, context);
+		const role = first.role.value;
+		const badge = await first.badge({ name: "Alice" }, context);
+		const sameInstance =
+			events.filter((event) => event === "profile admin: created").length === 1;
+
+		let invalidErrorCode = "";
+		try {
+			await first.badge({ name: 123 as unknown as string }, context);
+		} catch (error) {
+			if (isChordError(error, "invalid")) invalidErrorCode = error.code;
+		}
+
+		first.release();
+		second.release();
+		let releasedErrorCode = "";
+		try {
+			void first.role.value;
+		} catch (error) {
+			if (isChordError(error, "released")) releasedErrorCode = error.code;
+		}
+
+		return {
+			events,
+			role,
+			badge,
+			sameInstance,
+			invalidErrorCode,
+			releasedErrorCode,
+		};
+	} finally {
+		await host.close(context);
+	}
+}
+```

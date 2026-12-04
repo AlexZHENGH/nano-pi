@@ -181,19 +181,19 @@ export type ProfileExerciseResult = {
 /**
  * 创建注册 `Profile` 的练习切面（Facet）。
  */
-export function createProfileFacet(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	events: string[],
-) {
-	return defineFacet(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		(host) => {
-			// 注册带参数的 Profile 工厂：首次按某角色 `host.get()` 时才执行，
-			// 向 `events` 推入 `profile ${role}: created`，返回 `role: constant(role)`
-			// 与异步方法 `badge({ name })`（返回 `[${role}] ${name}`）。
-			// TODO: 调用 `host.serve(Profile, ...)` 注册身份铭牌工厂。
-		},
-	);
+export function createProfileFacet(events: string[]) {
+	return defineFacet((host) => {
+		// 注册带参数的 Profile 工厂：首次按某角色 `host.get()` 时才执行，
+		// 向 `events` 推入 `profile ${role}: created`，返回 `role: constant(role)`
+		// 与异步方法 `badge({ name })`（返回 `[${role}] ${name}`）。
+		host.serve(Profile, ({ role }) => {
+			events.push(`profile ${role}: created`);
+			return {
+				role: constant(role),
+				badge: async ({ name }) => `[${role}] ${name}`,
+			};
+		});
+	});
 }
 
 /**
@@ -217,14 +217,36 @@ export async function runProfileExercise(
 
 		// 获取两个 `{ role: "admin" }` 活引用验证同参复用，读取 `role` 并调用 `badge({ name: "Alice" })`，
 		// 接着传入非法入参 `{ name: 123 }` 捕获 `invalid` 错误，最后释放全部引用并验证读取抛出 `released` 错误。
-		// TODO: 补全 Profile 的获取、调用、合约校验与引用释放流程，并返回真实结果。
+		const first = await host.get(Profile, { role: "admin" }, context);
+		const second = await host.get(Profile, { role: "admin" }, context);
+		const role = first.role.value;
+		const badge = await first.badge({ name: "Alice" }, context);
+		const sameInstance =
+			events.filter((event) => event === "profile admin: created").length === 1;
+
+		let invalidErrorCode = "";
+		try {
+			await first.badge({ name: 123 as unknown as string }, context);
+		} catch (error) {
+			if (isChordError(error, "invalid")) invalidErrorCode = error.code;
+		}
+
+		first.release();
+		second.release();
+		let releasedErrorCode = "";
+		try {
+			void first.role.value;
+		} catch (error) {
+			if (isChordError(error, "released")) releasedErrorCode = error.code;
+		}
+
 		return {
 			events,
-			role: "",
-			badge: "",
-			sameInstance: false,
-			invalidErrorCode: "",
-			releasedErrorCode: "",
+			role,
+			badge,
+			sameInstance,
+			invalidErrorCode,
+			releasedErrorCode,
 		};
 	} finally {
 		await host.close(context);

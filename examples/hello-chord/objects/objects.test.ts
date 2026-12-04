@@ -24,7 +24,7 @@ describe("Chord 合约、宿主与活引用", () => {
 		expect(result.releasedErrorCode).toBe("released");
 	});
 
-	it.skip("练习验收：Profile 按需激活、同参复用、异参隔离并拦截非法入参", async () => {
+	it("练习验收：Profile 按需激活、同参复用、异参隔离并拦截非法入参", async () => {
 		const events: string[] = [];
 		const host = createHost({
 			onError: (error) => {
@@ -91,7 +91,7 @@ describe("Chord 合约、宿主与活引用", () => {
 		}
 	});
 
-	it.skip("练习验收：释放全部引用后访问抛出 released，且再次获取会重新创建实例", async () => {
+	it("练习验收：释放全部引用后访问抛出 released，且再次获取会重新创建实例", async () => {
 		const result = await runProfileExercise();
 
 		expect(result.role).toBe("admin");
