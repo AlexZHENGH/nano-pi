@@ -3,9 +3,10 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:delta",
+		"dev": "pnpm run dev:documents",
 		"dev:objects": "node objects/cli.ts",
 		"dev:delta": "node delta/cli.ts",
+		"dev:documents": "node documents/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {

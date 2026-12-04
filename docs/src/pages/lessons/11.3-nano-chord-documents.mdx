@@ -1,0 +1,63 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "11.3 实现事务文档、派生与背压监听"
+description: "基于 nano-chord/delta 实现单例与按键 Document、跨文档原子事务与回滚、WeakMap 记忆化的 mapShared()、惰性 derive() 以及支持慢监听器折叠的 watch()。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+上一节我们在 `nano-chord/delta` 里完成了 `diffValues()` 与结构共享的 `applyImmutable()`。本节把这套差分引擎接入 `state.ts`、`documents.ts` 与 `host.ts`，完整实现第 10.2 课体验过的事务文档、增量派生与背压监听。
+
+## 三个核心机制如何协作？
+
+```mermaid
+flowchart TD
+    Tx["runTransaction() 暂存多文档草稿"] --> Diff["diffValues() 计算最小 Op[]"]
+    Diff --> Commit["applyImmutable() 原子提交并广播"]
+    Commit --> Derive["createDerivedWatchable() 标记 dirty"]
+    Commit --> Watch["createWatchHandle() 有序派发与折叠"]
+    Derive --> MapShared["mapShared() WeakMap 引用缓存"]
+    Derive --> Watch
+```
+
+1. **跨文档原子事务（`runTransaction()`）**：
+   - 回调内首次调用 `tx.draft(doc)` 时，从 `doc._getRaw()` 克隆草稿并放进当前事务的暂存表；同笔事务内再次获取同一文档（或按键文档的同一键），返回同一份草稿。
+   - 只有当 `await fn(tx)` 正常返回时，才一次性对所有单例草稿调用 `diffValues(base, draft)` + `applyImmutable(base, ops)`，把全部单例与按键文档一起提交生效并广播通知。
+   - 若回调中途抛出任何异常，暂存表直接随函数栈销毁——原始文档与所有监听者完全不受影响。
+2. **结构共享 + `WeakMap` 记忆化（`mapShared()` & `createDerivedWatchable()`）**：
+   - `11.2` 的 `applyImmutable()` 保证了数组追加新元素时，旧元素继续保持完全相同的对象引用（`===`）。
+   - `mapShared(fn)` 只需在闭包里维护一个 `WeakMap<T, R>`：遍历数组时若 `cache.has(item)` 直接返回缓存值，否则调用 `fn(item)` 并写入缓存。
+   - `createDerivedWatchable(sources, compute)` 订阅所有上游 `Watchable._subscribe`：上游变更时只把 `dirty = true`（惰性求值），只有在被读取 `.value` 或存在活跃 `watch` 监听者时才重新计算，并用 `diffValues(prev, next)` 把派生视图的最小变更推给下游。
+3. **背压折叠监听（`createWatchHandle()`）**：
+   - 监听器可能是 `async` 函数（例如慢速写网络或渲染界面）。维护 `inFlight` 标志与 `pending` 槽位：
+     - 空闲时立即把 `{ kind: "value", value, ops }` 异步派发出去，并记录 `lastDelivered = value`；
+     - 忙碌期间如果又来了多次提交，只把最新值记在 `pending` 里；
+     - 当前回调一结束，如果 `pending` 有值且监听未停止，就用 `diffValues(lastDelivered, pending)` 计算折叠后的合并 `ops` 一次性送达。
+
+> [!PRACTICE]
+>
+> 切到本课起始分支并安装依赖：
+>
+> ```sh
+> git switch -c solve/11.3 11.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 补全以下三处 `TODO`（补齐后删除临时的 `biome-ignore` 注释与 `void ...` 占位语句）：
+>
+> 1. **`packages/nano-chord/src/state.ts` 中的 `mapShared()` 与 `createDerivedWatchable()`**：用 `WeakMap` 缓存每个元素对象的投影结果；实现惰性脏标记，上游变化且存在监听者时重算并用 `diffValues()` 广播增量。
+> 2. **`packages/nano-chord/src/state.ts` 中的 `createWatchHandle()`**：实现有序异步派发、监听器忙碌期间折叠中间提交、以及响应 `stop()` / `ctx.abortSignal` 清理订阅并 resolve `closed`。
+> 3. **`packages/nano-chord/src/documents.ts` 中的 `runTransaction()`**：在同一笔事务内复用单例与按键草稿，回调成功时统一 `diffValues()` + `applyImmutable()` 提交并广播，抛错时完整回滚。
+>
+> 然后打开 `examples/hello-nano-chord/documents/documents.test.ts`，将两条 `it.skip` 改为 `it`，运行以下命令验证：
+>
+> ```sh
+> pnpm dev
+> pnpm test:run
+> pnpm check
+> pnpm build
+> ```
+>
+> 期望现象：`pnpm dev` 打印出 `rolledBack: true`、`mapShared` 仅计算 3 次、慢监听器折叠后帧数小于 3、且 `replayed.items` 与源文档完全一致；全部测试、检查与子包构建通过。
+
+<LessonSolution slug="11.3-nano-chord-documents" tag="11.3-solution" />

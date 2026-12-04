@@ -106,6 +106,12 @@ export function isMethodDef(member: MemberDef): member is Method {
  *
  * 支持三种常见写法：`method()`、`method(argsSchema)`、`method(argsSchema, resultSchema)`。
  */
+export function method(): Method<undefined, undefined>;
+export function method<TArgs extends Schema>(args: TArgs): Method<TArgs, undefined>;
+export function method<TArgs extends Schema, TResult extends Schema>(
+	args: TArgs,
+	result: TResult,
+): Method<TArgs, TResult>;
 export function method<
 	TArgs extends Schema | undefined = undefined,
 	TResult extends Schema | undefined = undefined,

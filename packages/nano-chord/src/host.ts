@@ -1,5 +1,5 @@
-import { compile, obj, type Validator } from "nano-pi-schema";
-import type { Context } from "./context.ts";
+import { compile, obj, type Schema, type Static, type Validator } from "nano-pi-schema";
+import { type Context, withCancel } from "./context.ts";
 import {
 	type ImplOf,
 	isMethodDef,
@@ -9,14 +9,43 @@ import {
 	type ParamsOf,
 	type Reference,
 } from "./contracts.ts";
+import type { JsonValue } from "./delta.ts";
+import {
+	createKeyedDocument,
+	createSingletonDocument,
+	type DocumentDefinition,
+	type KeyedDocumentDef,
+	type KeyedHandle,
+	runTransaction,
+	type SingletonDocumentDef,
+	type SingletonHandle,
+	type Tx,
+} from "./documents.ts";
 import { ChordError } from "./errors.ts";
+import { createDerivedWatchable, type Watchable, type WatchHandle } from "./state.ts";
 
 /**
  * 对象工厂内部可用的上下文句柄。
  *
- * 11.1 阶段预留为空结构，11.3–11.5 会陆续挂载 `document()`、`derive()`、`tx()`、`table()` 与 `job()`。
+ * 提供文档领取（`document`）、惰性派生（`derive`）与原子事务（`tx`）；
+ * 11.4–11.5 会继续在此扩展 `table()`、`get()` 与 `job()`。
  */
-export type Self = Record<string, never>;
+export type Self = {
+	/** 领取对象拥有的单例或按键文档句柄。 */
+	document<S extends Schema>(def: KeyedDocumentDef<S>): KeyedHandle<Static<S> & JsonValue>;
+	document<S extends Schema>(def: SingletonDocumentDef<S>): SingletonHandle<Static<S> & JsonValue>;
+	/** 从多个上游 `Watchable` 声明惰性纯计算派生视图。 */
+	derive<S extends readonly Watchable<unknown>[], R>(
+		sources: S,
+		compute: (
+			values: {
+				[K in keyof S]: S[K] extends Watchable<infer V> ? V : never;
+			},
+		) => R,
+	): Watchable<R>;
+	/** 开启一笔跨多份文档的原子事务；回调抛错时完整回滚。 */
+	tx<R>(fn: (tx: Tx) => Promise<R>, ctx: Context): Promise<R>;
+};
 
 /** 切面注册阶段提供给 `defineFacet()` 回调的宿主注册器。 */
 export type FacetHost = {
@@ -86,6 +115,33 @@ function buildInstanceKey(contract: LocalContract, params: Record<string, unknow
 	return `${contract.name}@v${contract.version}:${JSON.stringify(sortedEntries)}`;
 }
 
+/** 为单个受管对象实例构造 `Self`，提供文档、派生与原子事务能力。 */
+function createSelfContext(): Self {
+	const docs = new Map<string, unknown>();
+	const runTx = <R>(fn: (tx: Tx) => Promise<R>, ctx: Context): Promise<R> =>
+		runTransaction(fn, ctx);
+
+	function document<S extends Schema>(def: KeyedDocumentDef<S>): KeyedHandle<Static<S> & JsonValue>;
+	function document<S extends Schema>(
+		def: SingletonDocumentDef<S>,
+	): SingletonHandle<Static<S> & JsonValue>;
+	function document(def: DocumentDefinition): unknown {
+		const existing = docs.get(def.name);
+		if (existing !== undefined) return existing;
+		const created = def.keyed
+			? createKeyedDocument(def, runTx)
+			: createSingletonDocument(def, runTx);
+		docs.set(def.name, created);
+		return created;
+	}
+
+	return {
+		document,
+		derive: createDerivedWatchable,
+		tx: runTx,
+	};
+}
+
 /**
  * 声明一个插件切面（Facet）。
  *
@@ -112,20 +168,16 @@ export function createHost(_options: HostOptions = {}): Host {
 		}
 	}
 
-	/**
-	 * 获取或按需激活 `(contract, params)` 对应的受管实例，并将引用计数加 1。
-	 */
+	/** 获取或按需激活 `(contract, params)` 对应的受管实例，并将引用计数加 1。 */
 	function acquireInstance(
 		contract: LocalContract,
 		params: Record<string, unknown>,
 	): ManagedInstance {
-		// 1. 从 `registrations` 查找已注册的工厂（未找到则抛出 `ChordError("not_found", ...)`）；
 		const registration = registrations.get(contract.name);
 		if (!registration) {
 			throw new ChordError("not_found", `未注册合约：${contract.name}`);
 		}
 
-		// 2. 用 `registration.paramsValidator.parse(params)` 校验寻址参数（失败抛出 `ChordError("invalid", ..., "schema")`）；
 		const parsedParams = registration.paramsValidator.parse(params);
 		if (!parsedParams.ok) {
 			throw new ChordError(
@@ -135,11 +187,6 @@ export function createHost(_options: HostOptions = {}): Host {
 			);
 		}
 
-		// 3. 用 `buildInstanceKey(contract, params)` 在 `instances` 中查找：
-		//    - 若已存在且未结束，递增 `refCount` 后直接返回；
-		//    - 若不存在，调用 `registration.factory(params, {})` 创建实现对象，
-		//      为合约中每个带 `args` Schema 的方法预编译 `compile(member.args)` 校验器，
-		//      以 `refCount: 1` 存入 `instances` 并返回。
 		const key = buildInstanceKey(contract, params);
 		const existing = instances.get(key);
 		if (existing && !existing.ended) {
@@ -147,7 +194,7 @@ export function createHost(_options: HostOptions = {}): Host {
 			return existing;
 		}
 
-		const impl = registration.factory(params, {});
+		const impl = registration.factory(params, createSelfContext());
 		const methodValidators = new Map<string, Validator<unknown>>();
 		for (const [memberName, memberDef] of Object.entries(contract.members)) {
 			if (isMethodDef(memberDef) && memberDef.args !== undefined) {
@@ -167,14 +214,10 @@ export function createHost(_options: HostOptions = {}): Host {
 		return created;
 	}
 
-	/**
-	 * 为受管实例包装一份活引用代理：
-	 * - 读取状态成员 `.value` 前检查是否已释放或实例已结束，否则抛出 `ChordError("released")`；
-	 * - 调用方法前先检查释放状态，再按 `methodValidators` 校验入参（不合法抛出 `ChordError("invalid")`）；
-	 * - `release()` 幂等执行：仅首次调用递减 `instance.refCount`，计数归零时标记 `ended = true` 并从 `instances` 删除。
-	 */
+	/** 为受管实例包装一份活引用代理，并负责在释放时自动终止通过该引用建立的监听。 */
 	function createLiveReference<C extends LocalContract>(instance: ManagedInstance): Reference<C> {
 		let released = false;
+		const activeWatchCancels = new Set<() => void>();
 
 		function assertAlive(): void {
 			if (released || instance.ended) {
@@ -186,6 +229,8 @@ export function createHost(_options: HostOptions = {}): Host {
 			release(): void {
 				if (released) return;
 				released = true;
+				for (const cancel of activeWatchCancels) cancel();
+				activeWatchCancels.clear();
 				if (instance.ended) return;
 				instance.refCount -= 1;
 				if (instance.refCount <= 0) {
@@ -214,13 +259,21 @@ export function createHost(_options: HostOptions = {}): Host {
 					return rawFn(...callArgs);
 				};
 			} else {
-				const watchable = instance.impl[memberName] as {
-					readonly value: unknown;
-				};
+				const watchable = instance.impl[memberName] as Watchable<unknown>;
 				ref[memberName] = {
 					get value(): unknown {
 						assertAlive();
 						return watchable.value;
+					},
+					async watch(ctx: Context): Promise<WatchHandle<unknown>> {
+						assertAlive();
+						const { context: scopedCtx, cancel } = withCancel(ctx);
+						activeWatchCancels.add(cancel);
+						const handle = await watchable.watch(scopedCtx);
+						void handle.closed.finally(() => {
+							activeWatchCancels.delete(cancel);
+						});
+						return handle;
 					},
 				};
 			}
@@ -250,8 +303,6 @@ export function createHost(_options: HostOptions = {}): Host {
 				entry.facet.setup(registrar);
 			}
 
-			// 2. 遍历 `registrations`，对所有 `Object.keys(reg.contract.params).length === 0` 的空参数合约，
-			//    立即调用 `acquireInstance(reg.contract, {})` 激活宿主级单例（并保留 1 个宿主级引用直到 `close()`）。
 			for (const registration of registrations.values()) {
 				if (Object.keys(registration.contract.params).length === 0) {
 					acquireInstance(registration.contract, {});
@@ -271,7 +322,6 @@ export function createHost(_options: HostOptions = {}): Host {
 
 		async close(_ctx) {
 			if (closed) return;
-			// 标记宿主已关闭，将所有存活实例标记 `ended = true` 并清空 `instances`。
 			closed = true;
 			for (const instance of instances.values()) {
 				instance.ended = true;
