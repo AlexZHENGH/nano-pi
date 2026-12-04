@@ -28,3 +28,4 @@ description: "基于自研的 nano-pi-ai、nano-pi-schema、nano-pi-agent-core �
 - **9.4 实现扩展系统**。实现 `pi.on("tool_call" | "session_start")`、`pi.registerTool()`、`excludeTools` 静态裁剪以及 `ctx.hasUI` / `ctx.ui` 抽象，让安全守卫与自定义工具像官方一样可插拔运行。
 - **9.5 实现无头 CLI 与 RPC 模式**。实现命令行参数解析、单次非交互 `print` 模式（支持 `text` / `json` 输出）以及长连接 `rpc` 模式（NDJSON `stdin`/`stdout` 服务端，支持 `get_state` / `prompt` / `abort` / `compact` 与 `extension_ui_request` 转发）。
 - **9.6 实现交互式终端界面**。用第 7 章亲手写的 `nano-pi-tui` 套在 `AgentSession` 之上，实现对话滚动区、工具调用卡片、底部状态栏/通知（承接 `ctx.ui`）、`/tree` / `/compact` / `/quit` 斜杠命令与 `Escape` 中止，完成 Coding Agent 收官。
+- **9.7 多包构建与 CLI 打包**。为全部 5 个正交子包配齐 `publishConfig` 与 `tsc` 多包库构建（支持 `dist/*.js` + `.d.ts` + `.d.ts.map`），并参照官方 `pi` 用 `bun build --compile` 将 `nano-pi` 打包为不依赖 Node 的单文件原生 CLI 二进制。

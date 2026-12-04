@@ -1,0 +1,78 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "9.7 多包构建与 CLI 打包"
+description: "为 5 个正交子包配置 pnpm publishConfig 与 tsc 多包库构建，并用 bun build --compile 打包不依赖 Node 的独立原生 CLI 二进制。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+到上一课为止，我们已经从零走完了整个全栈主线：`nano-pi-schema` → `nano-pi-ai` → `nano-pi-agent-core` → `nano-pi-tui` → `nano-pi-coding-agent`。这一课作为本阶段收官，把这套 monorepo 推进到**可交付状态**：既支持 5 个正交子包各自作为 SDK 库被外部项目 `import`，又能一键打出一个不依赖 Node 与 `node_modules` 的独立原生 CLI 二进制 `nano-pi`。
+
+## 为什么必须有两条构建路径？
+
+官方 `pi` 与我们的 `nano-pi` 面对两类完全不同的消费场景，单靠一条打包命令无法同时满足：
+
+```mermaid
+flowchart TD
+    SRC["5 个正交子包源码（packages/nano-pi-*/src）"] -->|"pnpm build（tsc）"| LIB["dist/*.js + .d.ts + .d.ts.map（SDK 库 + npm CLI）"]
+    SRC -->|"pnpm build:binary（bun build --compile）"| BIN["dist/nano-pi（单文件原生可执行二进制）"]
+```
+
+1. **SDK 库路径（`pnpm build` → `tsc` 拓扑编译全部 5 个子包）**：
+   - 当外部 TypeScript / Node.js 项目需要按需 `import` 我们的正交子包（例如单独引入 `nano-pi-ai`、`nano-pi-tui` 或 `nano-pi-coding-agent` 的 SDK）时，需要标准的 ESM `.js` 文件、`.d.ts` 类型声明与 `.d.ts.map` 源码映射；
+   - 通过根目录 `tsconfig.build.base.json`（开启 `declaration`、`declarationMap`、`sourceMap` 与 `rewriteRelativeImportExtensions: true`）以及各子包的 `tsconfig.build.json`，运行 `pnpm build` 时 pnpm 会自动按 `workspace:*` 依赖拓扑顺序为全部 5 个正交子包生成 `dist/` 产物；
+   - 借助 pnpm 的 **`publishConfig.exports`**（`nano-pi-coding-agent` 另配 `publishConfig.bin` 指向 `./dist/cli.js`），开发期 `exports` 仍直指 `./src/index.ts`（零构建摩擦、改源码即生效），而执行 `pnpm pack` / `pnpm publish` 时 pnpm 会自动改写成 `dist/` 入口并把 `workspace:*` 替换为真实版本号。
+2. **独立原生 CLI 路径（`pnpm build:binary` → `bun build --compile`）**：
+   - 上一条 `tsc` 路径产出的 `dist/cli.js` 依然依赖用户本机安装 Node.js 与依赖树；如果想把 `nano-pi` 直接分发给不想装 Node 或 `node_modules` 的终端用户，就需要把它打包成单个独立可执行文件；
+   - 这里我们沿用官方 `pi` 的选择，引入 **Bun**（一个集 JavaScript/TypeScript 运行时与高速打包器于一体的现代工具链，兼容绝大多数 Node.js API）。相比 Node.js 原生单文件方案（SEA）需要手动生成 blob、注入二进制并重新签名，`bun build --compile` 有三个明显的工程优势：
+     - **一条命令直出单文件可执行程序**：直接从 `src/cli.ts` 出发，自动解析并内联全部 `workspace:*` 内部包与内置运行时，一步生成 `dist/nano-pi`；
+     - **原生直读 TypeScript、编译极快**：无需先经过 `tsc` 或额外 bundler，几十毫秒即可完成打包；
+     - **支持跨平台交叉编译**：通过 `--target` 即可在一台机器上产出 macOS / Linux / Windows 多平台二进制。
+   - 相应的代价是二进制文件会携带内置运行时（体积在几十 MB 级别），且无法被其他项目 `import`——因此库分发走 `tsc`、独立 CLI 分发走 `bun build --compile`，两条路径各司其职。
+
+> [!NOTE]
+>
+> 官方 `pi` 除了 `tsc` 与 `bun build --compile`，还额外用 `esbuild` 打了一条 `dist/bundle/cli.js` 供 `npm install -g` 使用——主要目的是把几十个第三方依赖合并减少冷启动开销。我们的 `nano-pi-coding-agent` 全链路零第三方依赖，`tsc` 编译出的 `dist/cli.js` 启动已经足够快，因此不需要再引入额外的 bundler。
+
+## 编译成单文件二进制的两个实战细节
+
+1. **拆分纯入口 `src/cli.ts` 与逻辑层 `src/main.ts`**：
+   - 之前用 `pathToFileURL(process.argv[1]).href === import.meta.url` 判断脚本是否直接运行，在 Bun 单文件二进制中 `import.meta.url` 会变成虚拟文件系统路径（包含 `$bunfs`、`~BUN` 或 `%7EBUN`），直接比较会导致二进制启动后静默退出。
+   - 参照官方 `pi`，把 `main()` 放到 `src/main.ts`，`src/cli.ts` 保持为只调用 `main()` 的纯入口文件，同时提供 `isBunBinaryUrl()` 识别是否跑在编译二进制中。
+2. **关闭自动加载与编译期注入版本号**：
+   - 传入 `--no-compile-autoload-bunfig` 与 `--no-compile-autoload-dotenv`，防止打包后的 `nano-pi` 二进制在用户代码仓库中运行时擅自读取目标仓库的 `.env` 污染配置；
+   - 通过 `--define __NANO_PI_VERSION__="0.1.0"` 在编译期把版本号静态内联进代码，避免二进制运行时再去磁盘寻找 `package.json`。
+
+## 用户配置与自举体验
+
+打包出独立二进制后，我们希望在任意目录直接运行 `./packages/nano-pi-coding-agent/dist/nano-pi`，而不必每次手动导出 `.env`。参照官方 `pi` 的安全边界，我们把配置拆为两层：
+
+- **用户全局凭据（`~/.nano-pi/agent/models.json`）**：存放 `baseUrl`、`model` 与 `apiKey`（权限 `0o600`，绝不放进项目目录，防止 API Key 误提交或被外部仓库劫持）。`src/main.ts` 按**环境变量优先 → `~/.nano-pi/agent/models.json` 兜底**的顺序加载模型；
+- **项目级非敏感偏好（`<cwd>/.pi/settings.json` 与 `<cwd>/AGENTS.md`）**：只放压缩参数与项目开发约定。
+
+我们在仓库里提供了初始化脚本 `scripts/init-user-config.ts`（运行 `pnpm nano-pi:init`），它会自动读取根目录 `.env` 生成 `~/.nano-pi/agent/models.json`；若该文件已存在则直接熔断退出，不会覆盖你已有的配置。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/9.7 9.7-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-coding-agent/packaging/packaging.test.ts` 中启用三条验收测试（将 `it.skip` 改为 `it`），先运行 `pnpm test:run` 确认失败，再补全三处 `TODO`：
+>
+> 1. `packages/nano-pi-coding-agent/src/main.ts` 的 `isBunBinaryUrl()` 与 `resolveCliVersion()`：识别 Bun 虚拟路径（`$bunfs` / `~BUN` / `%7EBUN`），安全读取编译期注入的 `__NANO_PI_VERSION__`（未注入时回退 `"0.1.0-dev"`）；
+> 2. `packages/nano-pi-coding-agent/scripts/build-binary.ts` 的 `buildBunCompileArgs()`：拼装含 `--compile`、`--no-compile-autoload-bunfig`、`--no-compile-autoload-dotenv`、`--define` 与 `--outfile` 的参数数组；
+> 3. `packages/nano-pi-coding-agent/scripts/build-binary.ts` 的 `buildBinary()`：检查 `bun` 可用性、创建输出目录、执行打包并验证产物已生成。
+>
+> 完成后删除临时的 `biome-ignore` 注释与 `void ...` 占位行，运行检查、测试、多包构建、二进制打包与配置初始化，然后用自己打包出的 `nano-pi` 直接读取本项目体验一次“自举”（例如输入：“请读取 `AGENTS.md` 和 `packages/` 目录，总结 `nano-pi` 的五层架构”）：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm build
+> pnpm build:binary
+> pnpm nano-pi:init
+> ./packages/nano-pi-coding-agent/dist/nano-pi
+> ```
+
+<LessonSolution slug="9.7-build-and-packaging" tag="9.7-solution" />
