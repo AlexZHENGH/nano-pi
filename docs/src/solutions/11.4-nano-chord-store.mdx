@@ -1,0 +1,15 @@
+## 解答思路
+
+1. **`loadPersistedDocument()` 与 `persistDocumentCommit()`（base + deltas + 检查点）**：
+   - 恢复时按 `doc_key` 查 `chord_doc_base` 与按 `id ASC` 排序的 `chord_doc_deltas`，以 base（无 base 时回退到 `initial()`）为起点依次 `applyImmutable(current, ops)` 重放；
+   - 提交时计算 `nextDeltas = deltasSinceBase + 1`，若 `checkpointWhen` 返回 `true`，用 `INSERT OR REPLACE INTO chord_doc_base` 覆盖全量快照并清空该 `doc_key` 的增量日志（计数归零），否则向 `chord_doc_deltas` 追加一条差分记录。
+2. **`compileWhereClause()` 与 `executeTablePage()`（参数化 SQL + Keyset 游标分页）**：
+   - `eq` 编译为 `"col" = ?`，`prefix` 转义 `\`、`%`、`_` 后追加 `%` 编译为 `"col" LIKE ? ESCAPE '\'`；
+   - `executeTablePage()` 先拼出“主排序列 + 主键平局键”的确定性排序列表，若携带 `after` 则 Base64URL 解码出上一页末行排序元组并展开为字典序比较条件，再用 `LIMIT limit + 1` 判断是否还有下一页，把第 `limit` 行的排序元组编码为不透明 `next` 返回。
+3. **`executeTableWriteOp()` 与 `runSqliteTransaction()`（文档与表同事务落盘）**：
+   - `put` 补齐列默认值后执行 `INSERT OR REPLACE`；`update` 与 `updateWhere` 通过 `buildSetClause()` 将普通赋值与 `add()` 原子累加（`"col" = "col" + ?`）统一编译为 `UPDATE`；
+   - `runSqliteTransaction()` 用 `BEGIN IMMEDIATE` / `COMMIT` 包裹整批同步表写入与文档持久化，抛错时立刻 `ROLLBACK` 并向上透传错误。
+
+## 关键实现
+
+在 `packages/nano-chord/src/store.ts` 中完成上述 6 个持久化与查询函数（通过上方“解答代码”按钮可查看 `11.4-learn..11.4-solution` 的完整逐行差异）。

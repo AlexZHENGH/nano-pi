@@ -88,18 +88,35 @@ export type LoadedPersistedDoc<T extends JsonValue> = {
  *    返回 `{ value, deltasSinceBase: deltaRows.length, exists: true }`。
  */
 export function loadPersistedDocument<T extends JsonValue>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	db: SqliteDatabase,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	docKey: string,
 	initial: () => T,
 ): LoadedPersistedDoc<T> {
-	// TODO: 从 chord_doc_base 与 chord_doc_deltas 读取快照和增量日志，并用 applyImmutable() 重放恢复。
-	void applyImmutable;
+	const baseRow = db.prepare("SELECT value_json FROM chord_doc_base WHERE doc_key = ?").get(docKey);
+	const deltaRows = db
+		.prepare("SELECT ops_json FROM chord_doc_deltas WHERE doc_key = ? ORDER BY id ASC")
+		.all(docKey);
+
+	if (!baseRow && deltaRows.length === 0) {
+		return {
+			value: structuredClone(initial()),
+			deltasSinceBase: 0,
+			exists: false,
+		};
+	}
+
+	let current: T = baseRow
+		? (JSON.parse(String(baseRow.value_json)) as T)
+		: structuredClone(initial());
+	for (const row of deltaRows) {
+		const ops = JSON.parse(String(row.ops_json)) as Op[];
+		current = applyImmutable(current, ops);
+	}
+
 	return {
-		value: structuredClone(initial()),
-		deltasSinceBase: 0,
-		exists: false,
+		value: current,
+		deltasSinceBase: deltaRows.length,
+		exists: true,
 	};
 }
 
@@ -114,9 +131,7 @@ export function loadPersistedDocument<T extends JsonValue>(
  *    - 否则：向 `chord_doc_deltas` 插入一条 `(doc_key, ops_json)` 增量记录，返回 `nextDeltas`。
  */
 export function persistDocumentCommit<T extends JsonValue>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	db: SqliteDatabase,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	params: {
 		readonly docKey: string;
 		readonly version: number;
@@ -126,8 +141,25 @@ export function persistDocumentCommit<T extends JsonValue>(
 		readonly checkpointWhen?: StoreCheckpointPredicate<T>;
 	},
 ): number {
-	// TODO: 根据 checkpointWhen 决定执行全量快照压缩还是追加增量日志。
-	throw new Error("尚未实现 persistDocumentCommit()");
+	if (params.ops.length === 0) return params.deltasSinceBase;
+
+	const nextDeltas = params.deltasSinceBase + 1;
+	const shouldCheckpoint =
+		params.checkpointWhen?.(params.value, params.ops, { deltasSinceBase: nextDeltas }) ?? false;
+
+	if (shouldCheckpoint) {
+		db.prepare(
+			"INSERT OR REPLACE INTO chord_doc_base (doc_key, version, value_json) VALUES (?, ?, ?)",
+		).run(params.docKey, params.version, JSON.stringify(params.value));
+		db.prepare("DELETE FROM chord_doc_deltas WHERE doc_key = ?").run(params.docKey);
+		return 0;
+	}
+
+	db.prepare("INSERT INTO chord_doc_deltas (doc_key, ops_json) VALUES (?, ?)").run(
+		params.docKey,
+		JSON.stringify(params.ops),
+	);
+	return nextDeltas;
 }
 
 // ============================================================================
@@ -429,12 +461,27 @@ export function ensureTableSchema(db: SqliteDatabase, def: TableDef): void {
  * 3. `prefix` 对 `%`、`_`、`\` 转义后追加 `%`，编译为 `"col" LIKE ? ESCAPE '\'`；
  * 4. 多条条件用 ` AND ` 连接并返回 `{ sql: " WHERE ...", params }`。
  */
-export function compileWhereClause(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	predicates: readonly Predicate[],
-): { readonly sql: string; readonly params: SqliteValue[] } {
-	// TODO: 将 eq / prefix 过滤条件编译为安全的参数化 WHERE 子句。
-	throw new Error("尚未实现 compileWhereClause()");
+export function compileWhereClause(predicates: readonly Predicate[]): {
+	readonly sql: string;
+	readonly params: SqliteValue[];
+} {
+	if (predicates.length === 0) return { sql: "", params: [] };
+
+	const clauses: string[] = [];
+	const params: SqliteValue[] = [];
+	for (const predicate of predicates) {
+		const colIdent = assertSafeIdent(predicate.col);
+		if (predicate.kind === "eq") {
+			clauses.push(`${colIdent} = ?`);
+			params.push(toSqlValue(predicate.value));
+		} else {
+			const escaped = predicate.value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+			clauses.push(`${colIdent} LIKE ? ESCAPE '\\'`);
+			params.push(`${escaped}%`);
+		}
+	}
+
+	return { sql: ` WHERE ${clauses.join(" AND ")}`, params };
 }
 
 /**
@@ -447,20 +494,78 @@ export function compileWhereClause(
  * 3. 使用 `LIMIT limit + 1` 查询：若返回行数大于 `limit`，截断前 `limit` 行并把第 `limit` 行的排序元组编码为 Base64URL 字符串作为 `next`。
  */
 export function executeTablePage<C extends TableColumns, K extends readonly (keyof C & string)[]>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	db: SqliteDatabase,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	def: TableDef<C, K>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	q: TableQuery<C>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	limit: number,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	after?: string,
 ): PageResult<TableRow<C>> {
-	// TODO: 编译 WHERE + Keyset 游标比较 + ORDER BY + LIMIT + 1，并返回当前页与不透明 next 游标。
-	void assertSafeIdent;
-	throw new Error("尚未实现 executeTablePage()");
+	// 构造确定性全序排序列：主排序列在前，其余主键列作为平局排序键自动追加。
+	const dir = q.order?.dir ?? "asc";
+	const orderCols: Array<{ readonly col: string; readonly dir: "asc" | "desc" }> = [];
+	if (q.order) {
+		orderCols.push({ col: q.order.col, dir });
+	}
+	for (const pk of def.key) {
+		if (!orderCols.some((o) => o.col === pk)) {
+			orderCols.push({ col: pk, dir });
+		}
+	}
+
+	const where = compileWhereClause(q.predicates);
+	const conditions: string[] = where.sql ? [where.sql.slice(" WHERE ".length)] : [];
+	const params: SqliteValue[] = [...where.params];
+
+	// 若携带不透明游标 `after`，解码出上一页末行排序元组并构造字典序 Keyset 比较条件。
+	if (after !== undefined) {
+		let parsed: { v?: unknown };
+		try {
+			parsed = JSON.parse(Buffer.from(after, "base64url").toString("utf8")) as { v?: unknown };
+		} catch {
+			throw new ChordError("invalid", "无效的分页游标");
+		}
+		if (!Array.isArray(parsed.v) || parsed.v.length !== orderCols.length) {
+			throw new ChordError("invalid", "分页游标与当前查询排序列不匹配");
+		}
+		const cursorValues = parsed.v as SqliteValue[];
+		const branches: string[] = [];
+		for (let i = 0; i < orderCols.length; i++) {
+			const terms: string[] = [];
+			for (let j = 0; j < i; j++) {
+				terms.push(`${assertSafeIdent(orderCols[j].col)} = ?`);
+				params.push(cursorValues[j]);
+			}
+			const cmp = orderCols[i].dir === "desc" ? "<" : ">";
+			terms.push(`${assertSafeIdent(orderCols[i].col)} ${cmp} ?`);
+			params.push(cursorValues[i]);
+			branches.push(`(${terms.join(" AND ")})`);
+		}
+		conditions.push(`(${branches.join(" OR ")})`);
+	}
+
+	const tableIdent = assertSafeIdent(def.name);
+	const whereSql = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
+	const orderSql = orderCols
+		.map((o) => `${assertSafeIdent(o.col)} ${o.dir.toUpperCase()}`)
+		.join(", ");
+
+	// 多取 1 行用于精确判断是否存在下一页，避免额外执行 COUNT(*)。
+	const rows = db
+		.prepare(`SELECT * FROM ${tableIdent}${whereSql} ORDER BY ${orderSql} LIMIT ?`)
+		.all(...params, limit + 1);
+
+	const hasMore = rows.length > limit;
+	const pageRows = hasMore ? rows.slice(0, limit) : rows;
+	const items = pageRows.map((row) => fromSqlRow(row, def as unknown as TableDef<C>));
+
+	if (hasMore && pageRows.length > 0) {
+		const lastRow = pageRows[pageRows.length - 1];
+		const cursorValues = orderCols.map((o) => toSqlValue(lastRow[o.col]));
+		const next = Buffer.from(JSON.stringify({ v: cursorValues }), "utf8").toString("base64url");
+		return { items, next };
+	}
+
+	return { items };
 }
 
 /**
@@ -472,28 +577,76 @@ export function executeTablePage<C extends TableColumns, K extends readonly (key
  *    按主键列构造 `WHERE` 子句并执行 `UPDATE`；
  * 3. `updateWhere`：同样生成 `SET` 子句，结合 `compileWhereClause([op.predicate])` 执行批量 `UPDATE`。
  */
-export function executeTableWriteOp(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	db: SqliteDatabase,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	op: TableWriteOp,
-): void {
-	// TODO: 实现 put / update / updateWhere 三类表写入 SQL。
-	throw new Error("尚未实现 executeTableWriteOp()");
+/** 将补丁对象编译为 `SET` 子句与参数列表，支持 `add()` 原子累加表达式。 */
+function buildSetClause(patch: Record<string, unknown>): {
+	readonly sql: string;
+	readonly params: SqliteValue[];
+} {
+	const sets: string[] = [];
+	const params: SqliteValue[] = [];
+	for (const [col, val] of Object.entries(patch)) {
+		const colIdent = assertSafeIdent(col);
+		if (val !== null && typeof val === "object" && "kind" in val && val.kind === "add") {
+			const addExpr = val as AddExpr;
+			sets.push(`${colIdent} = ${assertSafeIdent(addExpr.col)} + ?`);
+			params.push(addExpr.delta);
+		} else {
+			sets.push(`${colIdent} = ?`);
+			params.push(toSqlValue(val));
+		}
+	}
+	return { sql: sets.join(", "), params };
+}
+
+export function executeTableWriteOp(db: SqliteDatabase, op: TableWriteOp): void {
+	const tableIdent = assertSafeIdent(op.def.name);
+
+	if (op.kind === "put") {
+		const filled = applyColumnDefaults(op.row, op.def);
+		const colNames = Object.keys(op.def.columns);
+		const colIdents = colNames.map((c) => assertSafeIdent(c)).join(", ");
+		const placeholders = colNames.map(() => "?").join(", ");
+		const values = colNames.map((c) => toSqlValue(filled[c]));
+		db.prepare(`INSERT OR REPLACE INTO ${tableIdent} (${colIdents}) VALUES (${placeholders})`).run(
+			...values,
+		);
+		return;
+	}
+
+	const setClause = buildSetClause(op.patch);
+	if (!setClause.sql) return;
+
+	if (op.kind === "update") {
+		const pkClauses = op.def.key.map((k) => `${assertSafeIdent(k)} = ?`).join(" AND ");
+		const pkParams = op.def.key.map((k) => toSqlValue(op.key[k]));
+		db.prepare(`UPDATE ${tableIdent} SET ${setClause.sql} WHERE ${pkClauses}`).run(
+			...setClause.params,
+			...pkParams,
+		);
+		return;
+	}
+
+	const where = compileWhereClause([op.predicate]);
+	db.prepare(`UPDATE ${tableIdent} SET ${setClause.sql}${where.sql}`).run(
+		...setClause.params,
+		...where.params,
+	);
 }
 
 /**
  * 在单个 SQLite `BEGIN IMMEDIATE ... COMMIT` 事务中同步执行 `work()`；
  * 若 `work()` 抛出任何异常，自动执行 `ROLLBACK` 并向上透传原错误。
  */
-export function runSqliteTransaction<R>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	db: SqliteDatabase,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	work: () => R,
-): R {
-	// TODO: 使用 BEGIN IMMEDIATE / COMMIT / ROLLBACK 包裹同步写入，确保文档与表共同原子落盘。
-	throw new Error("尚未实现 runSqliteTransaction()");
+export function runSqliteTransaction<R>(db: SqliteDatabase, work: () => R): R {
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		const result = work();
+		db.exec("COMMIT");
+		return result;
+	} catch (error) {
+		db.exec("ROLLBACK");
+		throw error;
+	}
 }
 
 /** 创建表运行时句柄：初始化物理表与索引，并提供 `get`、`page` 与 `count` 查询方法。 */
