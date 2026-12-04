@@ -1,0 +1,96 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "11.2 实现 JSON 差分追踪引擎"
+description: "在 nano-chord/delta 中实现覆盖 r/s/d/a/p 五种操作的 diffValues() 最小差分算法、结构共享的 applyImmutable() 重放引擎以及原型污染防护。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在 `10.2` 和 `10.3` 中我们看到，无论是 `watch()` 推给订阅者的增量帧，还是持久化文档写进 SQLite 的增量链，底层流通的都是同一套紧凑的 JSON 差分元组 `Op[]`。本节在 `packages/nano-chord/src/delta.ts` 中实现独立的 `nano-chord/delta` 子模块，为下一节的事务文档、派生与监听打好算法底座。
+
+## 为什么需要独立的 `delta` 引擎？
+
+如果每次文档提交都把整份 JSON 全量序列化发给前端或写进 SQLite，当一篇长对话或模型流式输出增长到几万字时，哪怕只追加了一个词，也会产生巨大的网络与磁盘放大。
+
+`nano-chord/delta` 通过两步解决这个问题：
+
+1. **`diffValues(prev, next, path)`**：比较两份 JSON 值，只产出 5 种最小原子操作：
+   - `["r", value]`：整体替换根节点
+   - `["s", path, value]`：在非空路径设置新值
+   - `["d", path]`：删除对象属性
+   - `["a", path, suffix]`：向已有字符串末尾追加后缀（流式文本只传新增字符，不重传全文）
+   - `["p", path, index, deleteCount, items]`：通过公共前后缀计算数组最小 `splice`
+2. **`applyImmutable(target, ops)`**：按 `ops` 生成下一版不可变修订，同时只浅拷贝变更路径上的父容器——所有未触及的兄弟子树继续共享原对象引用（`===`），让后续的 `mapShared()` 和 UI 对比可以直接用引用相等跳过未变部分。
+
+```mermaid
+flowchart TD
+    Base["base（旧修订）"] --> Draft["beginChange() 克隆草稿"]
+    Draft --> Mutate["修改 change.state"]
+    Mutate --> Diff["diffValues(base, draft)"]
+    Diff --> Ops["最小 Op[]（r / s / d / a / p）"]
+    Ops --> Apply["applyImmutable(base, ops)"]
+    Apply --> Next["next（结构共享新修订）"]
+    Next --> Adopt["tracker.adopt(prepared)"]
+```
+
+## 原型污染防护与结构共享
+
+因为 `Op[]` 未来会跨越进程或网络边界到达消费端，`applyImmutable()` 绝不能把路径里的字符串盲目当作对象键执行 `parent[key] = value`——例如 `["s", ["__proto__", "isAdmin"], true]` 会直接污染整个进程的 `Object.prototype`。
+
+`delta.ts` 中已经预写好了 `assertSafePath(path)`，会拦截 `__proto__`、`constructor` 与 `prototype`。在实现 `applyImmutable()` 时，每处理一条带路径的 `Op`，都必须先调用 `assertSafePath(op[1])`。
+
+实现结构共享时，可以写一个通用的路径更新辅助函数 `updateAtPath(root, path, updater)`：
+
+```ts
+export function updateAtPath(
+	root: JsonValue | undefined,
+	path: Path,
+	updater: (current: JsonValue | undefined) => JsonValue,
+): JsonValue {
+	if (path.length === 0) return updater(root);
+	const [head, ...rest] = path;
+	if (Array.isArray(root)) {
+		const copy = root.slice();
+		copy[head as number] = updateAtPath(root[head as number], rest, updater);
+		return copy;
+	}
+	const objCopy: Record<string, JsonValue> =
+		root !== undefined && isPlainObject(root) ? { ...root } : {};
+	objCopy[String(head)] = updateAtPath(objCopy[String(head)], rest, updater);
+	return objCopy;
+}
+```
+
+每次只浅拷贝路径经过的那一层对象或数组，未经过的兄弟分支直接保留原引用，既保证旧修订完全不被修改，又自然实现结构共享。
+
+> [!PRACTICE]
+>
+> 切到本课起始分支并安装依赖：
+>
+> ```sh
+> git switch -c solve/11.2 11.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 打开 `packages/nano-chord/src/delta.ts`，补全两处 `TODO`（补齐后删除临时的 `biome-ignore` 注释）：
+>
+> 1. **`diffValues(prev, next, path = [])`**：
+>    - `Object.is(prev, next)` 返回 `[]`；
+>    - 同为字符串且 `path.length > 0` 且 `next.startsWith(prev)` 时返回 `[["a", path as NonEmptyPath, next.slice(prev.length)]]`；
+>    - 同为数组时计算最长公共前缀 `start` 与最长公共后缀 `suffixLen`，对中间差异段返回单条 `["p", path, start, deleteCount, inserted]`（完全相同则返回 `[]`）；
+>    - 同为普通对象时，对已删除键产出 `["d", [...path, key]]`，对新增键产出 `["s", [...path, key], structuredClone(next[key])]`，对共有键递归调用 `diffValues`；
+>    - 其余情况按 `path.length === 0` 产出 `["r", ...]` 或 `["s", ...]`.
+> 2. **`applyImmutable(target, ops)`**：逐条处理 `ops`，先对带路径的操作调用 `assertSafePath()`，再用结构共享方式实现 `r`、`s`、`d`、`a`、`p` 五种操作，绝不原地修改 `target`。
+>
+> 然后打开 `examples/hello-nano-chord/delta/delta.test.ts`，将两条 `it.skip` 改为 `it`，运行以下命令验证：
+>
+> ```sh
+> pnpm dev
+> pnpm test:run
+> pnpm check
+> pnpm build
+> ```
+>
+> 期望现象：`pnpm dev` 打印出包含 `a`、`s`、`p`、`d` 四种最小 `Op` 的差分数组以及 `sharedUnchangedRef: true`；全部测试、检查与子包构建通过。
+
+<LessonSolution slug="11.2-nano-chord-delta" tag="11.2-solution" />

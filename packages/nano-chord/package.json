@@ -8,7 +8,8 @@
 	],
 	"exports": {
 		".": "./src/index.ts",
-		"./context": "./src/context.ts"
+		"./context": "./src/context.ts",
+		"./delta": "./src/delta.ts"
 	},
 	"publishConfig": {
 		"exports": {
@@ -19,6 +20,10 @@
 			"./context": {
 				"types": "./dist/context.d.ts",
 				"import": "./dist/context.js"
+			},
+			"./delta": {
+				"types": "./dist/delta.d.ts",
+				"import": "./dist/delta.js"
 			}
 		}
 	},
