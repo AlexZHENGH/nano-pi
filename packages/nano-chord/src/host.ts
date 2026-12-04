@@ -101,9 +101,7 @@ export function defineFacet(setup: (registrar: FacetRegistrar) => void): Facet {
  * `createHost()` 不会启动子进程或网络监听，仅在当前 JavaScript 进程内存中管理对象生命周期。
  */
 export function createHost(_options: HostOptions = {}): Host {
-	// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 	const registrations = new Map<string, Registration>();
-	// biome-ignore lint/correctness/noUnusedVariables: 完成 TODO 后删除这一行
 	const instances = new Map<string, ManagedInstance>();
 	let closed = false;
 
@@ -119,21 +117,54 @@ export function createHost(_options: HostOptions = {}): Host {
 	 */
 	function acquireInstance(
 		contract: LocalContract,
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 		params: Record<string, unknown>,
 	): ManagedInstance {
 		// 1. 从 `registrations` 查找已注册的工厂（未找到则抛出 `ChordError("not_found", ...)`）；
+		const registration = registrations.get(contract.name);
+		if (!registration) {
+			throw new ChordError("not_found", `未注册合约：${contract.name}`);
+		}
+
 		// 2. 用 `registration.paramsValidator.parse(params)` 校验寻址参数（失败抛出 `ChordError("invalid", ..., "schema")`）；
+		const parsedParams = registration.paramsValidator.parse(params);
+		if (!parsedParams.ok) {
+			throw new ChordError(
+				"invalid",
+				`合约 ${contract.name} 参数不合法：${parsedParams.errors.map((e) => e.message).join("; ")}`,
+				"schema",
+			);
+		}
+
 		// 3. 用 `buildInstanceKey(contract, params)` 在 `instances` 中查找：
 		//    - 若已存在且未结束，递增 `refCount` 后直接返回；
 		//    - 若不存在，调用 `registration.factory(params, {})` 创建实现对象，
 		//      为合约中每个带 `args` Schema 的方法预编译 `compile(member.args)` 校验器，
 		//      以 `refCount: 1` 存入 `instances` 并返回。
-		// TODO: 实现按 params 寻址的实例激活与同参复用。
-		void buildInstanceKey;
-		void compile;
-		void isMethodDef;
-		throw new ChordError("not_found", `尚未实现实例激活：${contract.name}`);
+		const key = buildInstanceKey(contract, params);
+		const existing = instances.get(key);
+		if (existing && !existing.ended) {
+			existing.refCount += 1;
+			return existing;
+		}
+
+		const impl = registration.factory(params, {});
+		const methodValidators = new Map<string, Validator<unknown>>();
+		for (const [memberName, memberDef] of Object.entries(contract.members)) {
+			if (isMethodDef(memberDef) && memberDef.args !== undefined) {
+				methodValidators.set(memberName, compile(memberDef.args));
+			}
+		}
+
+		const created: ManagedInstance = {
+			key,
+			contract,
+			impl,
+			methodValidators,
+			refCount: 1,
+			ended: false,
+		};
+		instances.set(key, created);
+		return created;
 	}
 
 	/**
@@ -142,12 +173,60 @@ export function createHost(_options: HostOptions = {}): Host {
 	 * - 调用方法前先检查释放状态，再按 `methodValidators` 校验入参（不合法抛出 `ChordError("invalid")`）；
 	 * - `release()` 幂等执行：仅首次调用递减 `instance.refCount`，计数归零时标记 `ended = true` 并从 `instances` 删除。
 	 */
-	function createLiveReference<C extends LocalContract>(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		instance: ManagedInstance,
-	): Reference<C> {
-		// TODO: 实现活引用状态/方法代理、Schema 边界校验与幂等 release() 回收。
-		throw new ChordError("not_found", "尚未实现活引用封装");
+	function createLiveReference<C extends LocalContract>(instance: ManagedInstance): Reference<C> {
+		let released = false;
+
+		function assertAlive(): void {
+			if (released || instance.ended) {
+				throw new ChordError("released", `活引用已释放，无法继续访问 ${instance.contract.name}`);
+			}
+		}
+
+		const ref: Record<string, unknown> = {
+			release(): void {
+				if (released) return;
+				released = true;
+				if (instance.ended) return;
+				instance.refCount -= 1;
+				if (instance.refCount <= 0) {
+					instance.ended = true;
+					instances.delete(instance.key);
+				}
+			},
+		};
+
+		for (const [memberName, memberDef] of Object.entries(instance.contract.members)) {
+			if (isMethodDef(memberDef)) {
+				const rawFn = instance.impl[memberName] as (...fnArgs: unknown[]) => Promise<unknown>;
+				const validator = instance.methodValidators.get(memberName);
+				ref[memberName] = async (...callArgs: unknown[]) => {
+					assertAlive();
+					if (validator) {
+						const parsed = validator.parse(callArgs[0]);
+						if (!parsed.ok) {
+							throw new ChordError(
+								"invalid",
+								`方法 ${instance.contract.name}.${memberName} 入参不合法：${parsed.errors.map((e) => e.message).join("; ")}`,
+								"schema",
+							);
+						}
+					}
+					return rawFn(...callArgs);
+				};
+			} else {
+				const watchable = instance.impl[memberName] as {
+					readonly value: unknown;
+				};
+				ref[memberName] = {
+					get value(): unknown {
+						assertAlive();
+						return watchable.value;
+					},
+				};
+			}
+		}
+
+		return ref as Reference<C>;
 	}
 
 	return {
@@ -155,11 +234,29 @@ export function createHost(_options: HostOptions = {}): Host {
 			assertOpen();
 			// 1. 构造 `registrar`（其 `serve(contract, factory)` 将合约、编译好的 `compile(obj(contract.params))`
 			//    参数校验器与工厂存入 `registrations`），依次调用每个 `entry.facet.setup(registrar)`；
+			const registrar: FacetRegistrar = {
+				serve(contract, factory) {
+					registrations.set(contract.name, {
+						contract,
+						paramsValidator: compile(obj(contract.params)),
+						factory: factory as unknown as (
+							params: Record<string, unknown>,
+							self: SelfContext,
+						) => Record<string, unknown>,
+					});
+				},
+			};
+			for (const entry of entries) {
+				entry.facet.setup(registrar);
+			}
+
 			// 2. 遍历 `registrations`，对所有 `Object.keys(reg.contract.params).length === 0` 的空参数合约，
 			//    立即调用 `acquireInstance(reg.contract, {})` 激活宿主级单例（并保留 1 个宿主级引用直到 `close()`）。
-			// TODO: 实现切面注册与空参数合约的立即激活。
-			void entries;
-			void obj;
+			for (const registration of registrations.values()) {
+				if (Object.keys(registration.contract.params).length === 0) {
+					acquireInstance(registration.contract, {});
+				}
+			}
 		},
 
 		async get<C extends LocalContract>(
@@ -175,8 +272,12 @@ export function createHost(_options: HostOptions = {}): Host {
 		async close(_ctx) {
 			if (closed) return;
 			// 标记宿主已关闭，将所有存活实例标记 `ended = true` 并清空 `instances`。
-			// TODO: 实现宿主关闭与全部存活实例的清理。
 			closed = true;
+			for (const instance of instances.values()) {
+				instance.ended = true;
+				instance.refCount = 0;
+			}
+			instances.clear();
 		},
 	};
 }

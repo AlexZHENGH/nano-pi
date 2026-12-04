@@ -26,7 +26,7 @@ describe("nano-chord 合约、上下文与宿主生命周期", () => {
 		expect(Greeter.name).toBe("example.greeter");
 	});
 
-	it.skip("对照验收：Clock 立即激活，Greeter 按需激活、同参复用、异参隔离并拦截 invalid 入参", async () => {
+	it("对照验收：Clock 立即激活，Greeter 按需激活、同参复用、异参隔离并拦截 invalid 入参", async () => {
 		const result = await runObjectsDemo();
 
 		expect(result.events).toEqual([
@@ -73,7 +73,7 @@ describe("nano-chord 合约、上下文与宿主生命周期", () => {
 		}
 	});
 
-	it.skip("对照验收：Profile 幂等 release() 归零回收，释放后访问抛 released，再次获取重新激活", async () => {
+	it("对照验收：Profile 幂等 release() 归零回收，释放后访问抛 released，再次获取重新激活", async () => {
 		const events: string[] = [];
 		const host = createHost();
 
