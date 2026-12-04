@@ -14,7 +14,7 @@ describe("nano-pi-telemetry Span、上下文传播与树形渲染", () => {
 		expect(memory.getMetrics()[0].value).toBe(3);
 	});
 
-	it.skip("对照验收：复刻 12.1 回合追踪，支持父子 Span、事件、错误标记、跨边界传播与 renderTrace()", async () => {
+	it("对照验收：复刻 12.1 回合追踪，支持父子 Span、事件、错误标记、跨边界传播与 renderTrace()", async () => {
 		const result = await runTurnTraceDemo();
 
 		expect(result.traceId).toBeTruthy();
@@ -33,7 +33,7 @@ describe("nano-pi-telemetry Span、上下文传播与树形渲染", () => {
 		expect(result.rendered).toContain("    worker.exec");
 	});
 
-	it.skip("对照验收：inject/extract 延续同一 Trace，addLink() 建立跨 Trace 因果关联与控制字符转义", async () => {
+	it("对照验收：inject/extract 延续同一 Trace，addLink() 建立跨 Trace 因果关联与控制字符转义", async () => {
 		const result = await runLinkedBatchDemo();
 
 		expect(result.traceCount).toBe(2);

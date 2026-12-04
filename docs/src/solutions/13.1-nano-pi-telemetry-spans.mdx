@@ -1,0 +1,16 @@
+## 解答思路
+
+1. **`InMemoryTelemetryContext.runSpan()`（Span 生命周期与异常捕获）**：
+   - 无 `parent` 时分配新 `traceId`，有 `parent` 时复用 `parent.traceId` 并记录 `parentId`；
+   - 在 `this.identities`（`WeakMap`）中绑定当前 `TelemetrySpan` 与其 `SpanIdentity`，在回调内支持 `addEvent`（记录相对 `startedMs` 的微秒偏移）、`setAttributes`、`setStatus` 与 `addLink`；
+   - 回调抛错且未显式调用 `setStatus()` 时自动标记 `{ status: "error", error: { name, message } }` 并重新抛出原异常，`finally` 中冻结 `endedMs` 并写回快照。
+2. **`inject()` / `extract()` 与 `getTrace()` / `findTraces()`**：
+   - `inject()` 从 `WeakMap` 查出身份并编码为纯字符串三键载体；`extract()` 校验字段合法后返回绑定该身份的轻量 `TelemetryContext`（不合法时回退到根记录器 `this`）；
+   - `findTraces()` 按 `traceId` 分组、按 `name`/`errors`/`attributes`/时间区间过滤，按最早 Span 倒序排列并用 Base64URL 游标分页。
+3. **`renderTrace()`（时间线森林与安全转义）**：
+   - 先用正则将 C0/C1 控制字符转义为 `\uXXXX`，再按 `startedMs` 升序构建父子映射，缺失父节点的 Span 视为根；
+   - 使用显式栈按深度输出缩进 Span 行、微秒耗时、`error` 尾缀、`· event (+Xms)` 与 `→ link trace ... span ...`。
+
+## 关键实现
+
+在 `packages/nano-pi-telemetry/src/memory.ts` 中完成 `InMemoryTelemetryContext` 核心方法，在 `packages/nano-pi-telemetry/src/render.ts` 中完成 `renderTrace()`（通过上方“解答代码”按钮可查看 `13.1-learn..13.1-solution` 的完整逐行差异）。

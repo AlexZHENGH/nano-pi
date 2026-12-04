@@ -4,7 +4,6 @@ import type {
 	InstrumentOptions,
 	MetricQuery,
 	SpanAttributes,
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 	SpanLink,
 	SpanOptions,
 	SpanStatus,
@@ -149,24 +148,156 @@ export class InMemoryTelemetryContext
 	 *    - 在 `finally` 中冻结 `endedMs = Math.max(startedMs, telemetryNow())`，向 `storedSpans` 与 `recordedSpans` 写入快照。
 	 */
 	private async runSpan<T>(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 		parent: SpanIdentity | undefined,
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 		options: SpanOptions,
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 		callback: (span: TelemetrySpan) => T | Promise<T>,
 	): Promise<T> {
-		// TODO: 实现 Span 生命周期、父子挂接、事件微秒偏移、跨 Trace 链接与异常自动标 error。
-		void this.scopeId;
-		void this.nextTraceSeq;
-		void this.nextSpanSeq;
-		void this.nextEndSeq;
-		void this.identities;
-		void this.storedSpans;
-		void this.recordedSpans;
-		void cleanAttributes;
-		void identityToCarrier;
-		throw new Error("尚未实现 InMemoryTelemetryContext.runSpan()");
+		const traceId = parent ? parent.traceId : `${this.scopeId}:${++this.nextTraceSeq}`;
+		const localId = ++this.nextSpanSeq;
+		const spanId = String(localId);
+		const identity: SpanIdentity = {
+			traceId,
+			spanId,
+			scopeId: this.scopeId,
+			localId,
+		};
+		const startedMs = telemetryNow();
+		const attributes = cleanAttributes(options.attributes);
+		const storedEvents: Array<{
+			readonly name: string;
+			readonly timeMs: number;
+			readonly attributes: SpanAttributes;
+		}> = [];
+		const recordedEvents: RecordedTelemetryEvent[] = [];
+		const storedLinks: Array<{
+			readonly traceId: string;
+			readonly spanId: string;
+			readonly attributes?: SpanAttributes;
+		}> = [];
+		const recordedLinks: RecordedTelemetryLink[] = [];
+		let status: SpanStatus = { status: "ok" };
+		let statusExplicit = false;
+		let settled = false;
+
+		const appendLink = (link: SpanLink): void => {
+			if (settled) return;
+			const carrier = this.inject(link.context);
+			if (!carrier) return;
+			const linkAttrs = cleanAttributes(link.attributes);
+			storedLinks.push({
+				traceId: carrier[CARRIER_TRACE],
+				spanId: carrier[CARRIER_SPAN],
+				...(Object.keys(linkAttrs).length > 0 ? { attributes: linkAttrs } : {}),
+			});
+			recordedLinks.push({
+				context: carrier,
+				attributes: linkAttrs,
+			});
+		};
+
+		if (options.links) {
+			for (const link of options.links) appendLink(link);
+		}
+
+		const span: TelemetrySpan = {
+			metrics: this.metrics,
+			propagation: this.propagation,
+			startSpan: (childOptions, childCallback) =>
+				this.runSpan(identity, childOptions, childCallback),
+			addLink: appendLink,
+			addEvent: (name, eventAttrs) => {
+				if (settled) return;
+				const cleaned = cleanAttributes(eventAttrs);
+				const timeMs = Math.max(0, Math.round((telemetryNow() - startedMs) * 1000) / 1000);
+				storedEvents.push({ name, timeMs, attributes: cleaned });
+				recordedEvents.push({ name, attributes: cleaned });
+			},
+			setAttributes: (extraAttrs) => {
+				if (settled) return;
+				Object.assign(attributes, cleanAttributes(extraAttrs));
+			},
+			setStatus: (nextStatus) => {
+				if (settled) return;
+				status = nextStatus;
+				statusExplicit = true;
+			},
+		};
+
+		this.identities.set(span, identity);
+
+		const storedIndex = this.storedSpans.length;
+		const recordedIndex = this.recordedSpans.length;
+		const parentCarrier = parent ? identityToCarrier(parent) : null;
+		const ownCarrier = identityToCarrier(identity);
+		const placeholderStored: StoredSpan = {
+			id: spanId,
+			traceId,
+			...(parent ? { parentId: parent.spanId } : {}),
+			name: options.name,
+			startedMs,
+			endedMs: startedMs,
+			attributes,
+			events: storedEvents,
+			links: storedLinks,
+			status,
+		};
+		this.storedSpans.push(placeholderStored);
+		this.recordedSpans.push({
+			id: localId,
+			parentId: parent && parent.scopeId === this.scopeId ? (parent.localId ?? null) : null,
+			context: ownCarrier,
+			parentContext: parentCarrier,
+			links: recordedLinks,
+			name: options.name,
+			attributes,
+			events: recordedEvents,
+			status,
+			settled: false,
+		});
+
+		try {
+			return await callback(span);
+		} catch (error) {
+			if (!statusExplicit) {
+				status = {
+					status: "error",
+					error:
+						error instanceof Error
+							? { name: error.name, message: error.message }
+							: { name: "Error", message: String(error) },
+				};
+			}
+			throw error;
+		} finally {
+			settled = true;
+			const endedMs = Math.max(startedMs, telemetryNow());
+			const endSequence = ++this.nextEndSeq;
+			this.storedSpans[storedIndex] = {
+				id: spanId,
+				traceId,
+				...(parent ? { parentId: parent.spanId } : {}),
+				name: options.name,
+				startedMs,
+				endedMs,
+				attributes: { ...attributes },
+				events: [...storedEvents],
+				links: [...storedLinks],
+				status,
+			};
+			this.recordedSpans[recordedIndex] = {
+				id: localId,
+				parentId: parent && parent.scopeId === this.scopeId ? (parent.localId ?? null) : null,
+				context: ownCarrier,
+				parentContext: parentCarrier,
+				links: [...recordedLinks],
+				name: options.name,
+				attributes: { ...attributes },
+				events: [...recordedEvents],
+				status,
+				settled: true,
+				endSequence,
+			};
+		}
 	}
 
 	startSpan<T>(
@@ -176,34 +307,33 @@ export class InMemoryTelemetryContext
 		return this.runSpan(undefined, options, callback);
 	}
 
-	/**
-	 * 为已知 Span 或还原的父上下文导出独立的 `TelemetryCarrier`。
-	 *
-	 * 行为要求：从 `this.identities.get(context)` 查找身份；找到时返回 `identityToCarrier(identity)`，否则返回 `undefined`。
-	 */
-	inject(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		context: TelemetryContext,
-	): TelemetryCarrier | undefined {
-		// TODO: 从 WeakMap 提取身份并编码为独立 TelemetryCarrier。
-		throw new Error("尚未实现 InMemoryTelemetryContext.inject()");
+	inject(context: TelemetryContext): TelemetryCarrier | undefined {
+		const identity = this.identities.get(context);
+		return identity ? identityToCarrier(identity) : undefined;
 	}
 
-	/**
-	 * 从载体还原父上下文；载体缺失或缺少合法字符串 `nano-trace` / `nano-span` 时回退到当前根记录器 `this`。
-	 *
-	 * 行为要求：构造一个轻量 `TelemetryContext` 对象，在 `this.identities` 中登记解析出的 `SpanIdentity`，
-	 * 其 `startSpan()` 委托给 `this.runSpan(identity, options, callback)`。
-	 */
-	extract(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		carrier: TelemetryCarrier | undefined,
-	): TelemetryContext {
-		// TODO: 解析载体并返回一个绑定该父身份的 TelemetryContext。
-		void CARRIER_TRACE;
-		void CARRIER_SPAN;
-		void CARRIER_SCOPE;
-		throw new Error("尚未实现 InMemoryTelemetryContext.extract()");
+	extract(carrier: TelemetryCarrier | undefined): TelemetryContext {
+		if (!carrier) return this;
+		const traceId = carrier[CARRIER_TRACE];
+		const spanId = carrier[CARRIER_SPAN];
+		const scopeId = carrier[CARRIER_SCOPE];
+		if (typeof traceId !== "string" || typeof spanId !== "string" || !traceId || !spanId) {
+			return this;
+		}
+		const localId = scopeId === this.scopeId ? Number(spanId) : undefined;
+		const identity: SpanIdentity = {
+			traceId,
+			spanId,
+			scopeId: typeof scopeId === "string" && scopeId ? scopeId : "external",
+			localId: Number.isFinite(localId) ? localId : undefined,
+		};
+		const extracted: TelemetryContext = {
+			metrics: this.metrics,
+			propagation: this.propagation,
+			startSpan: (options, callback) => this.runSpan(identity, options, callback),
+		};
+		this.identities.set(extracted, identity);
+		return extracted;
 	}
 
 	counter(name: string, options?: InstrumentOptions): TelemetryCounter {
@@ -255,31 +385,56 @@ export class InMemoryTelemetryContext
 		};
 	}
 
-	/**
-	 * 按 `traceId` 查询单条 Trace 及其按 `startedMs` 排序的全部 `StoredSpan`；不存在时返回 `undefined`。
-	 */
-	async getTrace(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		traceId: string,
-	): Promise<StoredTrace | undefined> {
-		// TODO: 从 this.storedSpans 按 traceId 聚合与排序。
-		throw new Error("尚未实现 InMemoryTelemetryContext.getTrace()");
+	async getTrace(traceId: string): Promise<StoredTrace | undefined> {
+		const spans = this.storedSpans
+			.filter((span) => span.traceId === traceId)
+			.sort((a, b) => a.startedMs - b.startedMs || a.id.localeCompare(b.id));
+		return spans.length > 0 ? { traceId, spans } : undefined;
 	}
 
-	/**
-	 * 按 `TraceQuery` 过滤并分页返回内存中的 Trace 列表（按最早 Span 倒序排列）。
-	 *
-	 * 行为要求：
-	 * 1. 按 `traceId` 将 `this.storedSpans` 分组为 `StoredTrace`，每条 Trace 内 Span 按 `startedMs` 升序排列；
-	 * 2. 按 `query?.errors`、`query?.name`、`query?.attributes`、`query?.startMin`、`query?.startMax` 过滤；
-	 * 3. 按每条 Trace 最早 Span 的 `startedMs` 降序排列，应用 `limit`（默认 20）与可选 `cursor` 分页返回。
-	 */
 	async findTraces(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 		query?: TraceQuery,
 	): Promise<{ readonly traces: readonly StoredTrace[]; readonly cursor?: string }> {
-		// TODO: 实现内存 Trace 分组、过滤与分页查询。
-		throw new Error("尚未实现 InMemoryTelemetryContext.findTraces()");
+		const grouped = new Map<string, StoredSpan[]>();
+		for (const span of this.storedSpans) {
+			const list = grouped.get(span.traceId);
+			if (list) list.push(span);
+			else grouped.set(span.traceId, [span]);
+		}
+
+		const traces: StoredTrace[] = [];
+		for (const [traceId, spans] of grouped) {
+			spans.sort((a, b) => a.startedMs - b.startedMs || a.id.localeCompare(b.id));
+			const earliest = spans[0];
+
+			if (query?.name !== undefined && earliest.name !== query.name) continue;
+			if (query?.errors === true && !spans.some((s) => s.status.status === "error")) continue;
+			if (query?.startMin !== undefined && earliest.startedMs < query.startMin) continue;
+			if (query?.startMax !== undefined && earliest.startedMs > query.startMax) continue;
+			if (query?.attributes) {
+				const entries = Object.entries(query.attributes);
+				const matched = spans.some((s) => entries.every(([k, v]) => s.attributes[k] === v));
+				if (!matched) continue;
+			}
+			traces.push({ traceId, spans });
+		}
+
+		traces.sort(
+			(a, b) => b.spans[0].startedMs - a.spans[0].startedMs || b.traceId.localeCompare(a.traceId),
+		);
+
+		const offset = query?.cursor
+			? Number(Buffer.from(query.cursor, "base64url").toString("utf8"))
+			: 0;
+		const limit = query?.limit ?? 20;
+		const sliced = traces.slice(offset, offset + limit);
+		const nextOffset = offset + sliced.length;
+		const cursor =
+			nextOffset < traces.length
+				? Buffer.from(String(nextOffset), "utf8").toString("base64url")
+				: undefined;
+
+		return cursor === undefined ? { traces: sliced } : { traces: sliced, cursor };
 	}
 
 	async findMetrics(query: MetricQuery): Promise<readonly StoredMetric[]> {
