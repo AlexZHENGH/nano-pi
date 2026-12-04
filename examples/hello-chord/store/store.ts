@@ -349,30 +349,69 @@ export type AuditRestartExerciseResult = {
  * 创建注册 `AuditJournal` 的练习切面。
  */
 export function createAuditFacet() {
-	return defineFacet(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		(host) => {
-			// 注册 AuditJournal 工厂：
-			// 1. 领取持久化文档 `self.document(AuditSummaryDoc)` 与表 `self.table(AuditEntriesTable)`；
-			// 2. 构建未审查询：筛选 `eq(e.reviewed, false)` 并按 `e.seq` 降序排列；
-			// 3. `append(row, ctx)`：在**同一笔 `self.tx()`** 中执行 `tx.put(entries, row)`
-			//    并将 `(await tx.draft(summary)).total += 1`；
-			// 4. `markReviewed(category, ctx)`：在 `self.tx()` 中调用 `tx.updateWhere()`
-			//    把匹配 `eq(e.category, category)` 的行更新为 `{ reviewed: true }`；
-			// 5. `pendingPage({ after, limit }, ctx)`：调用 `entries.page()` 返回 `{ ids, next }`；
-			// 6. `reviewedCount(_, ctx)`：调用 `entries.count()` 统计 `eq(e.reviewed, true)` 的行数。
-			// TODO: 调用 `host.serve(AuditJournal, ...)` 完成审计日志切面。
-		},
-	);
+	return defineFacet((host) => {
+		// 注册 AuditJournal 工厂：
+		// 1. 领取持久化文档 `self.document(AuditSummaryDoc)` 与表 `self.table(AuditEntriesTable)`；
+		// 2. 构建未审查询：筛选 `eq(e.reviewed, false)` 并按 `e.seq` 降序排列；
+		// 3. `append(row, ctx)`：在**同一笔 `self.tx()`** 中执行 `tx.put(entries, row)`
+		//    并将 `(await tx.draft(summary)).total += 1`；
+		// 4. `markReviewed(category, ctx)`：在 `self.tx()` 中调用 `tx.updateWhere()`
+		//    把匹配 `eq(e.category, category)` 的行更新为 `{ reviewed: true }`；
+		// 5. `pendingPage({ after, limit }, ctx)`：调用 `entries.page()` 返回 `{ ids, next }`；
+		// 6. `reviewedCount(_, ctx)`：调用 `entries.count()` 统计 `eq(e.reviewed, true)` 的行数。
+		host.serve(AuditJournal, (_, self) => {
+			const summary = self.document(AuditSummaryDoc);
+			const entries = self.table(AuditEntriesTable);
+			const pendingQuery = query(AuditEntriesTable)
+				.where((e) => eq(e.reviewed, false))
+				.orderBy((e) => e.seq, "desc");
+
+			return {
+				summary,
+				append: async (row, ctx) => {
+					await self.tx(async (tx) => {
+						tx.put(entries, row);
+						(await tx.draft(summary)).total += 1;
+					}, ctx);
+					return null;
+				},
+				markReviewed: async (category, ctx) => {
+					await self.tx(
+						async (tx) =>
+							tx.updateWhere(entries, (e) => eq(e.category, category), {
+								reviewed: true,
+							}),
+						ctx,
+					);
+					return null;
+				},
+				pendingPage: async ({ after, limit }, ctx) => {
+					const page = await entries.page(
+						pendingQuery,
+						limit,
+						ctx,
+						after === undefined ? {} : { after },
+					);
+					return {
+						ids: page.items.map((row) => row.id),
+						...(page.next === undefined ? {} : { next: page.next }),
+					};
+				},
+				reviewedCount: async (_, ctx) =>
+					entries.count(
+						query(AuditEntriesTable).where((e) => eq(e.reviewed, true)),
+						ctx,
+					),
+			};
+		});
+	});
 }
 
 /**
  * 在给定的 SQLite 文件路径上执行“写入并关闭 → 重建宿主验证恢复”的练习流程。
  */
 export async function runAuditRestartExercise(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	dbPath: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	context: Context = BACKGROUND_CONTEXT,
 ): Promise<AuditRestartExerciseResult> {
 	// 1. 第一轮：用 `dbPath` 打开 SQLite Store 与首个 Host，加载 `createAuditFacet()`，
@@ -380,14 +419,69 @@ export async function runAuditRestartExercise(
 	//    `{ id: "a1", category: "auth", seq: 1 }`、`{ id: "a2", category: "billing", seq: 2 }`、
 	//    `{ id: "a3", category: "auth", seq: 3 }`、`{ id: "a4", category: "billing", seq: 4 }`，
 	//    再调用 `markReviewed("auth")`，最后释放引用并依次关闭 host 与 store；
+	const store1 = await openStore(
+		sqliteBackend(await openNodeSqliteDatabase(dbPath)),
+		context,
+	);
+	const host1 = createHost({
+		store: store1,
+		onError: (error) => {
+			throw error;
+		},
+	});
+	try {
+		await host1.load(
+			[{ name: "@example/audit-journal", facet: createAuditFacet() }],
+			context,
+		);
+		const journal = await host1.get(AuditJournal, {}, context);
+		await journal.append({ id: "a1", category: "auth", seq: 1 }, context);
+		await journal.append({ id: "a2", category: "billing", seq: 2 }, context);
+		await journal.append({ id: "a3", category: "auth", seq: 3 }, context);
+		await journal.append({ id: "a4", category: "billing", seq: 4 }, context);
+		await journal.markReviewed("auth", context);
+		journal.release();
+	} finally {
+		await host1.close(context);
+		await store1.close(context);
+	}
+
 	// 2. 第二轮：用同一个 `dbPath` 打开新的 Store 与 Host，重新加载 `createAuditFacet()`，
 	//    读取 `summary.value.total`，以 `limit: 1` 分两页拉取 `pendingPage`，
 	//    读取 `reviewedCount({})`，释放引用并关闭 host 与 store 后返回结果。
-	// TODO: 补全双阶段重启恢复流程。
-	return {
-		restoredTotal: 0,
-		firstPageIds: [],
-		secondPageIds: [],
-		reviewedCount: 0,
-	};
+	const store2 = await openStore(
+		sqliteBackend(await openNodeSqliteDatabase(dbPath)),
+		context,
+	);
+	const host2 = createHost({
+		store: store2,
+		onError: (error) => {
+			throw error;
+		},
+	});
+	try {
+		await host2.load(
+			[{ name: "@example/audit-journal", facet: createAuditFacet() }],
+			context,
+		);
+		const journal = await host2.get(AuditJournal, {}, context);
+		const restoredTotal = journal.summary.value.total;
+		const page1 = await journal.pendingPage({ limit: 1 }, context);
+		const page2 = await journal.pendingPage(
+			{ limit: 1, after: page1.next },
+			context,
+		);
+		const reviewedCount = await journal.reviewedCount({}, context);
+		journal.release();
+
+		return {
+			restoredTotal,
+			firstPageIds: page1.ids,
+			secondPageIds: page2.ids,
+			reviewedCount,
+		};
+	} finally {
+		await host2.close(context);
+		await store2.close(context);
+	}
 }
