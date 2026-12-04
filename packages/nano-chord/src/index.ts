@@ -10,8 +10,13 @@ export {
 	type StaticObject,
 } from "nano-pi-schema";
 export {
+	type Address,
+	type AdmitDecision,
+	allow,
 	bool,
 	type DefaultedSchema,
+	type HostKindFactory,
+	hostKind,
 	type ImplOf,
 	int,
 	isMethodDef,
@@ -24,7 +29,13 @@ export {
 	num,
 	type ParamsOf,
 	type Reference,
+	type RemoteContract,
+	type RemoteImplOf,
+	type RemoteParamsOf,
+	type RemoteReference,
+	remote,
 	str,
+	type TickDeclaration,
 } from "./contracts.ts";
 export {
 	type CheckpointWhen,
@@ -47,6 +58,16 @@ export {
 	type HostOptions,
 	type Self,
 } from "./host.ts";
+export {
+	defineJob,
+	type JobCtx,
+	type JobDefinition,
+	type JobHandle,
+	type JobHandlers,
+	type Outcome,
+	sleep,
+} from "./jobs.ts";
+export { type Link, type LinkFrame, memoryLinkPair } from "./link.ts";
 export {
 	constant,
 	mapShared,
