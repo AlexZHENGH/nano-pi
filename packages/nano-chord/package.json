@@ -9,7 +9,8 @@
 	"exports": {
 		".": "./src/index.ts",
 		"./context": "./src/context.ts",
-		"./delta": "./src/delta.ts"
+		"./delta": "./src/delta.ts",
+		"./sqlite/node": "./src/sqlite-node.ts"
 	},
 	"publishConfig": {
 		"exports": {
@@ -24,6 +25,10 @@
 			"./delta": {
 				"types": "./dist/delta.d.ts",
 				"import": "./dist/delta.js"
+			},
+			"./sqlite/node": {
+				"types": "./dist/sqlite-node.d.ts",
+				"import": "./dist/sqlite-node.js"
 			}
 		}
 	},
