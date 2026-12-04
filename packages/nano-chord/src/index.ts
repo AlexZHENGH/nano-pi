@@ -25,6 +25,16 @@ export {
 	type ParamsOf,
 	type Reference,
 } from "./contracts.ts";
+export {
+	type CheckpointPredicate,
+	type DocumentDef,
+	defineDocument,
+	type KeyedDocumentDef,
+	type KeyedDocumentHandle,
+	type SingletonDocumentDef,
+	type SingletonDocumentHandle,
+	type TxContext,
+} from "./documents.ts";
 export { ChordError, type ChordErrorCode, isChordError } from "./errors.ts";
 export {
 	createHost,
@@ -36,4 +46,11 @@ export {
 	type HostOptions,
 	type SelfContext,
 } from "./host.ts";
-export { constant, type Watchable } from "./state.ts";
+export {
+	constant,
+	mapShared,
+	type Watchable,
+	type WatchFrame,
+	type WatchHandle,
+	type WatchListener,
+} from "./state.ts";
