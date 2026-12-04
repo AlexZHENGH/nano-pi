@@ -1,0 +1,87 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "11.4 实现 SQLite 持久化存储与结构化表"
+description: "基于 Node 内置 node:sqlite 实现 nano-chord 的持久化文档（base + deltas 与 checkpointWhen）、结构化表、参数化查询、Base64URL Keyset 游标分页以及文档与表同事务原子落盘。"
+---
+import LessonSolution from "../../components/LessonSolution.astro";
+
+到 `11.3` 为止，`nano-chord` 的文档与事务仍然只活在进程内存里——宿主一关闭，所有状态便随之消失。本节我们在 `packages/nano-chord` 中接入 Node 内置的 `node:sqlite`，新增 `nano-chord/sqlite/node` 子导出与 `store.ts` 存储模块，实现与 `10.3` 同款的持久化文档、结构化表与 Keyset 游标分页。
+
+## 架构概览：文档与表共享同一笔 SQLite 事务
+
+在 `nano-chord` 中，持久化文档（JSON 树）与结构化表（关系行）并不是两套割裂的存储，而是在 `self.tx()` 提交阶段被放进同一个 SQLite `BEGIN IMMEDIATE ... COMMIT` 事务里原子落盘：
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 36
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Tx["self.tx() 回调完成"] --> Prepare["计算文档 diffValues 与 applyImmutable"]
+    Prepare --> Begin["SQLite BEGIN IMMEDIATE"]
+    Begin --> Tables["执行表写入 put / update / updateWhere"]
+    Begin --> Docs["持久化文档追加 deltas 或触发 checkpoint"]
+    Tables --> Commit["SQLite COMMIT"]
+    Docs --> Commit
+    Commit --> Memory["提交内存态并广播 watch()"]
+    Begin -. 任意步抛错 .-> Rollback["SQLite ROLLBACK（内存不变）"]
+```
+
+这种设计带来两个直接收益：
+
+1. **文档 + 表跨模型原子性**：例如 `AuditJournal.append()` 同时写入一条表记录并递增摘要文档的 `total`，要么两者一起落盘，要么在抛错时一起回滚。
+2. **避免长事务锁表**：业务回调 `await fn(tx)` 只在内存里修改草稿、暂存表写入指令；真正进入 SQLite `BEGIN IMMEDIATE` 后只执行同步预编译语句，瞬间提交释放写锁。
+
+## 三个核心实现点
+
+### 1. 基础快照 + 增量日志（`base + deltas`）
+
+`openStore()` 会自动创建两张元数据表：
+
+- `chord_doc_base(doc_key, version, value_json)`：保存最近一次全量检查点快照；
+- `chord_doc_deltas(id, doc_key, ops_json)`：按自增 `id` 追加保存每次提交产生的 `Op[]` 差分操作。
+
+每次持久化文档提交时，`persistDocumentCommit()` 计算 `nextDeltas = deltasSinceBase + 1` 并调用 `checkpointWhen(value, ops, { deltasSinceBase: nextDeltas })`：返回 `true` 时覆写 `chord_doc_base` 并清空该 `docKey` 的旧增量；否则只向 `chord_doc_deltas` 追加一条差分记录。宿主重启时，`loadPersistedDocument()` 读取 base 并依次用 `11.2` 的 `applyImmutable()` 重放增量，即可完整恢复最新状态。
+
+### 2. 结构化表、列默认值与参数化 SQL
+
+`10.3` 的表定义支持 `int({ default: 0 })` 与 `bool({ default: false })`。本节我们在 `packages/nano-chord/src/contracts.ts` 中对基础 Schema 构建器做了薄包装（不回改第 3 章已定稿的 `nano-pi-schema`），用 `DefaultedSchema<T>` 在类型层面区分：
+
+- `TableInsertRow<C>`（写入类型）：`opt()` 列与带 `default` 的列均可省略；
+- `TableRow<C>`（读出类型）：带 `default` 的列依然是必填类型。
+
+`defineTable()` 声明的 `columns`、`key`、`indexes` 由 `ensureTableSchema()` 幂等地生成真实 SQLite 物理表与二级索引。查询条件 `eq()` 与 `prefix()` 经 `compileWhereClause()` 统一编译为带 `?` 占位符的参数化 `WHERE` 子句（其中 `prefix` 会对 `%`、`_`、`\` 转义后再拼接 `%`），杜绝 SQL 注入。
+
+### 3. Base64URL Keyset 游标分页（为什么不用 `OFFSET`）
+
+使用 `OFFSET` 翻页时，若在翻页间隙有新行插入或旧行删除，下一页会出现重复或漏行，且越往后翻扫描成本越高。`executeTablePage()` 采用 **Keyset 游标分页**：
+
+1. 排序列列表始终以主排序列开头，再追加未包含的主键列作为确定性平局键（保证排序严格全序）；
+2. 将上一页末行的排序列值元组编码为 Base64URL JSON 字符串作为不透明 `next` 游标；
+3. 携带 `after` 翻页时解码出游标元组，生成字典序比较条件（例如降序 `(at < ? OR (at = ? AND id < ?))`），配合 `LIMIT limit + 1` 判断是否还有下一页。
+
+> [!PRACTICE]
+>
+> 1. 检出练习分支并先运行一次基线测试，确认基础原语通过：
+>    ```bash
+>    git checkout -b practice/11.4 11.4-learn
+>    pnpm test:run examples/hello-nano-chord/store/store.test.ts
+>    ```
+> 2. 打开 `packages/nano-chord/src/store.ts`，依次补全 3 组核心 TODO（并删除对应的临时 `biome-ignore` 与占位语句）：
+>    - `loadPersistedDocument()` 与 `persistDocumentCommit()`：实现快照 + 增量日志的重启重放与 `checkpointWhen` 检查点压缩；
+>    - `compileWhereClause()` 与 `executeTablePage()`：实现 `eq` / `prefix` 参数化编译与 Base64URL Keyset 游标分页；
+>    - `executeTableWriteOp()` 与 `runSqliteTransaction()`：实现 `put` / `update` / `updateWhere` 写入 SQL 以及 `BEGIN IMMEDIATE / COMMIT / ROLLBACK` 原子事务。
+> 3. 将 `examples/hello-nano-chord/store/store.test.ts` 中的 2 条 `it.skip` 改为 `it`，运行演示与验收测试：
+>    ```bash
+>    pnpm dev
+>    pnpm test:run examples/hello-nano-chord/store/store.test.ts
+>    ```
+>    预期现象：`pnpm dev` 打印重启恢复后的 `tags`、`note`、累加后的 `e1Hits: 2`、两页游标结果 `["e3"]` / `["e1"]` 与 `finishedCount: 3`，且全部测试通过。
+
+<LessonSolution slug="11.4-nano-chord-store" tag="11.4-solution" />

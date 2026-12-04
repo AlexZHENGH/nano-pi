@@ -1,6 +1,62 @@
-import type { Properties, Schema, Static, StaticObject } from "nano-pi-schema";
+import {
+	type Annotations,
+	bool as baseBool,
+	int as baseInt,
+	num as baseNum,
+	str as baseStr,
+	type NumberOptions,
+	type Properties,
+	type Schema,
+	type Static,
+	type StaticObject,
+	type StringOptions,
+} from "nano-pi-schema";
 import type { Context } from "./context.ts";
 import type { Watchable } from "./state.ts";
+
+/** 仅在编译期存在的标记，用于识别带 `default` 选项的列 Schema。 */
+declare const DEFAULT_MARK: unique symbol;
+
+/**
+ * 带有默认值的 Schema：写入表（`tx.put`）时该列可省略，查询读出时仍为必填类型 `T`。
+ *
+ * 教学说明：在 `nano-chord` 内部对基础 Schema 构建器做薄包装以支持 `{ default }`，
+ * 无需回改第 3 章已定稿的 `nano-pi-schema`。
+ */
+export type DefaultedSchema<T> = Schema<T> & {
+	readonly default: T;
+	readonly [DEFAULT_MARK]: true;
+};
+
+/** 生成字符串 Schema，可选指定表列默认值。 */
+export function str(options: StringOptions & { readonly default: string }): DefaultedSchema<string>;
+export function str(options?: StringOptions): Schema<string>;
+export function str(options?: StringOptions & { readonly default?: string }): Schema<string> {
+	return baseStr(options) as Schema<string>;
+}
+
+/** 生成浮点数 Schema，可选指定表列默认值。 */
+export function num(options: NumberOptions & { readonly default: number }): DefaultedSchema<number>;
+export function num(options?: NumberOptions): Schema<number>;
+export function num(options?: NumberOptions & { readonly default?: number }): Schema<number> {
+	return baseNum(options) as Schema<number>;
+}
+
+/** 生成整数 Schema，可选指定表列默认值。 */
+export function int(options: NumberOptions & { readonly default: number }): DefaultedSchema<number>;
+export function int(options?: NumberOptions): Schema<number>;
+export function int(options?: NumberOptions & { readonly default?: number }): Schema<number> {
+	return baseInt(options) as Schema<number>;
+}
+
+/** 生成布尔值 Schema，可选指定表列默认值。 */
+export function bool(
+	options: Annotations & { readonly default: boolean },
+): DefaultedSchema<boolean>;
+export function bool(options?: Annotations): Schema<boolean>;
+export function bool(options?: Annotations & { readonly default?: boolean }): Schema<boolean> {
+	return baseBool(options) as Schema<boolean>;
+}
 
 /**
  * 合约中一个异步方法的声明描述符。

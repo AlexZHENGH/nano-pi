@@ -23,17 +23,28 @@ import {
 } from "./documents.ts";
 import { ChordError } from "./errors.ts";
 import { createDerivedWatchable, type Watchable, type WatchHandle } from "./state.ts";
+import {
+	createTableHandle,
+	type Store,
+	type Table,
+	type TableColumns,
+	type TableDefinition,
+} from "./store.ts";
 
 /**
  * 对象工厂内部可用的上下文句柄。
  *
- * 提供文档领取（`document`）、惰性派生（`derive`）与原子事务（`tx`）；
- * 11.4–11.5 会继续在此扩展 `table()`、`get()` 与 `job()`。
+ * 提供文档领取（`document`）、结构化表领取（`table`）、惰性派生（`derive`）与原子事务（`tx`）；
+ * 11.5 会继续在此扩展 `get()` 与 `job()`。
  */
 export type Self = {
 	/** 领取对象拥有的单例或按键文档句柄。 */
 	document<S extends Schema>(def: KeyedDocumentDef<S>): KeyedHandle<Static<S> & JsonValue>;
 	document<S extends Schema>(def: SingletonDocumentDef<S>): SingletonHandle<Static<S> & JsonValue>;
+	/** 领取绑定到宿主 SQLite Store 的结构化表句柄（要求宿主配置 `store` 且合约为单例）。 */
+	table<C extends TableColumns, K extends readonly (keyof C & string)[]>(
+		def: TableDefinition<C, K>,
+	): Table<C, K>;
 	/** 从多个上游 `Watchable` 声明惰性纯计算派生视图。 */
 	derive<S extends readonly Watchable<unknown>[], R>(
 		sources: S,
@@ -43,7 +54,7 @@ export type Self = {
 			},
 		) => R,
 	): Watchable<R>;
-	/** 开启一笔跨多份文档的原子事务；回调抛错时完整回滚。 */
+	/** 开启一笔跨多份文档与结构化表的原子事务；回调抛错时完整回滚。 */
 	tx<R>(fn: (tx: Tx) => Promise<R>, ctx: Context): Promise<R>;
 };
 
@@ -64,6 +75,8 @@ export type Facet = {
 
 /** 宿主构造选项。 */
 export type HostOptions = {
+	/** 可选的 SQLite 持久化存储；配置后支持 `persist: true` 文档与 `self.table()`。 */
+	store?: Store;
 	/** 后台异步错误回调（如监听回调抛错时触发）。 */
 	onError?: (error: unknown) => void;
 };
@@ -115,11 +128,15 @@ function buildInstanceKey(contract: LocalContract, params: Record<string, unknow
 	return `${contract.name}@v${contract.version}:${JSON.stringify(sortedEntries)}`;
 }
 
-/** 为单个受管对象实例构造 `Self`，提供文档、派生与原子事务能力。 */
-function createSelfContext(): Self {
+/** 为单个受管对象实例构造 `Self`，提供文档、表、派生与原子事务能力。 */
+function createSelfContext(contract: LocalContract, store?: Store): Self {
 	const docs = new Map<string, unknown>();
+	const tables = new Map<string, unknown>();
+	const isSingletonContract = Object.keys(contract.params).length === 0;
+	const scope = `${contract.name}@v${contract.version}`;
+
 	const runTx = <R>(fn: (tx: Tx) => Promise<R>, ctx: Context): Promise<R> =>
-		runTransaction(fn, ctx);
+		runTransaction(fn, ctx, store);
 
 	function document<S extends Schema>(def: KeyedDocumentDef<S>): KeyedHandle<Static<S> & JsonValue>;
 	function document<S extends Schema>(
@@ -128,15 +145,49 @@ function createSelfContext(): Self {
 	function document(def: DocumentDefinition): unknown {
 		const existing = docs.get(def.name);
 		if (existing !== undefined) return existing;
+
+		if (def.persist) {
+			if (!store) {
+				throw new ChordError("invalid", `持久化文档 ${def.name} 需要为 createHost() 配置 store`);
+			}
+			if (!isSingletonContract) {
+				throw new ChordError(
+					"invalid",
+					`持久化文档 ${def.name} 只能声明在无参单例合约（params: {}）上`,
+				);
+			}
+		}
+
+		const persistence = def.persist && store ? { store, scope } : undefined;
 		const created = def.keyed
-			? createKeyedDocument(def, runTx)
-			: createSingletonDocument(def, runTx);
+			? createKeyedDocument(def, runTx, persistence)
+			: createSingletonDocument(def, runTx, persistence);
 		docs.set(def.name, created);
+		return created;
+	}
+
+	function table<C extends TableColumns, K extends readonly (keyof C & string)[]>(
+		def: TableDefinition<C, K>,
+	): Table<C, K> {
+		if (!store) {
+			throw new ChordError("invalid", `结构化表 ${def.name} 需要为 createHost() 配置 store`);
+		}
+		if (!isSingletonContract) {
+			throw new ChordError(
+				"invalid",
+				`结构化表 ${def.name} 只能声明在无参单例合约（params: {}）上`,
+			);
+		}
+		const existing = tables.get(def.name);
+		if (existing !== undefined) return existing as Table<C, K>;
+		const created = createTableHandle(store.db, def);
+		tables.set(def.name, created);
 		return created;
 	}
 
 	return {
 		document,
+		table,
 		derive: createDerivedWatchable,
 		tx: runTx,
 	};
@@ -156,9 +207,10 @@ export function defineFacet(setup: (host: FacetHost) => void): Facet {
  *
  * `createHost()` 不会启动子进程或网络监听，仅在当前 JavaScript 进程内存中管理对象生命周期。
  */
-export function createHost(_options: HostOptions = {}): Host {
+export function createHost(options: HostOptions = {}): Host {
 	const registrations = new Map<string, Registration>();
 	const instances = new Map<string, ManagedInstance>();
+	const store = options.store;
 	let closed = false;
 
 	/** 确认宿主尚未关闭，否则抛出 `ChordError("closed")`。 */
@@ -194,7 +246,7 @@ export function createHost(_options: HostOptions = {}): Host {
 			return existing;
 		}
 
-		const impl = registration.factory(params, createSelfContext());
+		const impl = registration.factory(params, createSelfContext(contract, store));
 		const methodValidators = new Map<string, Validator<unknown>>();
 		for (const [memberName, memberDef] of Object.entries(contract.members)) {
 			if (isMethodDef(memberDef) && memberDef.args !== undefined) {

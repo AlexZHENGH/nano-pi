@@ -1,20 +1,19 @@
-// 重新导出 nano-pi-schema 的常用构建器与类型。
+// 重新导出 nano-pi-schema 的常用构建器与类型（`str`/`num`/`int`/`bool` 由 contracts 薄包装以支持表列默认值）。
 export {
 	arr,
-	bool,
-	int,
 	lit,
-	num,
 	obj,
 	opt,
 	type Properties,
 	type Schema,
 	type Static,
 	type StaticObject,
-	str,
 } from "nano-pi-schema";
 export {
+	bool,
+	type DefaultedSchema,
 	type ImplOf,
+	int,
 	isMethodDef,
 	type LocalContract,
 	local,
@@ -22,8 +21,10 @@ export {
 	type Method,
 	type MethodFn,
 	method,
+	num,
 	type ParamsOf,
 	type Reference,
+	str,
 } from "./contracts.ts";
 export {
 	type CheckpointWhen,
@@ -54,3 +55,27 @@ export {
 	type WatchHandle,
 	type WatchListener,
 } from "./state.ts";
+export {
+	type AddExpr,
+	add,
+	type Backend,
+	type ColumnExpr,
+	defineTable,
+	eq,
+	openStore,
+	type Page,
+	type Predicate,
+	prefix,
+	query,
+	type Store,
+	sqliteBackend,
+	type Table,
+	type TableColsProxy,
+	type TableColumns,
+	type TableDefinition,
+	type TableInsertRow,
+	type TableKeyObj,
+	type TablePatch,
+	type TableQuery,
+	type TableRow,
+} from "./store.ts";
