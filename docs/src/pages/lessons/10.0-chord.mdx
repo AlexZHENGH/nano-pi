@@ -1,0 +1,146 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "10. 使用 @earendil-works/chord"
+description: "从 Coding Agent 迈向持久化 Agent Harness：理解 @earendil-works/chord 的跨进程对象运行时全局架构，聚焦它为 pi-durable 提供的合约、文档差分、SQLite 存储、跨进程链接与作业（Job）原语。"
+---
+
+前九章里，我们已经从零实现了 `nano-pi-schema`、`nano-pi-ai`、`nano-pi-agent-core`、`nano-pi-tui` 与可打包交付的 `nano-pi-coding-agent`——本课程的第一个大里程碑（一个完整的 **Coding Agent**）已经完成。
+
+接下来，我们进入第二个大里程碑：打造一个 **Durable Agent Harness**（持久化 Agent 宿主，对应官方的 `@earendil-works/pi-durable`）。它的核心保证很明确：会话消息、模型回合、工具调用以及自定义状态都**先原子提交到持久存储，再呈现给外部**；哪怕进程在生成回复或执行工具的中途意外终止，重启后也能从检查点精确恢复并幂等续跑。
+
+## 为什么 Durable 需要先实现 Chord？
+
+回头看第 9 章完成的 Coding Agent，它的架构建立在“单进程 + 独占终端”的假设之上：
+
+- **运行态停留在内存中**：`AgentSession` 的当前状态保存在进程内存里，持久化依靠手写 JSONL 追加日志并在启动时重放；进程意外终止时，正在进行的回合与中间状态无法以事务边界安全恢复。
+- **缺少增量差分与响应式同步**：状态变更通过事件回调直接推送给同进程的 TUI，既无法自动计算最小 JSON 差分（Delta）落盘，也无法让多个远程观察者高效订阅同一份实时视图。
+- **任务生命周期绑定单次调用**：一次 `prompt()` 阻塞在本地调用栈里，客户端断开或退出终端，后台工作也随之终止。
+
+要突破这些限制，Durable Agent Harness 需要一套通用的底层基础设施：带运行时校验的受管对象、事务化文档与增量差分、跨运行时的 SQLite 存储与索引表、响应式监听，以及脱离单次调用异步托管运行的作业（`Job`）与跨进程通信。Pi 没有把这些基础设施耦合进 `pi-durable`，而是将其抽离为独立包 `@earendil-works/chord`——这正是第 10–11 章的主题。
+
+## `@earendil-works/chord` 全局概览
+
+当一个应用不再局限于单一进程，而是同时横跨常驻服务端、独立 Worker、浏览器页面与终端客户端时，开发者往往需要手工拼接多套机制：用 RPC 调用远程接口、用 WebSocket 同步增量状态、用 SQLite 管理持久化与表结构迁移，再额外维护后台任务队列与插件重载流程。
+
+[`@earendil-works/chord`](https://github.com/earendil-works/pi/blob/main/packages/chord/README.md)（架构细则见官方 [设计文档](https://github.com/earendil-works/pi/blob/main/packages/chord/docs/design.md)）以 **跨进程对象运行时**（Object Runtime）的思路，将这些分散的机制收拢进同一套心智模型：应用中的核心能力被声明为受管对象，无论调用方位于同一进程还是远端客户端，都通过一致的活引用读取状态、订阅变更并调用方法；状态修改以原子事务提交并自动计算增量差分，持久化存储与长时作业（`Job`）由运行时统一托管，甚至在应用持续运行期间热重载插件，也不会中断现有连接与状态。
+
+完整的 `@earendil-works/chord` 包含 27 个子导出，自底向上分为五个层次：
+
+1. **核心对象模型（`@earendil-works/chord`）**：
+   - **合约（Contract）**：用 `@earendil-works/pi-schema` 将对象类型声明为运行时值，包含名称、版本、寻址参数（`params`）、状态成员与方法签名。
+   - **宿主与切面（Host & Facet）**：插件只通过 `defineFacet()` 声明自己提供哪些对象工厂，由 `Host` 负责按需激活与生命周期管理。
+   - **活引用（Live Reference）**：调用方永远不直接持有对象实例，只持有活引用；引用在本地与跨进程链接上语义完全一致，同时决定对象的存活周期。
+2. **响应式状态与差分（`Document` / `Derive` / `Watch` / `@earendil-works/chord/delta`）**：
+   - **文档（Document）**：对象拥有的命名 JSON 状态（支持单例与按键多文档），在原子事务（`tx`）内修改，并由 `delta` 模块追踪不可变修订与最小 JSON 差分操作（`Op`）。
+   - **派生与监听（Derive & Watch）**：`derive()` 从文档或其他对象状态纯函数派生视图（配合 `mapShared()` 避免无谓重算），`watch()` 让订阅者从当前值起持续接收折叠后的增量更新。
+3. **持久化存储（`@earendil-works/chord/sqlite` / `Store` / `Table`）**：
+   - 提供跨运行时的 SQLite 抽象（Node 内置 `node:sqlite` 与 Cloudflare Durable Objects），在之上构建统一的 `Store`，支持文档持久化与检查点策略（`checkpointWhen`），以及带主键、二级索引、游标分页和版本迁移的结构化 `Table`。
+4. **跨进程通信与作业（`Link` / `Principal` / `Job`）**：
+   - **链接（Link）与身份（Principal）**：通过内存管道（`memoryLinkPair`）、IPC 或 WebSocket 连接多个 Host；每次调用都携带由链接盖章的 `Principal`，结合合约 `ticks` 按身份裁剪可见成员。
+   - **例程与作业（Routine & Job）**：`defineJob()` 用于启动脱离单次调用生命周期、由宿主异步托管的作业（它未必是用户看不见的“后台静默任务”，也可以是实时向界面流式输出的前台命令或构建流程），按“意图事务（`start`）→ 事务外执行（`run`）→ 收尾事务（`finish`）”执行，这正是 Durable 容错执行的核心范式。
+5. **平台适配与可选组件（`src/node/` 及客户端入口，全局了解，本章不展开）**：
+   - 架在核心运行时之上的开箱配套：Node 侧的应用套件（`/app`）、插件构建与滚动热重载（`/plugins`）、Web 标准 HTTP 服务（`/http`）、按需启停的子进程 Worker 池（`/workers`）、客户端界面服务（`/surfaces`），客户端侧的 `/web`、`/react` 与 `/tui`，以及基于 SQLite 的遥测追踪（`/telemetry-sqlite`）。
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 22px
+  flowchart:
+    nodeSpacing: 22
+    rankSpacing: 44
+    padding: 12
+    wrappingWidth: 320
+---
+flowchart TD
+    subgraph Ecosystem["Chord 平台适配与可选组件"]
+        App["app"]
+        Plugins["plugins"]
+        Http["http"]
+        Workers["workers"]
+        Surfaces["surfaces"]
+        Web["web"]
+        React["react"]
+        Tui["tui"]
+        Telemetry["telemetry"]
+    end
+
+    subgraph Core["Chord 跨平台对象运行时"]
+        Facet["Facet"]
+        Host["Host"]
+        Contract["Contract"]
+        Context["Context"]
+        Document["Document"]
+        Derive["Derive"]
+        Delta["Delta"]
+        Watch["Watch"]
+        Store["Store"]
+        Link["Link"]
+        Job["Job"]
+        Registry["Registry"]
+    end
+
+    subgraph Deps["外部依赖"]
+        PiSchema["pi-schema"]
+        SQLite["SQLite"]
+        PiTelemetry["pi-telemetry"]
+    end
+
+    Facet --> Host
+    Host --> Contract
+    Host --> Context
+    Host --> Document
+    Host --> Link
+    Host --> Job
+    Document --> Delta
+    Document --> Derive
+    Document --> Watch
+    Derive --> Watch
+    Document --> Store
+    Job --> Store
+    Contract --> PiSchema
+    Store --> SQLite
+
+    Host --> Registry
+    Context --> PiTelemetry
+    App --> Host
+    App --> Http
+    App --> Workers
+    Plugins --> Facet
+    Http --> Registry
+    Workers --> Link
+    Surfaces --> Web
+    Surfaces --> Tui
+    Web --> Watch
+    React --> Watch
+    Tui --> Watch
+    Telemetry --> Store
+    Telemetry --> PiTelemetry
+
+    classDef focus fill:#e7eff4,stroke:#4f6b7a,stroke-width:2px,color:#1f323d;
+    classDef optional fill:#f7f9fa,stroke:#cfd8dc,stroke-width:1px,color:#60737d;
+
+    class Facet,Host,Contract,Context,Document,Derive,Delta,Watch,Store,Link,Job,PiSchema,SQLite focus;
+    class Registry,App,Http,Workers,Plugins,Surfaces,Web,React,Tui,Telemetry,PiTelemetry optional;
+
+    linkStyle 0,1,2,3,4,5,6,7,8,9,10,11,12,13 stroke:#4f6b7a,stroke-width:2px;
+    linkStyle 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28 stroke:#b0bec5,stroke-width:1.2px,stroke-dasharray:4 3;
+```
+
+图中深色高亮节点与实线表示本章与第 11 章聚焦的核心组件及其依赖，浅色节点与虚线表示 Chord 其余可选组件与辅助模块。
+
+## 本章聚焦范围与示例约定
+
+为了在第 11 章亲手实现精炼可用的 `nano-chord` 并直接支撑第 14–15 章的 Durable Agent Harness，本章与第 11 章聚焦于上图中高亮的 **跨平台对象运行时核心组件**（对象模型、响应式状态与差分、SQLite 持久化，以及跨进程链接与作业），不展开上层的 `app`、`http`、`workers`、`plugins`、`surfaces`、`web`/`react`/`tui` 模块（其中 `telemetry` 与 `pi-telemetry` 会在第 12–13 章专题展开）。
+
+同时需要注意两件事：
+
+- **保持与模型层彻底正交**：`@earendil-works/chord` 本身不依赖 `pi-ai` 或 `pi-agent-core`。本章示例全部纯离线运行，不调用任何模型、不需要配置 `.env`，避免提前把第 14 章的 Durable Agent 逻辑混入对象运行时。
+- **沿用官方极简教学对象**：参考官方 `test/examples/` 的设计，每节只用几十行极简领域对象（如 `Clock`、`Greeter`、`Notes`、`Notebook`、`Edits` 与模拟 `ShellJob`）把对应原语讲清，并在节末点出它在后续 `pi-durable` 中承担的角色。
+
+## 本章路线
+
+- **10.1 合约、宿主与活引用**。用 `Clock` 与 `Greeter` 认识 `local()` 合约、Schema 运行时校验、`defineFacet()`、`createHost()`，以及空参数单例与带参数按需实例的引用生命周期。
+- **10.2 事务文档、派生与差分监听**。用 `Notes` 掌握单例与按键 `Document` 的跨文档原子事务 `self.tx()`、`derive()` 与 `mapShared()` 增量计算、`watch()` 订阅折叠，以及 `@earendil-works/chord/delta` 的不可变 JSON 差分追踪。
+- **10.3 SQLite 存储与持久化恢复**。用 `Notebook` 与 `Edits` 表接入 `openNodeSqliteDatabase()` 与 `openStore()`，实战持久化文档检查点（`checkpointWhen`）、索引与游标分页查询，并销毁重建 Host 验证重启恢复。
+- **10.4 跨进程链接、身份视图与作业**。用 `memoryLinkPair()` 连接服务端与客户端 Host，通过 `remote()` 合约与 `ticks` 实现基于 `Principal` 的权限视图，并用模拟 `ShellJob` 掌握 `start` → `run` → `finish` 的作业（`Job`）执行模型。
