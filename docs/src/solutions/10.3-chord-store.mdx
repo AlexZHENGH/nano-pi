@@ -1,0 +1,130 @@
+## 解答思路
+
+1. **在 `createAuditFacet()` 中实现文档与表同事务写入**：在 `append()` 的 `self.tx()` 中先调用 `tx.put(entries, row)`，再修改 `(await tx.draft(summary)).total += 1`，两者会在底层 SQLite 的同一笔事务中原子提交；`markReviewed()` 用 `tx.updateWhere()` 批量更新，`pendingPage()` 复用预构建的不可变查询与不透明游标 `page.next`。
+2. **在 `runAuditRestartExercise(dbPath)` 中验证重启恢复**：第一轮写入 4 条记录并标记 `"auth"` 分类已审后，按 `host1.close()` → `store1.close()` 顺序关闭；第二轮用同一 `dbPath` 重建 `store2` 与 `host2`，即可直接读出恢复的 `summary.total === 4`、按 `seq` 降序的未审页 `["a4"]` / `["a2"]` 以及 `reviewedCount === 2`。
+
+## 关键实现
+
+在 `examples/hello-chord/store/store.ts` 中补全两处 TODO：
+
+```ts
+export function createAuditFacet() {
+	return defineFacet((host) => {
+		host.serve(AuditJournal, (_, self) => {
+			const summary = self.document(AuditSummaryDoc);
+			const entries = self.table(AuditEntriesTable);
+			const pendingQuery = query(AuditEntriesTable)
+				.where((e) => eq(e.reviewed, false))
+				.orderBy((e) => e.seq, "desc");
+
+			return {
+				summary,
+				append: async (row, ctx) => {
+					await self.tx(async (tx) => {
+						tx.put(entries, row);
+						(await tx.draft(summary)).total += 1;
+					}, ctx);
+					return null;
+				},
+				markReviewed: async (category, ctx) => {
+					await self.tx(
+						async (tx) =>
+							tx.updateWhere(entries, (e) => eq(e.category, category), {
+								reviewed: true,
+							}),
+						ctx,
+					);
+					return null;
+				},
+				pendingPage: async ({ after, limit }, ctx) => {
+					const page = await entries.page(
+						pendingQuery,
+						limit,
+						ctx,
+						after === undefined ? {} : { after },
+					);
+					return {
+						ids: page.items.map((row) => row.id),
+						...(page.next === undefined ? {} : { next: page.next }),
+					};
+				},
+				reviewedCount: async (_, ctx) =>
+					entries.count(
+						query(AuditEntriesTable).where((e) => eq(e.reviewed, true)),
+						ctx,
+					),
+			};
+		});
+	});
+}
+```
+
+```ts
+export async function runAuditRestartExercise(
+	dbPath: string,
+	context: Context = BACKGROUND_CONTEXT,
+): Promise<AuditRestartExerciseResult> {
+	const store1 = await openStore(
+		sqliteBackend(await openNodeSqliteDatabase(dbPath)),
+		context,
+	);
+	const host1 = createHost({
+		store: store1,
+		onError: (error) => {
+			throw error;
+		},
+	});
+	try {
+		await host1.load(
+			[{ name: "@example/audit-journal", facet: createAuditFacet() }],
+			context,
+		);
+		const journal = await host1.get(AuditJournal, {}, context);
+		await journal.append({ id: "a1", category: "auth", seq: 1 }, context);
+		await journal.append({ id: "a2", category: "billing", seq: 2 }, context);
+		await journal.append({ id: "a3", category: "auth", seq: 3 }, context);
+		await journal.append({ id: "a4", category: "billing", seq: 4 }, context);
+		await journal.markReviewed("auth", context);
+		journal.release();
+	} finally {
+		await host1.close(context);
+		await store1.close(context);
+	}
+
+	const store2 = await openStore(
+		sqliteBackend(await openNodeSqliteDatabase(dbPath)),
+		context,
+	);
+	const host2 = createHost({
+		store: store2,
+		onError: (error) => {
+			throw error;
+		},
+	});
+	try {
+		await host2.load(
+			[{ name: "@example/audit-journal", facet: createAuditFacet() }],
+			context,
+		);
+		const journal = await host2.get(AuditJournal, {}, context);
+		const restoredTotal = journal.summary.value.total;
+		const page1 = await journal.pendingPage({ limit: 1 }, context);
+		const page2 = await journal.pendingPage(
+			{ limit: 1, after: page1.next },
+			context,
+		);
+		const reviewedCount = await journal.reviewedCount({}, context);
+		journal.release();
+
+		return {
+			restoredTotal,
+			firstPageIds: page1.ids,
+			secondPageIds: page2.ids,
+			reviewedCount,
+		};
+	} finally {
+		await host2.close(context);
+		await store2.close(context);
+	}
+}
+```
