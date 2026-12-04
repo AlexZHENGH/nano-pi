@@ -1,0 +1,78 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "12. 使用 @earendil-works/pi-telemetry"
+description: "理解厂商中立遥测契约 @earendil-works/pi-telemetry 与 @earendil-works/chord/telemetry-sqlite 的分层架构，掌握 Span 追踪、上下文传播、类型化 Schema、指标聚合与 SQLite 离线查询。"
+---
+
+前两章我们用 `@earendil-works/chord` 并从零实现了 `nano-chord`，拿到了支撑持久化 Agent Harness 的对象运行时底座。但在真正把 `pi-ai`、`chord` 与工具执行拼成 `@earendil-works/pi-durable` 之前，还缺一块关键底座——**可观测性（Telemetry）**。
+
+当一个持久化 Agent 跨越多个回合、并行调用工具、甚至在进程重启后从检查点续跑时，零散的 `console.log` 很快就会失去因果脉络：你很难回答“第 3 轮模型请求为什么耗时 4 秒”“哪一次工具调用在 Worker 里抛了错”“某个会话一共消耗了多少 Token”。Pi 把可观测性抽象为独立的零依赖契约包 `@earendil-works/pi-telemetry`，并在 `@earendil-works/chord/telemetry-sqlite` 中提供基于 SQLite 的本地持久化记录与查询实现。
+
+## 为什么 `pi-telemetry` 要与具体后端解耦？
+
+在 Pi 生态中，`pi-ai`、`chord` 与 `pi-durable` 都只依赖 `@earendil-works/pi-telemetry` 定义的最小接口，而不直接绑定 OpenTelemetry SDK 或任何云厂商客户端：
+
+- **业务与运行时零厂商锁定**：调用方只面对 `TelemetryContext`、`TelemetrySpan` 与 `TelemetryMetrics`；本地开发与单元测试可以直接注入 `InMemoryTelemetryContext`，单机持久化部署可以直接接入 `createSqliteTelemetry()`，生产环境也可以桥接到任意第三方追踪平台，业务埋点代码一行不用改。
+- **编译期强类型词表，运行期零校验开销**：通过 `defineTelemetrySchema()`、`createTypedSpanStarter()` 与 `createTypedMetrics()`，把每个 Span 的名称、必填/可选属性、事件结构以及指标单位声明为类型化 Schema；类型错误在 `tsc` 编译阶段直接拦截，运行期不产生额外开销，传入 `NOOP_TELEMETRY_CONTEXT` 时更是完全空操作。
+- **显式上下文传播而非隐式全局状态**：`TelemetryContext` 与 `TelemetryPropagation`（`inject()` / `extract()`）采用显式传参，与 `chord/context` 的 `Context` 风格一致，天然兼容多进程、Worker 与 Cloudflare Durable Objects 等无 `AsyncLocalStorage` 的环境。
+
+## `pi-telemetry` 与 `chord/telemetry-sqlite` 的分层架构
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 38
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    subgraph App["应用与运行时埋点（pi-durable / chord）"]
+        Starter["createTypedSpanStarter()"]
+        TypedMetrics["createTypedMetrics()"]
+    end
+
+    subgraph Core["@earendil-works/pi-telemetry（零依赖契约）"]
+        Schema["defineTelemetrySchema()"]
+        Ctx["TelemetryContext / TelemetrySpan"]
+        Prop["TelemetryPropagation（inject / extract）"]
+        StoreIface["TelemetryStore（findTraces / getTrace / findMetrics）"]
+        Memory["InMemoryTelemetryContext"]
+        Render["renderTrace() 时间线森林渲染"]
+        Testing["createTelemetryAdapterConformance()"]
+    end
+
+    subgraph Sqlite["@earendil-works/chord/telemetry-sqlite"]
+        Recorder["createSqliteTelemetry（缓冲写入 + 10s 聚合）"]
+        Reader["openTelemetryStore（只读查询）"]
+    end
+
+    Starter --> Schema
+    Starter --> Ctx
+    TypedMetrics --> Schema
+    TypedMetrics --> Ctx
+    Memory --> Ctx
+    Memory --> Prop
+    Recorder --> Ctx
+    Recorder --> Prop
+    Recorder --> StoreIface
+    Reader --> StoreIface
+    Render --> StoreIface
+```
+
+整个体系分为清晰的三层：
+
+1. **核心契约层（`@earendil-works/pi-telemetry`）**：定义 `TelemetryContext`、`TelemetrySpan`、`TelemetryMetrics`、`TelemetryPropagation` 与 `TelemetryStore` 五组接口，附带零开销空实现 `NOOP_TELEMETRY_CONTEXT`、强类型 Schema 工具与内存适配器 `InMemoryTelemetryContext`。
+2. **渲染与测试配套（`/render`、`/testing`）**：`renderTrace()` 将 `StoredSpan[]` 渲染为按时间线排列的 ASCII 树形森林；`createTelemetryAdapterConformance()` 提供标准适配器一致性用例（第 13 章实现 `nano-pi-telemetry` 时会重点对照）。
+3. **SQLite 持久化层（`@earendil-works/chord/telemetry-sqlite`）**：`createSqliteTelemetry()` 在热路径上只做内存缓冲、绝不阻塞执行 SQL，按周期或显式 `flush()` 批量事务落盘，并按 10 秒时间桶自动聚合指标的 `count` / `sum` / `min` / `max`；`openTelemetryStore()` 则允许外部诊断工具以 SQLite 只读模式并发查询正在写入的遥测库。
+
+## 本章路线
+
+本章所有示例均放在独立子包 `examples/hello-pi-telemetry/` 下，采用纯离线模拟的 Agent 回合与工具调用链路（无需 `.env` 或真实模型请求），共 3 节：
+
+- **12.1 Span、上下文传播与树形渲染**。用 `InMemoryTelemetryContext` 实战 `startSpan()`、父子上下文、`addEvent()`、`setAttributes()`、`setStatus()`、`addLink()`、跨边界 `inject()`/`extract()` 传播，并用 `renderTrace()` 输出时间线森林。
+- **12.2 类型化遥测 Schema 与指标**。用 `defineTelemetrySchema()`、`createTypedSpanStarter()` 与 `createTypedMetrics()` 为模型回合与工具调用建立编译期强类型词表，掌握 `counter`、`upDownCounter`、`histogram` 与 `NOOP_TELEMETRY_CONTEXT`。
+- **12.3 SQLite 遥测落盘与离线查询**。接入 `createSqliteTelemetry()` 与 `openNodeSqliteDatabase()`，掌握缓冲 `flush()`、10 秒窗口指标聚合、`findTraces()`（错误过滤与 `cursor` 分页）、`getTrace()`、`findMetrics()`，以及跨进程 `openTelemetryStore()` 只读查询。
