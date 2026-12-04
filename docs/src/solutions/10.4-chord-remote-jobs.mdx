@@ -1,0 +1,156 @@
+## 解答思路
+
+1. **在 `createBuildFacet()` 中分离本地存储与远程权限视图**：
+   - `BuildStore` 持有 `BuildLogsDoc` 与 `BuildJob`：在 `run` 中按步骤推进并在 `finally` 中刷出最新的 `completedSteps`，保证被 `abort` 中止时 `finish` 事务依然能读到准确进度；
+   - `BuildRoom` 复用同一个 `BuildStore`，并在 `admit` 回调中仅对 `principal.kind === "owner"` 返回 `allow({ granted: ["operator"] })`，从而自动向 `guest` 隐藏 `trigger` 与 `cancel`。
+2. **在 `runRemoteBuildExercise()` 中组装三宿主拓扑**：服务端 `accept()` 时分别盖上 `owner` 与 `guest` 身份；`owner` 用相同 `requestId` 触发两次验证幂等去重，随后再触发长任务并在中途 `cancel`，`guest` 侧无需轮询即可通过链接同步到完整的 `logs`。
+
+## 关键实现
+
+在 `examples/hello-chord/remote-jobs/remote-jobs.ts` 中补全两处 TODO：
+
+```ts
+export function createBuildFacet() {
+	return defineFacet<AppPrincipal>((host) => {
+		host.serve(BuildStore, (_, self) => {
+			const logs = self.document(BuildLogsDoc);
+			const build = self.job(BuildJob, {
+				run: async ({ target, steps }, ctx) => {
+					let completedSteps = 0;
+					try {
+						for (let step = 1; step <= steps; step++) {
+							await sleep(20, ctx);
+							completedSteps = step;
+							await ctx.state.change((draft) => {
+								draft.completedSteps = completedSteps;
+							}, ctx);
+						}
+						return { target, completedSteps };
+					} finally {
+						await ctx.state.change((draft) => {
+							draft.completedSteps = completedSteps;
+						}, ctx);
+					}
+				},
+				finish: async (outcome, tx) => {
+					const line =
+						outcome.kind === "done"
+							? `${outcome.args.target}: done (${outcome.state.completedSteps})`
+							: `${outcome.args.target}: aborted (${outcome.state.completedSteps})`;
+					(await tx.draft(logs)).list.push(line);
+				},
+			});
+
+			return {
+				logs: self.derive([logs], ([d]) => d.list),
+				trigger: async ({ target, steps, requestId }, ctx) =>
+					(await build.start({ target, steps }, ctx, { key: requestId })).id,
+				cancel: async ({ id }, ctx) => {
+					await build.abort(id, ctx);
+					return null;
+				},
+			};
+		});
+
+		host.serve(
+			BuildRoom,
+			(_, _principal, _admitted, self) => {
+				const store = self.get(BuildStore, {});
+				return {
+					logs: store.logs,
+					trigger: (args, ctx) => store.trigger(args, ctx),
+					cancel: (args, ctx) => store.cancel(args, ctx),
+				};
+			},
+			{
+				admit: (_params, principal) =>
+					constant(
+						principal.kind === "owner"
+							? allow({ granted: ["operator"] })
+							: allow({}),
+					),
+			},
+		);
+	});
+}
+```
+
+```ts
+export async function runRemoteBuildExercise(
+	context: Context = BACKGROUND_CONTEXT,
+): Promise<BuildExerciseResult> {
+	const server = createHost<AppPrincipal>({
+		address: Server(),
+		principal: { kind: "server" },
+		onError: (error) => {
+			throw error;
+		},
+	});
+	const ownerHost = createHost<AppPrincipal>({
+		onError: (error) => {
+			throw error;
+		},
+	});
+	const guestHost = createHost<AppPrincipal>({
+		onError: (error) => {
+			throw error;
+		},
+	});
+
+	try {
+		await server.load(
+			[{ name: "@example/build-runner", facet: createBuildFacet() }],
+			context,
+		);
+
+		const [ownerUp, ownerDown] = memoryLinkPair();
+		server.accept(ownerUp, { principal: { kind: "owner" } }, context);
+		ownerHost.connect(ownerDown, { principal: { kind: "server" } }, context);
+		await ownerHost.load([], context);
+
+		const [guestUp, guestDown] = memoryLinkPair();
+		server.accept(
+			guestUp,
+			{ principal: { kind: "guest", session: "G1" } },
+			context,
+		);
+		guestHost.connect(guestDown, { principal: { kind: "server" } }, context);
+		await guestHost.load([], context);
+
+		const ownerRoom = await ownerHost.get(BuildRoom, {}, context);
+		const guestRoom = await guestHost.get(BuildRoom, {}, context);
+		const guestCanTrigger = guestRoom.trigger !== undefined;
+
+		const firstId = await ownerRoom.trigger?.(
+			{ target: "web", steps: 2, requestId: "b1" },
+			context,
+		);
+		const secondId = await ownerRoom.trigger?.(
+			{ target: "web", steps: 2, requestId: "b1" },
+			context,
+		);
+		const dedupedSameId = firstId !== undefined && firstId === secondId;
+		await sleep(100, context);
+
+		const longId = await ownerRoom.trigger?.(
+			{ target: "cli", steps: 20, requestId: "b2" },
+			context,
+		);
+		await sleep(45, context);
+		if (longId !== undefined) {
+			await ownerRoom.cancel?.({ id: longId }, context);
+		}
+		await sleep(60, context);
+
+		const guestLogs = [...guestRoom.logs.value];
+		ownerRoom.release();
+		guestRoom.release();
+
+		return { guestCanTrigger, dedupedSameId, guestLogs };
+	} finally {
+		await ownerHost.close(context);
+		await guestHost.close(context);
+		await server.close(context);
+	}
+}
+```

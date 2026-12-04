@@ -27,7 +27,7 @@ describe("Chord 跨进程链接、身份视图与作业", () => {
 		expect(result.shellEntries[1]).toMatch(/^watch: aborted \(\d+ steps\)$/);
 	});
 
-	it.skip("练习验收：BuildRoom 仅向 owner 授予 operator 权限，guest 只读且无 trigger/cancel", async () => {
+	it("练习验收：BuildRoom 仅向 owner 授予 operator 权限，guest 只读且无 trigger/cancel", async () => {
 		const server = createHost<AppPrincipal>({
 			address: Server(),
 			principal: { kind: "server" },
@@ -100,7 +100,7 @@ describe("Chord 跨进程链接、身份视图与作业", () => {
 		}
 	});
 
-	it.skip("练习验收：runRemoteBuildExercise 验证幂等去重、跨链接同步与任务中止收尾", async () => {
+	it("练习验收：runRemoteBuildExercise 验证幂等去重、跨链接同步与任务中止收尾", async () => {
 		const result = await runRemoteBuildExercise();
 
 		expect(result.guestCanTrigger).toBe(false);
