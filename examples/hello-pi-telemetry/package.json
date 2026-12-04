@@ -3,8 +3,9 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:spans",
+		"dev": "pnpm run dev:schema-metrics",
 		"dev:spans": "node spans/cli.ts",
+		"dev:schema-metrics": "node schema-metrics/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {

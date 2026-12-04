@@ -1,0 +1,75 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "12.2 类型化遥测 Schema 与指标"
+description: "使用 defineTelemetrySchema、createTypedSpanStarter、createTypedMetrics 与 NOOP_TELEMETRY_CONTEXT 为 Agent 回合与工具调用建立编译期强类型遥测词表与指标采集。"
+---
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiTelemetrySchemaDemo from "../../components/PiTelemetrySchemaDemo.tsx";
+
+在 `12.1` 中，我们直接往 `startSpan()` 里手写字符串 `"agent.turn"` 和任意属性对象。随着代码库变大，手写字符串很容易出现拼写漂移（比如一处写 `output_tokens`、另一处写成 `outputTokens`），或者把高基数字段（如用户自由文本）塞进指标维度导致存储爆炸。
+
+`@earendil-works/pi-telemetry` 用 TypeScript 类型系统优雅地解决了这个问题：用 `defineTelemetrySchema()` 声明一份可序列化的遥测词表，再通过 `createTypedSpanStarter()` 与 `createTypedMetrics()` 绑定到任意 `TelemetryContext`——**所有约束都在编译期完成，运行期零校验开销**。
+
+## 用 `defineTelemetrySchema()` 声明统一词表
+
+一份遥测 Schema 同时描述 `spans` 与 `metrics`：
+
+- **`spans`**：声明每个 Span 的 `parents`、`startAttributes`（通过 `required: true/false` 区分必填与可选，通过 `values` 限定枚举字面量）、`endAttributes` 以及 `events`；
+- **`metrics`**：声明三种标准指标工具——
+  - **`counter`**：单调递增计数器（如累计 Token 数 `agent.tokens`）；
+  - **`upDownCounter`**：可增可减的并发/存量计数（如进行中回合数 `agent.inflight_turns`，通常在 `try/finally` 中成对 `+1` / `-1`）；
+  - **`histogram`**：数值分布直方图（如工具耗时 `tool.duration_ms`，可声明 `boundaries` 桶边界，并在 `record(value, attrs, span)` 时传入当前 Span 关联上下文）。
+
+```ts
+const startSpan = createTypedSpanStarter(telemetry, [AgentTelemetrySchema]);
+const metrics = createTypedMetrics(
+	telemetry.metrics ?? NOOP_TELEMETRY_METRICS,
+	[AgentTelemetrySchema],
+);
+
+const tokensCounter = metrics.counter("agent.tokens");
+const inflight = metrics.upDownCounter("agent.inflight_turns");
+const toolDuration = metrics.histogram("tool.duration_ms");
+
+await startSpan("agent.turn", { session, mode }, async (span) => {
+	inflight.add(1, { mode });
+	tokensCounter.add(120, { direction: "input" });
+	toolDuration.record(18, { tool: "read_file" }, span);
+	inflight.add(-1, { mode });
+});
+```
+
+这里有两个值得留意的类型细节：
+
+1. **精确属性检查（`ExactTelemetryAttributes`）**：如果漏写必填属性、拼错属性名、多传未声明字段，或传入不在 `values` 列表里的字符串，TypeScript 会直接报错。
+2. **多 Schema 联合防重名**：`createTypedSpanStarter()` 与 `createTypedMetrics()` 接收 Schema 元组（例如 `[ChordSchema, DurableSchema]`），若两份 Schema 声明了同名 Span 或同名指标，类型系统会在编译期直接给出冲突提示。
+
+## `NOOP_TELEMETRY_CONTEXT`：一行切换零开销关闭
+
+业务函数只需把参数签名写成 `telemetry: TelemetryContext = NOOP_TELEMETRY_CONTEXT`，调用方不传遥测上下文时即默认走空实现：既不创建 Span 对象，也不记录任何指标，回调直接透传执行。
+
+## 交互演示
+
+点击下方按钮，对比同一业务函数注入 `InMemoryTelemetryContext` 与 `NOOP_TELEMETRY_CONTEXT` 的运行表现：
+
+<PiTelemetrySchemaDemo client:load />
+
+> [!PRACTICE]
+>
+> 1. 检出练习分支并先运行一次示范脚本与基线测试：
+>    ```bash
+>    git checkout -b practice/12.2 12.2-learn
+>    pnpm dev
+>    pnpm test:run examples/hello-pi-telemetry/schema-metrics/schema-metrics.test.ts
+>    ```
+> 2. 打开 `examples/hello-pi-telemetry/schema-metrics/schema-metrics.ts`，基于预定义的 `BatchTelemetrySchema` 补全 `runToolBatchMetricsExercise()`（并删掉临时的 `biome-ignore` 注释）：
+>    - 用 `createTypedSpanStarter` 与 `createTypedMetrics` 绑定 `BatchTelemetrySchema`；
+>    - 启动 `"batch.run"` 并在 `try/finally` 中对 `"batch.active"` 执行 `+1` / `-1`；
+>    - 遍历 `items` 启动子 Span `"batch.item"`，设置结束属性 `{ bytes }`，累加 `"batch.items"` 计数器，并用 `latencyHistogram.record(item.latencyMs, { kind: item.kind }, itemSpan)` 关联上下文。
+> 3. 将 `examples/hello-pi-telemetry/schema-metrics/schema-metrics.test.ts` 中的 `it.skip` 改为 `it`，运行验收测试：
+>    ```bash
+>    pnpm test:run examples/hello-pi-telemetry/schema-metrics/schema-metrics.test.ts
+>    ```
+>    预期现象：`InMemoryTelemetryContext` 与 `NOOP_TELEMETRY_CONTEXT` 两种模式下的全部断言均通过。
+
+<LessonSolution slug="12.2-pi-telemetry-schema-metrics" tag="12.2-solution" />
