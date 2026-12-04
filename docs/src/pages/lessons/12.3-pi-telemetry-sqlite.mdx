@@ -1,0 +1,74 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "12.3 SQLite 遥测落盘与离线查询"
+description: "使用 @earendil-works/chord/telemetry-sqlite 将 Span 与 10 秒窗口聚合指标批量落盘到 SQLite，并用 openTelemetryStore 以只读模式完成翻页、错误过滤与离线诊断。"
+---
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiTelemetrySqliteDemo from "../../components/PiTelemetrySqliteDemo.tsx";
+
+前两节的 `InMemoryTelemetryContext` 非常适合单元测试，但进程一退出记录就全部消失。对于本地常驻或可重启的 Durable Agent，我们需要把遥测数据落盘到 SQLite，并在不影响运行中进程的前提下支持离线诊断。
+
+`@earendil-works/chord/telemetry-sqlite` 直接实现了 `@earendil-works/pi-telemetry` 的 `TelemetryContext`、`TelemetryPropagation`、`TelemetryMetrics` 与 `TelemetryStore` 全部接口——上层业务埋点代码（包括 `12.2` 的 `runTypedAgentTurn()`）一行都不用改，只需把传入的上下文从 `InMemoryTelemetryContext` 换成 `createSqliteTelemetry(db)`。
+
+## 热路径零 SQL 与 10 秒指标时间桶
+
+`createSqliteTelemetry(db, { retentionMs, maxQueuedSpans })` 的写入设计有三个关键工程取舍：
+
+1. **记录期绝不执行 SQL**：`startSpan()`、`addEvent()` 与指标记录只在内存缓冲队列中追加，不阻塞业务热路径；当队列超过 `maxQueuedSpans`（默认 10,000）时按背压策略丢弃并累计 `droppedSpans` / `droppedMeasurements`。
+2. **`flush()` 与 `close()` 的区别**：定时刷盘或手动 `flush()` 会把已结束的 Span 以及**已经走完的 10 秒指标时间桶**批量写入 SQLite；进程退出前调用 `close()` 则会把**尚未满 10 秒的当前时间桶**一并刷盘，确保短生命周期脚本也不会丢指标。
+3. **内置聚合而非存全量原始点**：每个指标按 `(10 秒时间桶, 名称, 维度属性)` 聚合为单行 `{ count, sum, min, max }`，大幅压缩磁盘占用。
+
+## 与 Chord `Context` 衔接：`withTelemetry()` 与 `traceIn()`
+
+在 Chord 对象或服务方法里，可以通过 `@earendil-works/chord/context` 把当前活跃 Span 挂进显式 `Context`，让下游 Chord 调用自动成为同一棵 Trace 树的子节点：
+
+```ts
+const chordCtx = withTelemetry(turnSpan, BACKGROUND_CONTEXT);
+await traceIn(
+	{ name: "tool.run", attributes: { tool: "shell" } },
+	async (toolCtx) => {
+		durationHistogram.record(35, { tool: "shell" }, toolCtx.telemetry);
+	},
+	chordCtx,
+);
+```
+
+## 跨进程只读诊断：`openTelemetryStore()`
+
+`@earendil-works/chord/telemetry-sqlite/node` 提供的 `openTelemetryStore(dbPath)` 以 SQLite **只读模式**打开遥测文件（不会建表、不会迁移版本、也不会抢写锁），非常适合 CLI 诊断工具并发查询：
+
+- `findTraces({ limit, cursor })`：按时间倒序分页返回完整 `StoredTrace[]` 与不透明 `cursor`；
+- `findTraces({ errors: true, attributes, name })`：精准筛选含错误 Span 或匹配特定属性的 Trace；
+- `getTrace(traceId)` + `renderTrace(trace.spans)`：还原并渲染单条 Trace 的完整时间线森林；
+- `findMetrics({ name, attributes, startMin, startMax })`：查询 10 秒窗口聚合后的指标行。
+
+## 交互演示
+
+点击下方按钮，观察 SQLite 遥测缓冲写入与只读离线诊断的完整输出：
+
+<PiTelemetrySqliteDemo client:load />
+
+> [!NOTE]
+>
+> **第 12 章收官与第 13 章衔接**：到这里，我们已经用官方 `@earendil-works/pi-telemetry` 与 `@earendil-works/chord/telemetry-sqlite` 走通了 Span 传播、树形渲染、类型化 Schema/指标以及 SQLite 落盘与离线查询。下一章（第 13 章）我们将从零实现零依赖的 `packages/nano-pi-telemetry`，并用本章同款场景与断言逐节验收。
+
+> [!PRACTICE]
+>
+> 1. 检出练习分支并先运行一次示范脚本与基线测试：
+>    ```bash
+>    git checkout -b practice/12.3 12.3-learn
+>    pnpm dev
+>    pnpm test:run examples/hello-pi-telemetry/sqlite-store/sqlite-store.test.ts
+>    ```
+> 2. 打开 `examples/hello-pi-telemetry/sqlite-store/sqlite-store.ts`，补全 `runOfflineDiagnosticsExercise(dbPath)`（并删除临时的 `biome-ignore` 与占位语句）：
+>    - 用 `openTelemetryStore(dbPath)` 打开只读库并在 `try/finally` 中关闭；
+>    - 循环调用 `reader.findTraces({ limit: 1, cursor })` 直到不再返回 `cursor`，收集全部 `traceId`；
+>    - 用 `reader.findTraces({ errors: true })` 定位错误 Trace，并用 `reader.getTrace()` + `renderTrace()` 渲染错误树；
+>    - 用 `reader.findMetrics({ name: "tool.duration_ms", attributes: { tool: "shell" } })` 读取聚合统计。
+> 3. 将 `examples/hello-pi-telemetry/sqlite-store/sqlite-store.test.ts` 中的 `it.skip` 改为 `it`，运行验收测试：
+>    ```bash
+>    pnpm test:run examples/hello-pi-telemetry/sqlite-store/sqlite-store.test.ts
+>    ```
+>    预期现象：2 条测试全部通过，翻页收集到 3 条独立 Trace，错误诊断树包含 `沙箱权限被拒绝`，且 `shellLatency` 聚合统计为 `{ count: 2, sum: 120, min: 35, max: 85 }`。
+
+<LessonSolution slug="12.3-pi-telemetry-sqlite" tag="12.3-solution" />
