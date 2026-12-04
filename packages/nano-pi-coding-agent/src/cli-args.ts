@@ -17,6 +17,7 @@ export type ParsedCliArgs = {
 	excludeTools: string[];
 	prompt?: string;
 	help: boolean;
+	version: boolean;
 };
 
 /** 返回 `nano-pi` CLI 的简洁帮助信息。 */
@@ -38,6 +39,7 @@ export function formatCliHelp(): string {
 		"扩展与工具选项：",
 		"  -e, --extension <path>   加载外部扩展脚本（可重复指定）",
 		"  --exclude-tool <name>    静态裁剪指定工具（可重复指定）",
+		"  -v, --version            显示版本号",
 		"  -h, --help               显示帮助信息",
 	].join("\n");
 }
@@ -65,6 +67,7 @@ export function parseCliArgs(
 	let noSession = false;
 	let offline = false;
 	let help = false;
+	let version = false;
 	const extensions: string[] = [];
 	const excludeTools: string[] = [];
 	const positional: string[] = [];
@@ -84,6 +87,8 @@ export function parseCliArgs(
 		}
 		if (token === "-h" || token === "--help") {
 			help = true;
+		} else if (token === "-v" || token === "--version") {
+			version = true;
 		} else if (token === "-p" || token === "--print") {
 			print = true;
 		} else if (token === "--no-session") {
@@ -134,5 +139,6 @@ export function parseCliArgs(
 		excludeTools,
 		prompt,
 		help,
+		version,
 	};
 }

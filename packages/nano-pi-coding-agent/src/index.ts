@@ -79,6 +79,13 @@ export {
 	SettingsManager,
 } from "./core/settings.ts";
 export {
+	isBunBinaryUrl,
+	main,
+	readUserModelConfig,
+	resolveCliVersion,
+	type UserModelConfig,
+} from "./main.ts";
+export {
 	createInteractiveTui,
 	createInteractiveUIContext,
 	formatSessionTreeLines,

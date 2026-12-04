@@ -1,13 +1,33 @@
 {
 	"name": "nano-pi-coding-agent",
+	"version": "0.1.0",
 	"private": true,
 	"type": "module",
+	"files": [
+		"dist"
+	],
 	"exports": {
 		".": "./src/index.ts",
 		"./cli": "./src/cli.ts"
 	},
 	"bin": {
 		"nano-pi": "./src/cli.ts"
+	},
+	"publishConfig": {
+		"exports": {
+			".": {
+				"types": "./dist/index.d.ts",
+				"import": "./dist/index.js"
+			},
+			"./cli": "./dist/cli.js"
+		},
+		"bin": {
+			"nano-pi": "./dist/cli.js"
+		}
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json",
+		"build:binary": "node scripts/build-binary.ts"
 	},
 	"dependencies": {
 		"nano-pi-agent-core": "workspace:*",

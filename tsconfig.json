@@ -10,5 +10,6 @@
 		"resolveJsonModule": true,
 		"erasableSyntaxOnly": true
 	},
-	"include": ["examples/**/*.ts", "packages/**/*.ts", "scripts/**/*.ts", "src/**/*.ts"]
+	"include": ["examples/**/*.ts", "packages/**/*.ts", "scripts/**/*.ts", "src/**/*.ts"],
+	"exclude": ["**/dist"]
 }

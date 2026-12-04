@@ -1,8 +1,23 @@
 {
 	"name": "nano-pi-tui",
+	"version": "0.1.0",
 	"private": true,
 	"type": "module",
+	"files": [
+		"dist"
+	],
 	"exports": {
 		".": "./src/index.ts"
+	},
+	"publishConfig": {
+		"exports": {
+			".": {
+				"types": "./dist/index.d.ts",
+				"import": "./dist/index.js"
+			}
+		}
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json"
 	}
 }
