@@ -1,0 +1,70 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "13. 实现 nano-pi-telemetry"
+description: "零第三方依赖从零实现 nano-pi-telemetry（契约、内存适配器、时间线渲染器与类型化 Schema/指标引擎），并在 nano-chord 中补齐 SQLite 遥测落盘与只读查询扩展。"
+---
+
+第 12 章通过官方 `@earendil-works/pi-telemetry` 与 `@earendil-works/chord/telemetry-sqlite` 走通了 Span 传播、树形渲染、编译期强类型 Schema、三类指标与 SQLite 离线诊断。本章我们按与官方完全一致的包边界，从零实现零依赖的 **`packages/nano-pi-telemetry`**，并在 **`packages/nano-chord`** 中补齐 `context` 遥测衔接与 `telemetry-sqlite` 持久化扩展，最后在 `examples/hello-nano-pi-telemetry/` 中用第 12 章同款场景与断言逐节验收。
+
+## 模块架构与包边界
+
+为了与第 14–15 章的 `nano-pi-durable` 无缝对接，本章的依赖拓扑与官方 Pi 保持 1:1 一致：
+
+- **`packages/nano-pi-telemetry`（零依赖）**：
+  - `nano-pi-telemetry`：主入口，导出全部遥测接口（`TelemetryContext`、`TelemetrySpan`、`TelemetryMetrics`、`TelemetryPropagation`、`TelemetryStore`）、`NOOP_TELEMETRY_CONTEXT` / `NOOP_TELEMETRY_METRICS`、类型化 Schema 工具（`defineTelemetrySchema`、`createTypedSpanStarter`、`createTypedMetrics`）与内存参考实现（`telemetryNow`、`InMemoryTelemetryContext`）。
+  - `nano-pi-telemetry/render`：时间线森林渲染器（`renderTrace`），支持微秒级耗时与控制字符转义。
+- **`packages/nano-chord`（新增 `nano-pi-telemetry` 工作区依赖）**：
+  - `nano-chord/context`：在原有 `abortSignal` 基础上补齐 `telemetry`、`withTelemetry()` 与 `traceIn()`。
+  - `nano-chord/telemetry-sqlite`：导出 `createSqliteTelemetry()`（内存缓冲、周期/手动 `flush()` 与 `close()` 刷盘、10 秒指标时间桶聚合与背压丢弃计数）。
+  - `nano-chord/telemetry-sqlite/node`：导出 `openTelemetryStore()`（SQLite 只读模式并发查询，支持 `findTraces`、`errors: true`、`cursor` 翻页、`getTrace` 与 `findMetrics`）。
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 38
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    subgraph NanoTelemetry["packages/nano-pi-telemetry（零依赖）"]
+        Types["types（契约接口）"]
+        Noop["noop（空实现）"]
+        Schema["schema（类型化 Span 与指标引擎）"]
+        Memory["memory（telemetryNow 与 InMemoryTelemetryContext）"]
+        Render["render（renderTrace 森林渲染）"]
+
+        Noop --> Types
+        Schema --> Types
+        Memory --> Types
+        Render --> Types
+    end
+
+    subgraph NanoChordExt["packages/nano-chord（遥测扩展）"]
+        ChordCtx["context（withTelemetry / traceIn）"]
+        SqliteRec["telemetry-sqlite（createSqliteTelemetry）"]
+        SqliteNode["telemetry-sqlite/node（openTelemetryStore）"]
+        NodeSqlite["sqlite/node（node:sqlite）"]
+
+        ChordCtx --> Types
+        SqliteRec --> Memory
+        SqliteRec --> NodeSqlite
+        SqliteNode --> SqliteRec
+        SqliteNode --> NodeSqlite
+    end
+```
+
+> [!NOTE]
+>
+> **教学精简取舍**：为了保持实现精炼聚焦，同时完整覆盖第 12 章全部断言与第 14–15 章 Durable Agent Harness 所需能力，本章明确省略了两块仅用于多进程集群与历史兼容的细节：
+> - 省略官方 `chord/telemetry-ingest`（跨 Worker/Page 批量上报与限流切面）；
+> - 省略 SQLite 遥测库旧版 v1→v2 时间戳格式迁移分支，直接采用微秒级时间戳表结构。
+
+## 本章路线
+
+- **13.1 实现遥测契约、内存适配器与树形渲染**。搭建 `packages/nano-pi-telemetry` 与 `examples/hello-nano-pi-telemetry`，实现核心接口、`telemetryNow()`、`InMemoryTelemetryContext`（父子 Span、事件、错误自动捕获、`inject()`/`extract()` 传播、`addLink()`、`findTraces()`/`getTrace()`）与 `renderTrace()`，用 `12.1` 同款断言验收。
+- **13.2 实现类型化 Schema 引擎、指标与 NOOP**。实现 `NOOP_TELEMETRY_CONTEXT` / `NOOP_TELEMETRY_METRICS`、`defineTelemetrySchema()`、零运行开销的 `createTypedSpanStarter()`（含精确属性检查与多 Schema 重名检测）以及 `createTypedMetrics()`（`counter` / `upDownCounter` / `histogram` 及上下文绑定），用 `12.2` 同款断言验收。
+- **13.3 实现 `nano-chord` 的 SQLite 遥测落盘与只读查询**。扩展 `nano-chord/context` 支持 `withTelemetry()` / `traceIn()`，实现 `createSqliteTelemetry()` 的缓冲批量落盘、10 秒指标时间桶聚合与背压计数，以及 `openTelemetryStore()` 的 SQLite 只读游标查询，用 `12.3` 同款断言验收。
