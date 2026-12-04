@@ -29,7 +29,7 @@ const ORTHOGONAL_PACKAGES = [
 ];
 
 describe("nano-pi 多包构建（SDK publish-ready）与独立 CLI 二进制打包", () => {
-	it.skip("纯函数验收：isBunBinaryUrl()、resolveCliVersion()、--version 解析与 buildBunCompileArgs()", () => {
+	it("纯函数验收：isBunBinaryUrl()、resolveCliVersion()、--version 解析与 buildBunCompileArgs()", () => {
 		// 1. Bun 编译态虚拟文件系统路径判定（对齐官方 pi config.ts）。
 		expect(isBunBinaryUrl("file:///$bunfs/root/cli.ts")).toBe(true);
 		expect(isBunBinaryUrl("file:///~BUN/root/cli.ts")).toBe(true);
@@ -90,7 +90,7 @@ describe("nano-pi 多包构建（SDK publish-ready）与独立 CLI 二进制打�
 		}
 	});
 
-	it.skip("多包库构建：pnpm build 按拓扑顺序为 5 个正交子包产出 dist/*.js + .d.ts + .d.ts.map 且可作为 SDK 导入", async () => {
+	it("多包库构建：pnpm build 按拓扑顺序为 5 个正交子包产出 dist/*.js + .d.ts + .d.ts.map 且可作为 SDK 导入", async () => {
 		execFileSync("pnpm", ["build"], {
 			cwd: repoRoot,
 			stdio: "pipe",
@@ -119,7 +119,7 @@ describe("nano-pi 多包构建（SDK publish-ready）与独立 CLI 二进制打�
 		expect(typeof sdk.runInteractiveMode).toBe("function");
 	});
 
-	it.skip("独立原生二进制：bun build --compile 产出单文件 nano-pi，在脱离仓库的隔离目录中完成 --version 与 RPC 握手", async () => {
+	it("独立原生二进制：bun build --compile 产出单文件 nano-pi，在脱离仓库的隔离目录中完成 --version 与 RPC 握手", async () => {
 		if (!isBunAvailable()) {
 			// 未安装 bun 的纯 Node 环境安全跳过，不阻塞仓库基础测试。
 			return;

@@ -18,12 +18,8 @@ declare const __NANO_PI_VERSION__: string | undefined;
  * 判断模块 URL 是否位于 Bun 单文件编译二进制的虚拟文件系统中（对齐官方 `pi` 的 `config.ts`）：
  * Bun 编译产物的 `import.meta.url` 会包含 `"$bunfs"`、`~BUN` 或 `%7EBUN`。
  */
-export function isBunBinaryUrl(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	metaUrl: string,
-): boolean {
-	// TODO: 判定 metaUrl 是否包含 "$bunfs"、"~BUN" 或 "%7EBUN"
-	throw new Error("TODO: 尚未实现 isBunBinaryUrl()");
+export function isBunBinaryUrl(metaUrl: string): boolean {
+	return metaUrl.includes("$bunfs") || metaUrl.includes("~BUN") || metaUrl.includes("%7EBUN");
 }
 
 /**
@@ -32,8 +28,9 @@ export function isBunBinaryUrl(
  * - 否则在源码开发直跑模式下返回 `"0.1.0-dev"`，避免二进制运行时再去磁盘寻找 `package.json`。
  */
 export function resolveCliVersion(): string {
-	// TODO: 读取编译期注入的 __NANO_PI_VERSION__，未注入时回退为 "0.1.0-dev"
-	throw new Error("TODO: 尚未实现 resolveCliVersion()");
+	return typeof __NANO_PI_VERSION__ === "string" && __NANO_PI_VERSION__.length > 0
+		? __NANO_PI_VERSION__
+		: "0.1.0-dev";
 }
 
 /** 用户级 `<agentDir>/models.json` 的简化模型配置结构。 */

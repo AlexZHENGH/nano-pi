@@ -1,9 +1,4 @@
-import {
-	// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到 execFileSync，完成后删除这一行
-	execFileSync,
-	spawnSync,
-} from "node:child_process";
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后将用到 existsSync 与 mkdirSync，完成后删除这一行
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -54,9 +49,17 @@ export function buildBunCompileArgs(options: {
 	outFile: string;
 	version: string;
 }): string[] {
-	// TODO: 按上述顺序拼装 bun build --compile 参数数组
-	void options;
-	throw new Error("TODO: 尚未实现 buildBunCompileArgs()");
+	return [
+		"build",
+		"--compile",
+		"--no-compile-autoload-bunfig",
+		"--no-compile-autoload-dotenv",
+		"--define",
+		`__NANO_PI_VERSION__=${JSON.stringify(options.version)}`,
+		options.entryFile,
+		"--outfile",
+		options.outFile,
+	];
 }
 
 /**
@@ -66,16 +69,25 @@ export function buildBinary(options: BuildBinaryOptions = {}): BuildBinaryResult
 	const entryFile = resolve(options.entryFile ?? join(packageDir, "src/cli.ts"));
 	const outFile = resolve(options.outFile ?? join(packageDir, "dist/nano-pi"));
 	const version = options.version ?? readPackageVersion();
-	// 1. 先检查 isBunAvailable()，未安装 bun 时抛出带安装提示的清晰错误；
-	// 2. 用 mkdirSync(dirname(outFile), { recursive: true }) 确保输出目录存在；
-	// 3. 调用 buildBunCompileArgs({ entryFile, outFile, version }) 得到参数数组，
-	//    用 execFileSync("bun", args, { cwd: packageDir, stdio: "inherit" }) 执行打包；
-	// 4. 校验 existsSync(outFile) 为 true 后返回 { outFile, version, args }。
-	// TODO: 实现单文件原生二进制构建与产物存在性校验
-	void entryFile;
-	void outFile;
-	void version;
-	throw new Error("TODO: 尚未实现 buildBinary()");
+
+	if (!isBunAvailable()) {
+		throw new Error(
+			"未检测到 bun，无法编译独立 CLI 二进制；请先安装 Bun（https://bun.sh）后重试。",
+		);
+	}
+
+	mkdirSync(dirname(outFile), { recursive: true });
+	const args = buildBunCompileArgs({ entryFile, outFile, version });
+	execFileSync("bun", args, {
+		cwd: packageDir,
+		stdio: "inherit",
+	});
+
+	if (!existsSync(outFile)) {
+		throw new Error(`bun build --compile 未生成预期二进制文件：${outFile}`);
+	}
+
+	return { outFile, version, args };
 }
 
 const invokedDirectly = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
