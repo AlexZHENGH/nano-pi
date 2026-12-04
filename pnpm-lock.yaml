@@ -309,6 +309,16 @@ importers:
         specifier: workspace:*
         version: link:../../packages/nano-pi-tui
 
+  examples/hello-nano-pi-telemetry:
+    dependencies:
+      nano-pi-telemetry:
+        specifier: workspace:*
+        version: link:../../packages/nano-pi-telemetry
+    devDependencies:
+      vitest:
+        specifier: 5.1.0
+        version: 5.1.0(@types/node@24.10.0)(vite@7.3.8(@types/node@24.10.0)(jiti@2.7.0)(yaml@2.9.0))
+
   examples/hello-nano-pi-tui:
     dependencies:
       nano-pi-agent-core:
@@ -430,6 +440,8 @@ importers:
         version: link:../nano-pi-tui
 
   packages/nano-pi-schema: {}
+
+  packages/nano-pi-telemetry: {}
 
   packages/nano-pi-tui: {}
 
