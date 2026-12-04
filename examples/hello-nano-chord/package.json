@@ -1,0 +1,16 @@
+{
+	"name": "hello-nano-chord",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:objects",
+		"dev:objects": "node objects/cli.ts",
+		"test:run": "vitest run"
+	},
+	"dependencies": {
+		"nano-chord": "workspace:*"
+	},
+	"devDependencies": {
+		"vitest": "5.1.0"
+	}
+}
