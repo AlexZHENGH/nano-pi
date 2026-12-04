@@ -1,0 +1,89 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "12.1 Span、上下文传播与树形渲染"
+description: "使用 @earendil-works/pi-telemetry 的 InMemoryTelemetryContext 掌握 startSpan、事件、错误状态、inject/extract 跨边界传播、addLink 跨 Trace 关联与 renderTrace 时间线森林渲染。"
+---
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiTelemetrySpansDemo from "../../components/PiTelemetrySpansDemo.tsx";
+
+日志只能告诉我们“某一行代码在某个时刻执行了”，却很难还原异步并发、重试与跨进程调用之间的因果结构。本节通过 `@earendil-works/pi-telemetry` 的内存参考适配器 `InMemoryTelemetryContext` 与 `@earendil-works/pi-telemetry/render` 的 `renderTrace()`，掌握最核心的四组追踪原语：
+
+- **父子 Span（`startSpan()`）**：每个 `TelemetrySpan` 本身也是 `TelemetryContext`，在回调内继续调用 `span.startSpan()` 即可自动建立父子关系；回调正常返回时自动标为 `status: "ok"`，抛出异常时自动捕获错误名称与消息并标为 `status: "error"`，同时把原异常继续向外抛出。
+- **事件与动态属性（`addEvent()` / `setAttributes()`）**：`addEvent()` 记录 Span 生命周期中的离散时间点（如首字到达 `first_token`），时间偏移精确到微秒；`setAttributes()` 补充结束前才得知的结果属性（如 `output_tokens`）。
+- **跨边界上下文传播（`inject()` / `extract()`）**：`inject(span)` 导出纯字符串键值对 `TelemetryCarrier`（可直接经 JSON 序列化跨进程或 Worker 传输）；接收端调用 `extract(carrier)` 还原父上下文，再 `startSpan()` 即可无缝接续同一条 Trace。
+- **跨 Trace 因果关联（`addLink()`）**：当一个异步收尾或批处理流程需要独立成 Trace（避免把主 Trace 无限拉长），但又想保留因果指向时，用 `span.addLink({ context, attributes })` 建立非嵌套的跨 Trace 链接。
+
+## 示范：记录一次完整的 Agent 回合链路
+
+在 `examples/hello-pi-telemetry/spans/spans.ts` 中，`runTurnTraceDemo()` 模拟了一次带重试与模拟 Worker 的 Agent 回合：
+
+```ts
+await telemetry.startSpan(
+	{ name: "agent.turn", attributes: { session: "S1", turn: 1 } },
+	async (turnSpan) => {
+		await turnSpan.startSpan(
+			{ name: "llm.request", attributes: { model: "mock-sonnet" } },
+			async (llmSpan) => {
+				llmSpan.addEvent("first_token", { chunk_bytes: 16 });
+				llmSpan.setAttributes({ output_tokens: 42 });
+			},
+		);
+
+		try {
+			await turnSpan.startSpan(
+				{ name: "tool.exec", attributes: { tool: "shell", attempt: 1 } },
+				async () => {
+					throw new Error("命令退出码 1");
+				},
+			);
+		} catch {}
+
+		await turnSpan.startSpan(
+			{ name: "tool.exec", attributes: { tool: "shell", attempt: 2 } },
+			async (retrySpan) => {
+				const carrier = telemetry.inject(retrySpan);
+				const remoteParent = telemetry.extract(carrier);
+				await remoteParent.startSpan(
+					{ name: "worker.exec", attributes: { worker: "sandbox-1" } },
+					async (workerSpan) => {
+						workerSpan.addEvent("process_spawned", { pid: 4096 });
+						workerSpan.setAttributes({ exit_code: 0 });
+					},
+				);
+			},
+		);
+	},
+);
+```
+
+结束后调用 `const { traces } = await telemetry.findTraces()`，把 `traces[0].spans` 交给 `renderTrace()`，就能按开始时间与父子层级输出一棵直观的时间线森林：
+
+- `· event (+0.24ms)` 表示挂在父 Span 下的瞬时事件与相对偏移；
+- `error Error: 命令退出码 1` 标出异常退出；
+- `→ link trace ... span ...` 标出 `addLink()` 建立的跨 Trace 关联。
+
+## 交互演示
+
+点击下方按钮，观察回合追踪树形输出与跨 Trace 因果关联效果：
+
+<PiTelemetrySpansDemo client:load />
+
+> [!PRACTICE]
+>
+> 1. 检出练习分支并先运行一次示范脚本与基线测试：
+>    ```bash
+>    git checkout -b practice/12.1 12.1-learn
+>    pnpm dev
+>    pnpm test:run examples/hello-pi-telemetry/spans/spans.test.ts
+>    ```
+> 2. 打开 `examples/hello-pi-telemetry/spans/spans.ts`，按注释要求补全 `runLinkedBatchExercise()`：
+>    - 启动主 Span `"session.request"` 并通过 `inject()` / `extract()` 派生子 Span `"worker.job"`（记录事件 `indexed` 与属性 `ok: true`）；
+>    - 主 Span 结束后，在根 `telemetry` 上另起一条独立 Trace `"audit.flush"`，通过 `addLink({ context: mainSpan, attributes: { reason: "follow_up" } })` 关联主 Span；
+>    - 用 `findTraces()` 收集全部 Trace，并通过 `renderTrace()` 渲染所有 Span。
+> 3. 将 `examples/hello-pi-telemetry/spans/spans.test.ts` 中的 `it.skip` 改为 `it`，运行验收测试：
+>    ```bash
+>    pnpm test:run examples/hello-pi-telemetry/spans/spans.test.ts
+>    ```
+>    预期现象：2 条测试全部通过，`traceCount === 2`，`audit.flush` 的 `linkTargetTraceId` 与主流程 `traceId` 一致，且渲染文本包含缩进的 `worker.job` 与 `→ link trace`。
+
+<LessonSolution slug="12.1-pi-telemetry-spans" tag="12.1-solution" />
