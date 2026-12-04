@@ -3,12 +3,14 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:schema-metrics",
+		"dev": "pnpm run dev:sqlite-store",
 		"dev:spans": "node spans/cli.ts",
 		"dev:schema-metrics": "node schema-metrics/cli.ts",
+		"dev:sqlite-store": "node sqlite-store/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {
+		"@earendil-works/chord": "1.8.0",
 		"@earendil-works/pi-telemetry": "1.8.0"
 	},
 	"devDependencies": {

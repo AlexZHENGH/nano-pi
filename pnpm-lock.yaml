@@ -367,6 +367,9 @@ importers:
 
   examples/hello-pi-telemetry:
     dependencies:
+      '@earendil-works/chord':
+        specifier: 1.8.0
+        version: 1.8.0(esbuild@0.28.2)(ws@8.23.0)
       '@earendil-works/pi-telemetry':
         specifier: 1.8.0
         version: 1.8.0
