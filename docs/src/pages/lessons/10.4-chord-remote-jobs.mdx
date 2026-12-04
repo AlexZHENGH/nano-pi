@@ -1,0 +1,234 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "10.4 跨进程链接、身份视图与作业"
+description: "通过 Notes 远程合约与 ShellJob 作业掌握 hostKind()、remote() 与 ticks 权限裁剪、memoryLinkPair() 跨宿主连接与 Principal 盖章，以及 defineJob() 的 start/run/finish 执行模型。"
+---
+
+import ChordRemoteJobsDemo from "../../components/ChordRemoteJobsDemo.tsx";
+import LessonSolution from "../../components/LessonSolution.astro";
+
+前三节的对象全部用 `local()` 声明，只活在单个宿主内部，而且方法调用都是同步等待结果返回的。但在真实的跨进程应用里，我们既需要让不同身份的远端客户端（如 `owner` 与 `guest`）接入同一个服务端宿主、各自看到按权限裁剪后的实时视图，也需要发起脱离单次调用生命周期、由宿主异步托管执行的作业（`Job`）。
+
+`@earendil-works/chord` 用 **远程合约**（`remote()`）、**链接与调用身份**（`Link` 与 `Principal`）以及 **作业**（`defineJob()`）把这两件事统一起来。本节先通过 `Notes` 与 `ShellJob` 示范走通完整机制，再在练习中实现 `BuildRunner`。
+
+## 核心概念
+
+- **`hostKind()` 与宿主地址**：在多宿主架构中，每个服务角色通过 `hostKind("server")` 声明宿主类型，并在 `createHost({ address: Server() })` 时绑定地址。远程合约必须写明 `hostAddress`，客户端宿主据此自动路由。
+- **`remote()` 合约与 `ticks`**：跨进程对象用 `remote()` 声明（`local()` 对象永远不跨链接）。合约可定义 `ticks` 权限标签（例如 `author: { gives: ["authored", "add"] }`），只有被服务端 `admit` 授予对应标签的调用方，其活引用上才会暴露这些状态与方法。
+- **链接（Link）与身份（Principal）**：两个宿主通过 `Link` 相连（本地测试用 `memoryLinkPair()`，跨进程用 `ipcLink` 或 `webSocketLink`）。服务端在 `server.accept(link, { principal })` 时为连接盖上调用方身份，调用方无法自行伪造；每个远端调用方按 `Principal` 拿到的是一份独立的权限视图，底层则共享同一份本地 `local()` 存储。
+- **作业（Job）**：用 `defineJob()` 定义脱离单次请求生命周期、由宿主异步托管运行的作业。注意它未必是用户看不见的“后台静默任务”——例如向终端实时推送输出的 `ShellJob`，对用户而言就是屏幕正中央的前台主流程。为了避免数据库事务被长耗时操作锁死，作业分为三个阶段执行：**`start`**（在事务内记录启动意图）、**`run`**（在事务外执行耗时副作用，可随时更新作业自己的状态文档）、**`finish`**（无论正常完成还是中途被 `abort()` 中止，都在一笔事务内把最终结果原子写回业务文档）。
+- **幂等键（`key`）与并发限制（`concurrency`）**：调用 `job.start(args, ctx, { key: requestId })` 时，相同 `key` 的重试会直接返回同一个运行实例 ID 而不会重复启动；`concurrency: 1` 则保证同一时刻只跑一个实例，阻止并发冲突。
+
+```mermaid
+flowchart TD
+    Owner["ownerHost"] --> Link1["Link (owner)"]
+    Guest["guestHost"] --> Link2["Link (guest)"]
+    Link1 --> Server["serverHost"]
+    Link2 --> Server
+    Server --> View["Notes (remote + admit)"]
+    View --> Store["NoteStore (local)"]
+    Server --> Job["ShellJob (start -> run -> finish)"]
+```
+
+## 用 `remote()` + `ticks` 构建按身份裁剪的远程视图
+
+经典做法是把完整数据放进不跨链接的 `local()` 存储对象（`NoteStore`），再在外面套一层 `remote()` 合约（`Notes`），按调用方 `Principal` 裁剪字段与方法：
+
+```ts
+import {
+	allow,
+	arr,
+	constant,
+	defineFacet,
+	hostKind,
+	int,
+	mapShared,
+	method,
+	obj,
+	remote,
+	str,
+} from "@earendil-works/chord";
+
+export type AppPrincipal =
+	| { kind: "owner" }
+	| { kind: "guest"; session: string }
+	| { kind: "server" };
+
+export const Server = hostKind("server");
+const NoteSchema = obj({ text: str(), author: str() });
+const PublicNoteSchema = obj({ text: str() });
+
+export const Notes = remote("example.notes", {
+	version: 1,
+	params: { session: str() },
+	hostAddress: () => Server(),
+	state: {
+		notes: arr(PublicNoteSchema),
+		count: int(),
+		authored: arr(NoteSchema),
+	},
+	methods: { add: method(obj({ text: str() })) },
+	ticks: { author: { gives: ["authored", "add"] } },
+});
+
+const redactNote = mapShared((note: { text: string; author: string }) => ({
+	text: note.text,
+}));
+
+export function createNotesFacet() {
+	return defineFacet<AppPrincipal>((host) => {
+		host.serve(
+			Notes,
+			({ session }, principal, _admitted, self) => {
+				const store = self.get(NoteStore, { session });
+				return {
+					notes: self.derive([store.notes], ([list]) => redactNote(list)),
+					count: self.derive([store.notes], ([list]) => list.length),
+					authored: () => store.notes,
+					add: async ({ text }, ctx) =>
+						store.add({ text, author: principal.kind }, ctx),
+				};
+			},
+			{
+				admit: (_params, principal) =>
+					constant(
+						principal.kind === "guest"
+							? allow({})
+							: allow({ granted: ["author"] }),
+					),
+			},
+		);
+	});
+}
+```
+
+用 `memoryLinkPair()` 连接服务端与两个客户端宿主时，服务端在 `accept()` 中为每条链接盖上对应 `Principal`：
+
+```ts
+import { createHost, memoryLinkPair } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+
+const server = createHost<AppPrincipal>({
+	address: Server(),
+	principal: { kind: "server" },
+	onError: (error) => console.error(error),
+});
+const guestHost = createHost<AppPrincipal>({
+	onError: (error) => console.error(error),
+});
+
+const [up, down] = memoryLinkPair();
+server.accept(
+	up,
+	{ principal: { kind: "guest", session: "S1" } },
+	BACKGROUND_CONTEXT,
+);
+guestHost.connect(down, { principal: { kind: "server" } }, BACKGROUND_CONTEXT);
+await guestHost.load([], BACKGROUND_CONTEXT);
+```
+
+这样 `owner` 拿到的活引用上 `granted` 包含 `"author"`，可以调用 `add()`；而 `guest` 的 `guestNotes.add` 为 `undefined`，只能实时接收服务端推过来的脱敏 `notes` 副本。
+
+## 用 `defineJob()` 实现作业（`Job`）
+
+对于耗时命令、外部 API 请求或长时构建，绝不能在 `self.tx()` 事务里执行副作用。使用 `defineJob()` 将意图、执行与收尾清晰拆开：
+
+```ts
+import {
+	defineDocument,
+	defineJob,
+	int,
+	obj,
+	str,
+} from "@earendil-works/chord";
+
+const ShellStateDoc = defineDocument("example.shell.state", {
+	schema: obj({ output: str() }),
+	version: 1,
+	initial: () => ({ output: "" }),
+});
+
+export const ShellJob = defineJob("example.shell", {
+	version: 1,
+	args: obj({ command: str(), steps: int() }),
+	result: obj({ exit: int(), output: str() }),
+	state: ShellStateDoc,
+	concurrency: 1,
+});
+```
+
+在 `host.serve()` 中通过 `self.job(ShellJob, { run, finish })` 挂载实现：
+
+```ts
+export function attachShellJob(
+	self: Parameters<Parameters<typeof host.serve>[1]>[1],
+) {
+	const entries = self.document(ShellEntriesDoc);
+	return self.job(ShellJob, {
+		run: async ({ command, steps }, ctx) => {
+			let output = "";
+			try {
+				for (let step = 1; step <= steps; step++) {
+					await sleep(20, ctx);
+					output += `${command}#${step}\n`;
+					await ctx.state.change((draft) => {
+						draft.output = output;
+					}, ctx);
+				}
+				return { exit: 0, output };
+			} finally {
+				// 被 abort 中止时，finally 依然能把最新输出刷入 state 供 finish 读取。
+				await ctx.state.change((draft) => {
+					draft.output = output;
+				}, ctx);
+			}
+		},
+		finish: async (outcome, tx) => {
+			const lines = outcome.state.output.split("\n").filter(Boolean).length;
+			const summary =
+				outcome.kind === "done"
+					? `${outcome.args.command}: done (${lines} steps)`
+					: `${outcome.args.command}: aborted (${lines} steps)`;
+			(await tx.draft(entries)).list.push(summary);
+		},
+	});
+}
+```
+
+启动任务时传入 `{ key: requestId }` 即可实现幂等去重；调用 `await shell.abort(id, ctx)` 会中断正在等待的 `sleep(20, ctx)`，并在 `finally` 刷完状态后自动进入 `finish` 事务完成收尾。
+
+点击下方按钮，分别观察远程身份视图的权限裁剪与同步，以及作业的去重、单并发与中止收尾：
+
+<ChordRemoteJobsDemo client:load />
+
+> [!NOTE]
+>
+> **第 10 章收官与后续章节的衔接**：到这里，我们已经用官方 `@earendil-works/chord` 完整走通了支撑 Durable Agent Harness 的全部四块核心原语——对象合约与活引用（`10.1`）、事务文档与差分监听（`10.2`）、SQLite 存储与重启恢复（`10.3`）、跨进程链接与作业（`10.4`）。第 11 章我们将从零实现精简版的 `packages/nano-chord` 并用这四节的断言验收；第 12–13 章将学习并从零实现可观测性遥测 `pi-telemetry`（含 Chord 的 SQLite 遥测落盘）；第 14–15 章则把 `pi-ai`、`chord` 与 `pi-telemetry` 汇合在一起，打造完整的持久化 Agent Harness。
+
+> [!PRACTICE]
+>
+> 切到本课起始分支并安装依赖：
+>
+> ```sh
+> git switch -c solve/10.4 10.4-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 先运行 `pnpm dev` 观察 `Notes` 远程身份视图与 `ShellJob` 作业的示范输出，再打开 `examples/hello-chord/remote-jobs/remote-jobs.ts`，为预定义的 `BuildStore` 与 `BuildRoom` 补全两处 `TODO`（补齐后删除临时的 `biome-ignore` 注释）：
+>
+> 1. 在 `createBuildFacet()` 中注册 `BuildStore` 与 `BuildRoom`：
+>    - `BuildStore` 内用 `self.job(BuildJob, { run, finish })` 实现构建任务：`run` 循环 `steps` 次，每次 `await sleep(20, ctx)` 后递增并写入 `ctx.state` 的 `completedSteps`；`finish` 按 `outcome.kind === "done"` 向 `BuildLogsDoc` 追加 `` `${target}: done (${completedSteps})` `` 或 `` `${target}: aborted (${completedSteps})` ``；对外暴露 `trigger`（传 `{ key: requestId }` 启动任务返回 `id`）与 `cancel`（调用 `job.abort`）。
+>    - `BuildRoom` 复用 `self.get(BuildStore, {})`，在 `admit` 中仅给 `principal.kind === "owner"` 授予 `allow({ granted: ["operator"] })`，其余身份返回 `allow({})`。
+> 2. 在 `runRemoteBuildExercise()` 中创建服务端 Host 与 `owner`、`guest` 两个客户端 Host（各用 `memoryLinkPair()` 连接），验证 `guest.trigger === undefined`，用 `owner` 连续两次以相同 `requestId: "b1"` 触发 `{ target: "web", steps: 2 }` 验证去重并等待完成，再触发长任务 `{ target: "cli", steps: 20, requestId: "b2" }` 并在中途 `cancel`，最终从 `guest` 侧读取同步过来的 `logs` 并关闭全部宿主。
+>
+> 然后打开 `examples/hello-chord/remote-jobs/remote-jobs.test.ts`，将两条 `it.skip` 改为 `it`，运行以下命令验证：
+>
+> ```sh
+> pnpm dev
+> pnpm test:run
+> pnpm check
+> ```
+>
+> 期望现象：`pnpm dev` 在 `练习流程（BuildRunner）` 下打印 `guestCanTrigger: false`、`dedupedSameId: true` 与包含 `web: done (2)` 和 `cli: aborted (...)` 的 `guestLogs`；全部测试与检查通过。
+
+<LessonSolution slug="10.4-chord-remote-jobs" tag="10.4-solution" />
