@@ -1,0 +1,14 @@
+## 解答思路
+
+1. **`diffValues()` 分类型求最小差分**：
+   - 相同值直接返回空数组；
+   - 非根节点字符串若 `next.startsWith(prev)`，直接返回 `["a", path, next.slice(prev.length)]`；
+   - 数组先从两端扫描最长公共前缀与后缀，只对中间真正变化的一段产出单条 `["p", path, start, deleteCount, inserted]`；
+   - 普通对象先对被删键产出 `["d", ...]`，再对新增键产出 `["s", ...]`，对共有键递归求差。
+2. **`applyImmutable()` 按路径浅拷贝实现结构共享**：
+   - 每条带路径操作执行前先调 `assertSafePath(op[1])` 拦截原型链键名；
+   - 通过 `updateAtPath()` 与 `deleteAtPath()` 只浅拷贝变更路径经过的对象和数组，未触及的兄弟子树保持原对象引用（`===`），且对插入值做 `structuredClone` 防止外部别名污染。
+
+## 关键实现
+
+在 `packages/nano-chord/src/delta.ts` 中完成 `diffValues()` 与 `applyImmutable()`（通过上方“解答代码”按钮可查看 `11.2-learn..11.2-solution` 的完整逐行差异）。
