@@ -12,3 +12,8 @@ allowBuilds:
 # pi-ai 的间接依赖在用到相应 provider 时加载。这里使用它们发布的产物。
   "@google/genai": false
   protobufjs: false
+
+minimumReleaseAgeExclude:
+  - "@earendil-works/chord@1.8.0"
+  - "@earendil-works/pi-schema@1.8.0"
+  - "@earendil-works/pi-telemetry@1.8.0"

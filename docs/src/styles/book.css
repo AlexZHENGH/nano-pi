@@ -188,6 +188,24 @@ pre.mermaid svg .edgeLabel p {
 	border-radius: 0.3rem;
 }
 
+.terminal-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem;
+}
+
+.terminal-status {
+	margin-inline-start: auto;
+	color: var(--muted);
+	font-size: 0.85rem;
+}
+
+.terminal-demo button.is-active {
+	border-color: var(--accent);
+	color: var(--accent);
+}
+
 .terminal-demo button {
 	padding: 0.32rem 0.85rem;
 	color: var(--accent);

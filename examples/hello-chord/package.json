@@ -1,0 +1,16 @@
+{
+	"name": "hello-chord",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:objects",
+		"dev:objects": "node objects/cli.ts",
+		"test:run": "vitest run"
+	},
+	"dependencies": {
+		"@earendil-works/chord": "1.8.0"
+	},
+	"devDependencies": {
+		"vitest": "5.1.0"
+	}
+}
