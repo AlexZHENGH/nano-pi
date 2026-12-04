@@ -1,0 +1,16 @@
+{
+	"name": "hello-nano-pi-telemetry",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:spans",
+		"dev:spans": "node spans/cli.ts",
+		"test:run": "vitest run"
+	},
+	"dependencies": {
+		"nano-pi-telemetry": "workspace:*"
+	},
+	"devDependencies": {
+		"vitest": "5.1.0"
+	}
+}

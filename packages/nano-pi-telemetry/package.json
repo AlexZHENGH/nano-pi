@@ -1,0 +1,28 @@
+{
+	"name": "nano-pi-telemetry",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"files": [
+		"dist"
+	],
+	"exports": {
+		".": "./src/index.ts",
+		"./render": "./src/render.ts"
+	},
+	"publishConfig": {
+		"exports": {
+			".": {
+				"types": "./dist/index.d.ts",
+				"import": "./dist/index.js"
+			},
+			"./render": {
+				"types": "./dist/render.d.ts",
+				"import": "./dist/render.js"
+			}
+		}
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json"
+	}
+}

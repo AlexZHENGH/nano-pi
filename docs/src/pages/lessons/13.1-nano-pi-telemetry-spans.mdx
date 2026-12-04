@@ -1,0 +1,56 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "13.1 实现遥测契约、内存适配器与树形渲染"
+description: "零第三方依赖搭建 packages/nano-pi-telemetry，实现遥测核心契约、telemetryNow、InMemoryTelemetryContext（Span 生命周期、WeakMap 载体传播与查询）以及 renderTrace 时间线森林渲染器。"
+---
+import LessonSolution from "../../components/LessonSolution.astro";
+
+本节我们在 `packages/nano-pi-telemetry` 中零依赖搭建遥测核心包，暴露 `"nano-pi-telemetry"` 与 `"nano-pi-telemetry/render"` 两个子导出，并在 `examples/hello-nano-pi-telemetry/spans/` 中用 `12.1` 同款场景与断言验收。
+
+## 核心设计拆解
+
+### 1. 用 `WeakMap` 维护已结束 Span 的载体身份
+
+在 `12.1` 的 `addLink()` 练习里，`"audit.flush"` 是在 `"session.request"` **已经结束之后**才调用 `addLink({ context: mainSpan })` 的。这意味着即便 Span 已经结束（settled），适配器依然必须能根据 `TelemetryContext` 对象引用查出它对应的 `{ traceId, spanId, scopeId }`。
+
+在 `InMemoryTelemetryContext` 中，我们用 `WeakMap<TelemetryContext, SpanIdentity>` 存储每一枚 `TelemetrySpan` 以及 `extract()` 还原出来的父上下文：
+
+- Span 结束后，只要外部不再持有该对象引用，GC 会自动回收 `WeakMap` 条目，不产生内存泄漏；
+- 如果外部保留了 `mainSpan` 引用并在稍后调用 `inject(mainSpan)` 或 `addLink({ context: mainSpan })`，仍能 O(1) 取出精确的 `traceId` 与 `spanId`。
+
+### 2. Span 生命周期与异常自动标记
+
+`runSpan(parent, options, callback)` 是整个内存记录器的核心状态机：
+
+1. 无 `parent` 时生成新 `traceId`；有 `parent` 时沿用 `parent.traceId` 并把 `parent.spanId` 记为 `parentId`；
+2. 记录微秒级 `startedMs = telemetryNow()`，构造 `span` 对象并注册到 `identities`；
+3. 执行 `await callback(span)`：若回调抛出异常且业务方未手动调用 `span.setStatus()`，自动写入 `{ status: "error", error: { name, message } }` 并**原样向上重新抛出**；
+4. 在 `finally` 中冻结 `endedMs = Math.max(startedMs, telemetryNow())`，分别向 `storedSpans`（供 `TelemetryStore` 查询与 `renderTrace()` 渲染）与 `recordedSpans`（供 `getSpans()` 断言）写入不可变快照。
+
+### 3. `renderTrace()` 时间线森林与控制字符转义
+
+`renderTrace(spans)` 将扁平的 `StoredSpan[]` 还原成按时间线排列的 ASCII 树形森林：
+
+- 所有来自外部进程的 `traceId`、`spanId`、`name`、属性键与错误消息都可能包含恶意终端控制序列（C0/C1 字符），渲染前统一通过正则 `/[\u0000-\u001f\u007f-\u009f]/g` 转义为 `\uXXXX`；
+- 按 `startedMs` 升序排列后，若 `parentId` 为空或在当前集合中找不到，均作为根节点（允许局部 Span 切片安全渲染为森林）；
+- 每层缩进 2 个空格，依次输出 Span 行（含微秒耗时与可选 `error`）、`· event (+Xms)` 行、`→ link trace ... span ...` 行，再按时间顺序递归输出子 Span。
+
+> [!PRACTICE]
+>
+> 1. 检出练习分支并先运行一次基线测试，确认 `telemetryNow()` 与指标骨架通过：
+>    ```bash
+>    git checkout -b practice/13.1 13.1-learn
+>    pnpm test:run examples/hello-nano-pi-telemetry/spans/spans.test.ts
+>    ```
+> 2. 打开 `packages/nano-pi-telemetry/src/memory.ts` 与 `render.ts`，依次补全 3 组核心 TODO（并删除对应的临时 `biome-ignore` 与占位语句）：
+>    - `InMemoryTelemetryContext.runSpan()`：实现父子 Span 挂接、事件微秒偏移、`addLink`、异常自动标 `error` 与 `finally` 冻结快照；
+>    - `InMemoryTelemetryContext.inject()`、`extract()`、`getTrace()` 与 `findTraces()`：实现基于 `WeakMap` 的跨边界载体传播与内存 Trace 分组过滤查询；
+>    - `renderTrace()`：实现控制字符转义、父子森林构建与微秒级时间线渲染。
+> 3. 将 `examples/hello-nano-pi-telemetry/spans/spans.test.ts` 中的 2 条 `it.skip` 改为 `it`，运行演示与验收测试：
+>    ```bash
+>    pnpm dev
+>    pnpm test:run examples/hello-nano-pi-telemetry/spans/spans.test.ts
+>    ```
+>    预期现象：`pnpm dev` 打印与 `12.1` 一致的缩进时间线森林，且全部 3 条测试通过。
+
+<LessonSolution slug="13.1-nano-pi-telemetry-spans" tag="13.1-solution" />
