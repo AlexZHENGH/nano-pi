@@ -3,8 +3,9 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:objects",
+		"dev": "pnpm run dev:documents",
 		"dev:objects": "node objects/cli.ts",
+		"dev:documents": "node documents/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {
