@@ -136,24 +136,75 @@ export function createJobHandle<
 	TResult extends Schema,
 	TState extends Schema,
 >(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	def: JobDefinition<TArgs, TResult, TState>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	handlers: JobHandlers<Static<TArgs>, Static<TResult>, Static<TState> & JsonValue>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	runTx: <R>(fn: (tx: Tx) => Promise<R>, ctx: Context) => Promise<R>,
 ): JobHandle<Static<TArgs>> {
-	// TODO: 实现幂等 key 去重、concurrency 并发限制、后台 run 执行、abort 中断与 finish 事务收尾。
-	void BACKGROUND_CONTEXT;
-	void withCancel;
-	void createSingletonDocument;
-	void ChordError;
+	let nextSeq = 0;
+	const keyToId = new Map<string, string>();
+	const running = new Map<string, { readonly cancel: () => void; aborted: boolean }>();
+
 	return {
-		async start() {
-			throw new Error("尚未实现 createJobHandle()");
+		async start(args, _ctx, options) {
+			// 幂等去重：相同 key 直接返回已登记的作业 ID。
+			if (options?.key !== undefined) {
+				const existingId = keyToId.get(options.key);
+				if (existingId !== undefined) return { id: existingId };
+			}
+
+			// 并发门控：运行中作业数达到上限时拒绝启动新作业。
+			if (def.concurrency !== undefined && running.size >= def.concurrency) {
+				throw new ChordError("busy", `作业 ${def.name} 已达到并发上限 (${def.concurrency})`);
+			}
+
+			const id = `${def.name}#${++nextSeq}`;
+			if (options?.key !== undefined) {
+				keyToId.set(options.key, id);
+			}
+
+			const stateDoc = createSingletonDocument<Static<TState> & JsonValue>(def.state, runTx);
+			const { context: runCtx, cancel } = withCancel(BACKGROUND_CONTEXT);
+			const entry = { cancel, aborted: false };
+			running.set(id, entry);
+
+			const jobCtx: JobCtx<Static<TState> & JsonValue> = Object.assign(
+				Object.create(runCtx) as Context,
+				{ state: stateDoc },
+			);
+
+			// 在后台异步执行 run()，结束后于事务内执行 finish() 并释放并发名额。
+			void (async () => {
+				let outcome: Outcome<Static<TArgs>, Static<TResult>, Static<TState> & JsonValue>;
+				try {
+					const result = await handlers.run(args, jobCtx);
+					outcome = entry.aborted
+						? { kind: "aborted", args, state: stateDoc.value }
+						: { kind: "done", args, result, state: stateDoc.value };
+				} catch (error) {
+					outcome = entry.aborted
+						? { kind: "aborted", args, state: stateDoc.value }
+						: { kind: "failed", args, error, state: stateDoc.value };
+				}
+
+				try {
+					if (handlers.finish) {
+						await runTx(async (tx) => {
+							await handlers.finish?.(outcome, tx);
+						}, BACKGROUND_CONTEXT);
+					}
+				} finally {
+					running.delete(id);
+				}
+			})();
+
+			return { id };
 		},
-		async abort() {
-			throw new Error("尚未实现 createJobHandle()");
+
+		async abort(id, _ctx) {
+			const entry = running.get(id);
+			if (!entry) return;
+			entry.aborted = true;
+			entry.cancel();
 		},
 	};
 }

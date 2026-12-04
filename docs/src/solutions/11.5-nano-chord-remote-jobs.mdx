@@ -1,0 +1,15 @@
+## 解答思路
+
+1. **`memoryLinkPair()` 与 `applyRemoteDelta()`（跨宿主异步增量同步）**：
+   - `memoryLinkPair()` 为两端维护各自的回调集合与待冲刷队列；一端调用 `send(frame)` 时先通过 `JSON.parse(JSON.stringify(frame))` 隔离对象引用，再经 `queueMicrotask` 异步投递给对端；`close()` 后静默停止投递；
+   - `applyRemoteDelta(cell, ops)` 调用 `applyImmutable(cell._getValue(), ops)` 算出结构共享的新快照，并经 `cell._setValue(next, ops)` 通知客户端本地监听者。
+2. **`expandGrantedTicks()` 与 `assertRemoteMethodAllowed()`（准入与双端权限裁剪）**：
+   - `expandGrantedTicks()` 先检查 `admitted.allowed`，随后把每个授予的 tick 名及其 `gives` 列表中的状态/方法名全部展开为 `Set<string>`；
+   - `assertRemoteMethodAllowed()` 在服务端处理 `call` 帧时检查受 tick 保护的方法是否位于 `granted` 集合中，未授权直接抛出 `ChordError("denied", ...)`。
+3. **`createJobHandle()`（幂等、并发控制与作业收尾）**：
+   - `start()` 先查 `keyToId` 命中幂等去重，再校验 `running.size >= def.concurrency` 抛出 `ChordError("busy", ...)`，通过后创建专属运行态文档 `stateDoc` 与 `withCancel(BACKGROUND_CONTEXT)` 并异步启动 `run()`；
+   - `abort(id)` 置位 `entry.aborted = true` 并触发取消信号；无论 `run()` 正常完成、被中止还是抛错，最终都会在 `runTx` 原子事务中调用 `finish(outcome, tx)` 并从 `running` 释放并发名额。
+
+## 关键实现
+
+在 `packages/nano-chord/src/link.ts` 中完成 `memoryLinkPair()`、`applyRemoteDelta()`、`expandGrantedTicks()` 与 `assertRemoteMethodAllowed()`，在 `packages/nano-chord/src/jobs.ts` 中完成 `createJobHandle()`（通过上方“解答代码”按钮可查看 `11.5-learn..11.5-solution` 的完整逐行差异）。

@@ -84,8 +84,69 @@ export type RemoteStateCell<T extends JsonValue = JsonValue> = Watchable<T> & {
  * 3. 调用任一端的 `close()` 后，两端均标记关闭，后续 `send()` 静默忽略。
  */
 export function memoryLinkPair(): [Link, Link] {
-	// TODO: 实现基于 JSON 序列化隔离与微任务投递的双向内存通道。
-	throw new Error("尚未实现 memoryLinkPair()");
+	let closed = false;
+	const handlersA = new Set<(frame: LinkFrame) => void>();
+	const handlersB = new Set<(frame: LinkFrame) => void>();
+	const queueA: LinkFrame[] = [];
+	const queueB: LinkFrame[] = [];
+
+	const deliver = (
+		targetHandlers: Set<(frame: LinkFrame) => void>,
+		targetQueue: LinkFrame[],
+		frame: LinkFrame,
+	): void => {
+		if (closed) return;
+		const cloned = JSON.parse(JSON.stringify(frame)) as LinkFrame;
+		queueMicrotask(() => {
+			if (closed) return;
+			if (targetHandlers.size === 0) {
+				targetQueue.push(cloned);
+				return;
+			}
+			for (const handler of Array.from(targetHandlers)) {
+				handler(cloned);
+			}
+		});
+	};
+
+	const close = (): void => {
+		if (closed) return;
+		closed = true;
+		handlersA.clear();
+		handlersB.clear();
+		queueA.length = 0;
+		queueB.length = 0;
+	};
+
+	const makeEnd = (
+		ownHandlers: Set<(frame: LinkFrame) => void>,
+		ownQueue: LinkFrame[],
+		peerHandlers: Set<(frame: LinkFrame) => void>,
+		peerQueue: LinkFrame[],
+	): Link => ({
+		send(frame: LinkFrame): void {
+			deliver(peerHandlers, peerQueue, frame);
+		},
+		onMessage(handler: (frame: LinkFrame) => void): () => void {
+			ownHandlers.add(handler);
+			if (ownQueue.length > 0) {
+				const pending = ownQueue.splice(0);
+				queueMicrotask(() => {
+					if (closed) return;
+					for (const frame of pending) handler(frame);
+				});
+			}
+			return () => {
+				ownHandlers.delete(handler);
+			};
+		},
+		close,
+	});
+
+	return [
+		makeEnd(handlersA, queueA, handlersB, queueB),
+		makeEnd(handlersB, queueB, handlersA, queueA),
+	];
 }
 
 /**
@@ -97,14 +158,12 @@ export function memoryLinkPair(): [Link, Link] {
  * 3. 调用 `cell._setValue(next, ops)` 更新当前值并广播给客户端的 `watch()` 订阅者。
  */
 export function applyRemoteDelta<T extends JsonValue>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	cell: RemoteStateCell<T>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	ops: readonly Op[],
 ): void {
-	// TODO: 使用 applyImmutable() 在客户端重放远程推送的增量操作并通知本地监听者。
-	void applyImmutable;
-	throw new Error("尚未实现 applyRemoteDelta()");
+	if (ops.length === 0) return;
+	const next = applyImmutable(cell._getValue(), ops);
+	cell._setValue(next, ops);
 }
 
 /**
@@ -116,15 +175,21 @@ export function applyRemoteDelta<T extends JsonValue>(
  *    - 将 tick 名本身加入返回集合；
  *    - 将 `contract.ticks[tick]?.gives` 中列出的所有状态/方法名一并加入返回集合。
  */
-export function expandGrantedTicks(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	contract: RemoteContract,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	admitted: AdmitDecision,
-): Set<string> {
-	// TODO: 校验 admitted.allowed 并将 granted ticks 展开为包含 tick 名与成员名的权限集合。
-	void ChordError;
-	throw new Error("尚未实现 expandGrantedTicks()");
+export function expandGrantedTicks(contract: RemoteContract, admitted: AdmitDecision): Set<string> {
+	if (!admitted.allowed) {
+		throw new ChordError("denied", `拒绝访问远程合约：${contract.name}`);
+	}
+	const granted = new Set<string>();
+	for (const tickName of admitted.granted) {
+		granted.add(tickName);
+		const tick = contract.ticks[tickName];
+		if (tick) {
+			for (const memberName of tick.gives) {
+				granted.add(memberName);
+			}
+		}
+	}
+	return granted;
 }
 
 /**
@@ -135,15 +200,13 @@ export function expandGrantedTicks(
  * 2. 若该方法受 tick 保护且不在 `granted` 集合中，抛出 `ChordError("denied", ...)`。
  */
 export function assertRemoteMethodAllowed(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	contract: RemoteContract,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	granted: ReadonlySet<string>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	methodName: string,
 ): void {
-	// TODO: 拦截未授权的受保护方法调用。
-	throw new Error("尚未实现 assertRemoteMethodAllowed()");
+	if (isGatedMember(contract, methodName) && !granted.has(methodName)) {
+		throw new ChordError("denied", `未授予调用 ${contract.name}.${methodName} 所需的权限`);
+	}
 }
 
 /** 判断某个成员名是否受远程合约的任意 `tick` 保护。 */
