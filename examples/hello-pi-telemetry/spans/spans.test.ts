@@ -21,7 +21,7 @@ describe("pi-telemetry Span、上下文传播与树形渲染", () => {
 		expect(result.rendered).toContain("    worker.exec");
 	});
 
-	it.skip("练习验收：inject/extract 延续同一 Trace，addLink() 建立跨 Trace 因果关联", async () => {
+	it("练习验收：inject/extract 延续同一 Trace，addLink() 建立跨 Trace 因果关联", async () => {
 		const result = await runLinkedBatchExercise();
 
 		expect(result.traceCount).toBe(2);

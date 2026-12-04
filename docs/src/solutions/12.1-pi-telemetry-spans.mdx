@@ -1,0 +1,13 @@
+## 解答思路
+
+1. **同一 Trace 内的跨边界延续（`inject` + `extract`）**：
+   - 在 `"session.request"` 回调内调用 `telemetry.inject(mainSpan)` 导出纯字符串载体 `carrier`，再用 `telemetry.extract(carrier)` 还原父上下文并在其上启动 `"worker.job"`，使子 Span 保持与主 Span 相同的 `traceId` 与父子层级。
+2. **跨 Trace 的非嵌套因果关联（`addLink`）**：
+   - 在 `"session.request"` 结束后，直接回到根 `telemetry` 上启动新的 `"audit.flush"`，从而产生第 2 条独立 Trace（`traceCount === 2`）；
+   - 调用 `auditSpan.addLink({ context: mainSpanRef, attributes: { reason: "follow_up" } })`，`InMemoryTelemetryContext` 支持对已结束的 Span 引用提取 `traceId` / `spanId` 并写入 `links`。
+3. **聚合渲染**：
+   - 通过 `await telemetry.findTraces()` 拉取全部 Trace，将所有 `StoredSpan` 展平后交给 `renderTrace()`，即可同时渲染主 Trace 的父子树与独立 Trace 的 `→ link` 指针。
+
+## 关键实现
+
+在 `examples/hello-pi-telemetry/spans/spans.ts` 中补全 `runLinkedBatchExercise()`（通过上方“解答代码”按钮可查看 `12.1-learn..12.1-solution` 的完整逐行差异）。

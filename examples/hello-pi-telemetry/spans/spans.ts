@@ -147,10 +147,61 @@ export type LinkedBatchExerciseResult = {
  * 4. 调用 `await telemetry.findTraces()` 收集所有 Trace，用 `renderTrace()` 渲染全部 Span 并返回结果。
  */
 export async function runLinkedBatchExercise(): Promise<LinkedBatchExerciseResult> {
-	// TODO: 使用 InMemoryTelemetryContext 完成上述 4 步，并返回 LinkedBatchExerciseResult。
-	void InMemoryTelemetryContext;
-	void renderTrace;
-	let _unusedSpan: TelemetrySpan | undefined;
-	void _unusedSpan;
-	throw new Error("尚未实现 runLinkedBatchExercise()");
+	const telemetry = new InMemoryTelemetryContext();
+	let mainSpanRef: TelemetrySpan | undefined;
+
+	// 1. 记录主流程 Span，并通过 `inject()` / `extract()` 模拟跨边界派生子 Span。
+	await telemetry.startSpan(
+		{
+			name: "session.request",
+			attributes: { session: "S2" },
+		},
+		async (mainSpan) => {
+			mainSpanRef = mainSpan;
+			const carrier = telemetry.inject(mainSpan);
+			const remoteParent = telemetry.extract(carrier);
+			await remoteParent.startSpan(
+				{
+					name: "worker.job",
+					attributes: { job: "index-files" },
+				},
+				async (workerSpan) => {
+					workerSpan.addEvent("indexed", { files: 3 });
+					workerSpan.setAttributes({ ok: true });
+				},
+			);
+		},
+	);
+
+	// 2. 在根 `telemetry` 上另起一条独立 Trace，用 `addLink()` 因果关联已结束的主 Span。
+	await telemetry.startSpan(
+		{
+			name: "audit.flush",
+			attributes: { target: "sqlite" },
+		},
+		async (auditSpan) => {
+			if (mainSpanRef) {
+				auditSpan.addLink({
+					context: mainSpanRef,
+					attributes: { reason: "follow_up" },
+				});
+			}
+		},
+	);
+
+	// 3. 查询全部 Trace，提取跨 Trace link 目标并渲染完整森林。
+	const { traces } = await telemetry.findTraces();
+	const allSpans = traces.flatMap((trace) => trace.spans);
+	const mainTrace = traces.find((trace) =>
+		trace.spans.some((span) => span.name === "session.request"),
+	);
+	const auditSpan = allSpans.find((span) => span.name === "audit.flush");
+
+	return {
+		traceCount: traces.length,
+		linkedSpanName: auditSpan?.name ?? "",
+		linkTargetTraceId: auditSpan?.links[0]?.traceId ?? "",
+		mainTraceId: mainTrace?.traceId ?? "",
+		rendered: renderTrace(allSpans),
+	};
 }
