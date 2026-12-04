@@ -247,12 +247,70 @@ export function createKeyedDocument<T extends JsonValue>(
  *    `next = applyImmutable(base, ops)`，再一次性将全部单例与按键文档提交生效并触发通知。
  */
 export async function runTransaction<R>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	fn: (tx: Tx) => Promise<R>,
 	_ctx: Context,
 ): Promise<R> {
-	// TODO: 实现多文档草稿暂存、异常原子回滚以及成功后的统一差分提交与通知。
-	void applyImmutable;
-	void diffValues;
-	throw new Error("尚未实现 runTransaction()");
+	const singletonDrafts = new Map<
+		InternalSingletonDoc,
+		{ readonly base: JsonValue; readonly draft: JsonValue }
+	>();
+	const keyedDrafts = new Map<InternalKeyedDoc, Map<string, JsonValue>>();
+
+	// 事务上下文：按文档（以及键）缓存克隆草稿，确保同一笔事务内多次 `tx.draft()` 指向同一份草稿。
+	const tx: Tx = {
+		async draft<T extends JsonValue>(
+			doc: SingletonHandle<T> | KeyedHandle<T>,
+			key?: string,
+		): Promise<T> {
+			if (doc.kind === "singleton-document") {
+				const internal = doc as unknown as InternalSingletonDoc;
+				const existing = singletonDrafts.get(internal);
+				if (existing) return existing.draft as T;
+				const base = internal._getRaw();
+				const draft = structuredClone(base);
+				singletonDrafts.set(internal, { base, draft });
+				return draft as T;
+			}
+
+			const internal = doc as unknown as InternalKeyedDoc;
+			const k = key as string;
+			let perKey = keyedDrafts.get(internal);
+			if (!perKey) {
+				perKey = new Map<string, JsonValue>();
+				keyedDrafts.set(internal, perKey);
+			}
+			if (perKey.has(k)) return perKey.get(k) as T;
+			const current = internal._getRaw(k);
+			const draft = structuredClone(current ?? (internal.def.initial() as JsonValue));
+			perKey.set(k, draft);
+			return draft as T;
+		},
+	};
+
+	// 若业务回调抛出异常，函数直接退出，暂存的草稿被自然丢弃，原文档状态保持不变。
+	const result = await fn(tx);
+
+	// 阶段 1：先为所有单例文档统一计算差分与结构共享的新值，避免半途失败导致部分提交。
+	const preparedSingletons: Array<{
+		readonly doc: InternalSingletonDoc;
+		readonly next: JsonValue;
+		readonly ops: readonly Op[];
+	}> = [];
+	for (const [doc, { base, draft }] of singletonDrafts) {
+		const ops = diffValues(base, draft);
+		const next = applyImmutable(base, ops);
+		preparedSingletons.push({ doc, next, ops });
+	}
+
+	// 阶段 2：一次性提交所有按键与单例文档，并由 `_commit` 触发下游派生与监听广播。
+	for (const [doc, perKey] of keyedDrafts) {
+		for (const [k, draft] of perKey) {
+			doc._commit(k, draft);
+		}
+	}
+	for (const { doc, next, ops } of preparedSingletons) {
+		doc._commit(next, ops);
+	}
+
+	return result;
 }

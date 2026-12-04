@@ -33,7 +33,7 @@ describe("nano-chord 事务文档、派生与背压监听", () => {
 		await watch.closed;
 	});
 
-	it.skip("对照验收：TodoBoard 原子事务回滚、mapShared 增量派生、慢监听折叠与差分重放", async () => {
+	it("对照验收：TodoBoard 原子事务回滚、mapShared 增量派生、慢监听折叠与差分重放", async () => {
 		const result = await runDocumentsDemo();
 
 		expect(result.count).toBe(3);
@@ -62,7 +62,7 @@ describe("nano-chord 事务文档、派生与背压监听", () => {
 		});
 	});
 
-	it.skip("对照验收：mapShared 追加不重算旧条目，derive 监听支持 ops 重放且 release() 自动关闭监听", async () => {
+	it("对照验收：mapShared 追加不重算旧条目，derive 监听支持 ops 重放且 release() 自动关闭监听", async () => {
 		const computed: string[] = [];
 		const host = createHost();
 		try {

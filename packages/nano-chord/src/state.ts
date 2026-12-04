@@ -57,23 +57,108 @@ export type WatchSource<T> = {
  *    待当前回调结束后，用 `diffValues(lastDelivered, pendingValue)` 一次性折叠投递最新值；
  * 4. 收到 `stop()` 或 `ctx.abortSignal` 触发中断时取消底层订阅、丢弃未派发帧，并 resolve `closed`。
  */
-export function createWatchHandle<T>(
-	source: WatchSource<T>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	ctx: Context,
-): WatchHandle<T> {
-	// TODO: 实现有序异步派发、慢监听器背压折叠与上下文取消生命周期。
-	void diffValues;
+export function createWatchHandle<T>(source: WatchSource<T>, ctx: Context): WatchHandle<T> {
+	const initialValue = source.getValue();
+	let stopped = false;
+	let started = false;
+	let unsubscribe: (() => void) | undefined;
+	let activeListener: WatchListener<T> | undefined;
+	let lastDelivered: T = initialValue;
+	let inFlight = false;
+	let hasPending = false;
+	let pendingValue!: T;
+	let pendingOps: readonly Op[] | undefined;
+
 	let resolveClosed!: () => void;
 	const closed = new Promise<void>((resolve) => {
 		resolveClosed = resolve;
 	});
+
+	// 终止监听：退订底层源、清空待派发缓冲，并 resolve `closed`。
+	const stop = (): void => {
+		if (stopped) return;
+		stopped = true;
+		hasPending = false;
+		pendingOps = undefined;
+		if (unsubscribe) {
+			unsubscribe();
+			unsubscribe = undefined;
+		}
+		ctx.abortSignal?.removeEventListener("abort", stop);
+		resolveClosed();
+	};
+
+	if (ctx.abortSignal) {
+		if (ctx.abortSignal.aborted) stop();
+		else ctx.abortSignal.addEventListener("abort", stop, { once: true });
+	}
+
+	// 按异步微任务有序派发一帧；若派发期间又收到新提交，结束后再以 diffValues 折叠投递。
+	const flush = (): void => {
+		if (stopped || inFlight || !hasPending || !activeListener) return;
+
+		inFlight = true;
+		const nextValue = pendingValue;
+		const ops = pendingOps ?? diffValues(lastDelivered as JsonValue, nextValue as JsonValue);
+		hasPending = false;
+		pendingOps = undefined;
+
+		if (ops.length === 0) {
+			lastDelivered = nextValue;
+			inFlight = false;
+			if (!stopped && hasPending) queueMicrotask(flush);
+			return;
+		}
+
+		lastDelivered = nextValue;
+		const listener = activeListener;
+		void Promise.resolve()
+			.then(() => listener({ kind: "value", value: nextValue, ops }))
+			.catch(async (error) => {
+				if (stopped) return;
+				try {
+					await listener({ kind: "failed", error });
+				} finally {
+					stop();
+				}
+			})
+			.finally(() => {
+				inFlight = false;
+				if (!stopped && hasPending) queueMicrotask(flush);
+			});
+	};
+
+	// 接收底层变更：若已有待派发帧或正在派发中，直接覆盖为最新值并丢弃旧 ops 以触发折叠。
+	const enqueue = (value: T, ops?: readonly Op[]): void => {
+		if (stopped) return;
+		if (inFlight || hasPending) {
+			pendingValue = value;
+			pendingOps = undefined;
+			hasPending = true;
+			return;
+		}
+		pendingValue = value;
+		pendingOps = ops;
+		hasPending = true;
+		queueMicrotask(flush);
+	};
+
 	return {
-		value: source.getValue(),
-		start() {},
-		stop() {
-			resolveClosed();
+		value: initialValue,
+		start(listener: WatchListener<T>): void {
+			if (stopped || started) return;
+			started = true;
+			activeListener = listener;
+			unsubscribe = source.subscribe((next, ops) => {
+				enqueue(next, ops);
+			});
+			// 若在 `watch()` 到 `start()` 之间状态已变化，立即补发一次折叠帧。
+			const current = source.getValue();
+			if (!Object.is(current, initialValue)) {
+				enqueue(current);
+			}
 		},
+		stop,
 		closed,
 	};
 }
@@ -123,8 +208,14 @@ export function constant<T>(value: T): Watchable<T> {
  * 因此 `mapShared(fn)` 只会对新增或变化的元素执行 `fn`，不会全量重算。
  */
 export function mapShared<T extends object, R>(fn: (item: T) => R): (items: readonly T[]) => R[] {
-	// TODO: 用 `WeakMap<T, R>` 实现按对象引用记忆化的数组映射。
-	return (items) => items.map(fn);
+	const cache = new WeakMap<T, R>();
+	return (items) =>
+		items.map((item) => {
+			if (cache.has(item)) return cache.get(item) as R;
+			const result = fn(item);
+			cache.set(item, result);
+			return result;
+		});
 }
 
 /**
@@ -141,28 +232,67 @@ export function createDerivedWatchable<S extends readonly Watchable<unknown>[], 
 		},
 	) => R,
 ): Watchable<R> {
-	// TODO: 实现惰性脏标记（dirty）、按需重算以及上游变更时计算 `diffValues()` 并通知下游监听者。
-	void diffValues;
-	const readCurrent = (): R =>
-		compute(
-			sources.map((s) => s.value) as {
-				[K in keyof S]: S[K] extends Watchable<infer V> ? V : never;
-			},
-		);
+	type SourceValues = {
+		[K in keyof S]: S[K] extends Watchable<infer V> ? V : never;
+	};
+
+	let dirty = true;
+	let hasValue = false;
+	let cached!: R;
+	const listeners = new Set<InternalChangeListener<R>>();
+
+	const evaluate = (): R => compute(sources.map((s) => s.value) as SourceValues);
+
+	// 仅在脏标记为真或尚未求值时重新计算，其余时刻直接返回缓存结果。
+	const ensureCurrent = (): R => {
+		if (dirty || !hasValue) {
+			cached = evaluate();
+			hasValue = true;
+			dirty = false;
+		}
+		return cached;
+	};
+
+	// 上游变更时：无监听者仅置脏标记；有监听者则重算并与旧值差分后推送给下游。
+	const onUpstreamChange = (): void => {
+		if (listeners.size === 0) {
+			dirty = true;
+			return;
+		}
+		const prev = cached;
+		const next = evaluate();
+		cached = next;
+		hasValue = true;
+		dirty = false;
+		const ops = diffValues(prev as JsonValue, next as JsonValue);
+		if (ops.length === 0) return;
+		for (const listener of Array.from(listeners)) {
+			listener(next, ops);
+		}
+	};
+
+	for (const source of sources) {
+		source._subscribe?.(onUpstreamChange);
+	}
+
+	const subscribe = (listener: InternalChangeListener<R>): (() => void) => {
+		// 注册首个下游监听前先建立当前基线值，确保下次上游变更能算出准确 ops。
+		ensureCurrent();
+		listeners.add(listener);
+		return () => {
+			listeners.delete(listener);
+		};
+	};
 
 	return {
 		get value(): R {
-			return readCurrent();
+			return ensureCurrent();
 		},
 		async watch(ctx: Context): Promise<WatchHandle<R>> {
-			return createWatchHandle(
-				{
-					getValue: readCurrent,
-					subscribe: () => () => {},
-				},
-				ctx,
-			);
+			ensureCurrent();
+			return createWatchHandle({ getValue: ensureCurrent, subscribe }, ctx);
 		},
+		_subscribe: subscribe,
 	};
 }
 
