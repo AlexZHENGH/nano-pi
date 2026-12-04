@@ -77,7 +77,7 @@ describe("nano-chord SQLite 持久化存储与结构化表", () => {
 		expect(EditsTable.key).toEqual(["id"]);
 	});
 
-	it.skip("对照验收：Notebook 持久化文档与检查点跨宿主重启恢复，History 表支持原子更新与游标分页", async () => {
+	it("对照验收：Notebook 持久化文档与检查点跨宿主重启恢复，History 表支持原子更新与游标分页", async () => {
 		const result = await runStoreDemo();
 
 		expect(result.restoredTags).toEqual(["home", "work"]);
@@ -88,7 +88,7 @@ describe("nano-chord SQLite 持久化存储与结构化表", () => {
 		expect(result.finishedCount).toBe(3);
 	});
 
-	it.skip("对照验收：AuditJournal 文档与表同事务原子提交、异常回滚与关闭重启后完整恢复", async () => {
+	it("对照验收：AuditJournal 文档与表同事务原子提交、异常回滚与关闭重启后完整恢复", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "nano-chord-audit-test-"));
 		const dbPath = join(dir, "audit.db");
 
