@@ -409,43 +409,168 @@ export type BuildExerciseResult = {
  * 创建注册 `BuildStore` 与 `BuildRoom` 的练习切面。
  */
 export function createBuildFacet() {
-	return defineFacet<AppPrincipal>(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		(host) => {
-			// 1. 注册 BuildStore：
-			//    - 领取 `BuildLogsDoc` 并用 `self.job(BuildJob, { run, finish })` 定义构建作业：
-			//      `run` 循环 `steps` 次，每次 `await sleep(20, ctx)` 后将 `completedSteps` 写入 `ctx.state`；
-			//      `finish` 按 `outcome.kind === "done"` 写入 `${target}: done (${completedSteps})`
-			//      或 `${target}: aborted (${completedSteps})` 到 `BuildLogsDoc`；
-			//    - `trigger({ target, steps, requestId }, ctx)` 调用 `job.start({ target, steps }, ctx, { key: requestId })` 返回 `id`；
-			//    - `cancel({ id }, ctx)` 调用 `job.abort(id, ctx)`。
-			// 2. 注册 BuildRoom（远程合约）：
-			//    - 复用 `self.get(BuildStore, {})` 暴露 `logs`、`trigger`、`cancel`；
-			//    - 在 `admit` 中：仅 `principal.kind === "owner"` 返回 `allow({ granted: ["operator"] })`，
-			//      其余身份返回 `allow({})`。
-			// TODO: 调用 `host.serve(BuildStore, ...)` 与 `host.serve(BuildRoom, ...)` 完成切面实现。
-		},
-	);
+	return defineFacet<AppPrincipal>((host) => {
+		// 1. 注册 BuildStore：
+		//    - 领取 `BuildLogsDoc` 并用 `self.job(BuildJob, { run, finish })` 定义构建作业：
+		//      `run` 循环 `steps` 次，每次 `await sleep(20, ctx)` 后将 `completedSteps` 写入 `ctx.state`；
+		//      `finish` 按 `outcome.kind === "done"` 写入 `${target}: done (${completedSteps})`
+		//      或 `${target}: aborted (${completedSteps})` 到 `BuildLogsDoc`；
+		//    - `trigger({ target, steps, requestId }, ctx)` 调用 `job.start({ target, steps }, ctx, { key: requestId })` 返回 `id`；
+		//    - `cancel({ id }, ctx)` 调用 `job.abort(id, ctx)`。
+		host.serve(BuildStore, (_, self) => {
+			const logs = self.document(BuildLogsDoc);
+			const build = self.job(BuildJob, {
+				run: async ({ target, steps }, ctx) => {
+					let completedSteps = 0;
+					try {
+						for (let step = 1; step <= steps; step++) {
+							await sleep(20, ctx);
+							completedSteps = step;
+							await ctx.state.change((draft) => {
+								draft.completedSteps = completedSteps;
+							}, ctx);
+						}
+						return { target, completedSteps };
+					} finally {
+						await ctx.state.change((draft) => {
+							draft.completedSteps = completedSteps;
+						}, ctx);
+					}
+				},
+				finish: async (outcome, tx) => {
+					const line =
+						outcome.kind === "done"
+							? `${outcome.args.target}: done (${outcome.state.completedSteps})`
+							: `${outcome.args.target}: aborted (${outcome.state.completedSteps})`;
+					(await tx.draft(logs)).list.push(line);
+				},
+			});
+
+			return {
+				logs: self.derive([logs], ([d]) => d.list),
+				trigger: async ({ target, steps, requestId }, ctx) =>
+					(await build.start({ target, steps }, ctx, { key: requestId })).id,
+				cancel: async ({ id }, ctx) => {
+					await build.abort(id, ctx);
+					return null;
+				},
+			};
+		});
+
+		// 2. 注册 BuildRoom（远程合约）：
+		//    - 复用 `self.get(BuildStore, {})` 暴露 `logs`、`trigger`、`cancel`；
+		//    - 在 `admit` 中：仅 `principal.kind === "owner"` 返回 `allow({ granted: ["operator"] })`，
+		//      其余身份返回 `allow({})`。
+		host.serve(
+			BuildRoom,
+			(_, _principal, _admitted, self) => {
+				const store = self.get(BuildStore, {});
+				return {
+					logs: store.logs,
+					trigger: (args, ctx) => store.trigger(args, ctx),
+					cancel: (args, ctx) => store.cancel(args, ctx),
+				};
+			},
+			{
+				admit: (_params, principal) =>
+					constant(
+						principal.kind === "owner"
+							? allow({ granted: ["operator"] })
+							: allow({}),
+					),
+			},
+		);
+	});
 }
 
 /**
  * 运行远程构建室练习流程：验证权限裁剪、幂等去重、跨链接同步与任务中止。
  */
 export async function runRemoteBuildExercise(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	context: Context = BACKGROUND_CONTEXT,
 ): Promise<BuildExerciseResult> {
 	// 1. 创建服务端 Host（`address: Server()`, `principal: { kind: "server" }`）加载 `createBuildFacet()`，
 	//    再分别用 `memoryLinkPair()` 连接 `owner` 与 `guest` 两个客户端 Host；
-	// 2. 分别获取 `BuildRoom` 远程活引用，确认 `guest.trigger === undefined`；
-	// 3. 用 `owner` 连续两次以相同 `requestId: "b1"` 触发 `{ target: "web", steps: 2 }` 验证去重，
-	//    等待任务完成（约 100ms）；
-	// 4. 再触发长任务 `{ target: "cli", steps: 20, requestId: "b2" }`，等待约 45ms 后调用 `cancel`，
-	//    再等待约 60ms 让 `finish` 事务同步到 `guest`，读取 `guest.logs.value` 并关闭所有宿主。
-	// TODO: 补全跨宿主连接、权限验证、任务触发与中止流程。
-	return {
-		guestCanTrigger: true,
-		dedupedSameId: false,
-		guestLogs: [],
-	};
+	const server = createHost<AppPrincipal>({
+		address: Server(),
+		principal: { kind: "server" },
+		onError: (error) => {
+			throw error;
+		},
+	});
+	const ownerHost = createHost<AppPrincipal>({
+		onError: (error) => {
+			throw error;
+		},
+	});
+	const guestHost = createHost<AppPrincipal>({
+		onError: (error) => {
+			throw error;
+		},
+	});
+
+	try {
+		await server.load(
+			[{ name: "@example/build-runner", facet: createBuildFacet() }],
+			context,
+		);
+
+		const [ownerUp, ownerDown] = memoryLinkPair();
+		server.accept(ownerUp, { principal: { kind: "owner" } }, context);
+		ownerHost.connect(ownerDown, { principal: { kind: "server" } }, context);
+		await ownerHost.load([], context);
+
+		const [guestUp, guestDown] = memoryLinkPair();
+		server.accept(
+			guestUp,
+			{ principal: { kind: "guest", session: "G1" } },
+			context,
+		);
+		guestHost.connect(guestDown, { principal: { kind: "server" } }, context);
+		await guestHost.load([], context);
+
+		// 2. 分别获取 `BuildRoom` 远程活引用，确认 `guest.trigger === undefined`；
+		const ownerRoom = await ownerHost.get(BuildRoom, {}, context);
+		const guestRoom = await guestHost.get(BuildRoom, {}, context);
+		const guestCanTrigger = guestRoom.trigger !== undefined;
+
+		// 3. 用 `owner` 连续两次以相同 `requestId: "b1"` 触发 `{ target: "web", steps: 2 }` 验证去重，
+		//    等待任务完成（约 100ms）；
+		const firstId = await ownerRoom.trigger?.(
+			{ target: "web", steps: 2, requestId: "b1" },
+			context,
+		);
+		const secondId = await ownerRoom.trigger?.(
+			{ target: "web", steps: 2, requestId: "b1" },
+			context,
+		);
+		const dedupedSameId = firstId !== undefined && firstId === secondId;
+		await sleep(100, context);
+
+		// 4. 再触发长任务 `{ target: "cli", steps: 20, requestId: "b2" }`，等待约 45ms 后调用 `cancel`，
+		//    再等待约 60ms 让 `finish` 事务同步到 `guest`，读取 `guest.logs.value` 并关闭所有宿主。
+		const longId = await ownerRoom.trigger?.(
+			{ target: "cli", steps: 20, requestId: "b2" },
+			context,
+		);
+		await sleep(45, context);
+		if (longId !== undefined) {
+			await ownerRoom.cancel?.({ id: longId }, context);
+		}
+		await sleep(60, context);
+
+		const guestLogs = [...guestRoom.logs.value];
+		ownerRoom.release();
+		guestRoom.release();
+
+		return {
+			guestCanTrigger,
+			dedupedSameId,
+			guestLogs,
+		};
+	} finally {
+		await ownerHost.close(context);
+		await guestHost.close(context);
+		await server.close(context);
+	}
 }
