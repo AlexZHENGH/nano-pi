@@ -34,7 +34,7 @@ describe("nano-chord/delta JSON 差分追踪引擎", () => {
 		void stale;
 	});
 
-	it.skip("对照验收：diffValues 与 track() 精准产出 a / p / s / d / r 五种 Op 并可完整重放", () => {
+	it("对照验收：diffValues 与 track() 精准产出 a / p / s / d / r 五种 Op 并可完整重放", () => {
 		const result = runDeltaDemo();
 
 		// 字符串前缀扩展应产出 ["a", ["output"], " world\n"] 而不是整串替换。
@@ -64,7 +64,7 @@ describe("nano-chord/delta JSON 差分追踪引擎", () => {
 		]);
 	});
 
-	it.skip("对照验收：applyImmutable 保持未变更子树结构共享（===），并拦截不安全路径", () => {
+	it("对照验收：applyImmutable 保持未变更子树结构共享（===），并拦截不安全路径", () => {
 		const base = {
 			output: "hi",
 			unchanged: { nested: [1, 2, 3] },

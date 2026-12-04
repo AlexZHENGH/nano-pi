@@ -105,16 +105,129 @@ export function isPlainObject(value: JsonValue): value is { [key: string]: JsonV
  * 4. 若两者均为普通对象，先对已移除的键产出 `["d", [...path, key]]`，再对新增或变更的键递归/设值；
  * 5. 其余情况（类型变化或原始值变化）：根节点产出 `["r", structuredClone(next)]`，非根节点产出 `["s", nonEmptyPath, structuredClone(next)]`。
  */
-export function diffValues(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	prev: JsonValue,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	next: JsonValue,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	path: Path = [],
-): Op[] {
-	// TODO: 实现覆盖 r / s / d / a / p 五种操作的最小 JSON 差分算法。
-	return [];
+/** 深度比较两个 JSON 值是否结构相等（供数组公共前后缀对齐使用）。 */
+function jsonEqual(a: JsonValue, b: JsonValue): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== typeof b || a === null || b === null) return false;
+	if (Array.isArray(a) && Array.isArray(b)) {
+		if (a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (!jsonEqual(a[i], b[i])) return false;
+		}
+		return true;
+	}
+	if (isPlainObject(a) && isPlainObject(b)) {
+		const keysA = Object.keys(a);
+		const keysB = Object.keys(b);
+		if (keysA.length !== keysB.length) return false;
+		for (const key of keysA) {
+			if (!Object.hasOwn(b, key) || !jsonEqual(a[key], b[key])) return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+/**
+ * 按路径结构共享地更新或删除目标节点：仅浅拷贝经过的父容器，兄弟子树保持原引用。
+ */
+function updateAtPath(
+	root: JsonValue | undefined,
+	path: Path,
+	updater: (current: JsonValue | undefined) => JsonValue,
+): JsonValue {
+	if (path.length === 0) return updater(root);
+	const [head, ...rest] = path;
+	if (Array.isArray(root)) {
+		const copy = root.slice();
+		copy[head as number] = updateAtPath(root[head as number], rest, updater);
+		return copy;
+	}
+	const objCopy: Record<string, JsonValue> =
+		root !== undefined && isPlainObject(root) ? { ...root } : {};
+	objCopy[String(head)] = updateAtPath(objCopy[String(head)], rest, updater);
+	return objCopy;
+}
+
+/**
+ * 按非空路径结构共享地删除对象属性。
+ */
+function deleteAtPath(root: JsonValue | undefined, path: Path): JsonValue {
+	if (path.length === 1) {
+		const objCopy: Record<string, JsonValue> =
+			root !== undefined && isPlainObject(root) ? { ...root } : {};
+		delete objCopy[String(path[0])];
+		return objCopy;
+	}
+	const [head, ...rest] = path;
+	if (Array.isArray(root)) {
+		const copy = root.slice();
+		copy[head as number] = deleteAtPath(root[head as number], rest);
+		return copy;
+	}
+	const objCopy: Record<string, JsonValue> =
+		root !== undefined && isPlainObject(root) ? { ...root } : {};
+	objCopy[String(head)] = deleteAtPath(objCopy[String(head)], rest);
+	return objCopy;
+}
+
+export function diffValues(prev: JsonValue, next: JsonValue, path: Path = []): Op[] {
+	if (Object.is(prev, next)) return [];
+
+	// 字符串前缀扩展：直接产出最小追加操作 ["a", path, suffix]。
+	if (
+		typeof prev === "string" &&
+		typeof next === "string" &&
+		path.length > 0 &&
+		next.startsWith(prev)
+	) {
+		return [["a", path as NonEmptyPath, next.slice(prev.length)]];
+	}
+
+	// 数组对比：剥离最长公共前缀与后缀，对中间差异段产出单条 splice。
+	if (Array.isArray(prev) && Array.isArray(next)) {
+		let start = 0;
+		const minLen = Math.min(prev.length, next.length);
+		while (start < minLen && jsonEqual(prev[start], next[start])) {
+			start += 1;
+		}
+		let suffix = 0;
+		while (
+			suffix < minLen - start &&
+			jsonEqual(prev[prev.length - 1 - suffix], next[next.length - 1 - suffix])
+		) {
+			suffix += 1;
+		}
+		const deleteCount = prev.length - start - suffix;
+		const inserted = next.slice(start, next.length - suffix).map((item) => structuredClone(item));
+		if (deleteCount === 0 && inserted.length === 0) return [];
+		return [["p", [...path], start, deleteCount, inserted]];
+	}
+
+	// 普通对象对比：先删除已移除的键，再递归处理共有键与新增键。
+	if (isPlainObject(prev) && isPlainObject(next)) {
+		const ops: Op[] = [];
+		for (const key of Object.keys(prev)) {
+			if (!Object.hasOwn(next, key)) {
+				ops.push(["d", [...path, key] as unknown as NonEmptyPath]);
+			}
+		}
+		for (const key of Object.keys(next)) {
+			const nextPath = [...path, key] as unknown as NonEmptyPath;
+			if (!Object.hasOwn(prev, key)) {
+				ops.push(["s", nextPath, structuredClone(next[key])]);
+			} else {
+				ops.push(...diffValues(prev[key], next[key], nextPath));
+			}
+		}
+		return ops;
+	}
+
+	// 原始值变化或容器类型变化：根节点用 r，非根节点用 s。
+	if (path.length === 0) {
+		return [["r", structuredClone(next)]];
+	}
+	return [["s", path as NonEmptyPath, structuredClone(next)]];
 }
 
 /**
@@ -125,13 +238,54 @@ export function diffValues(
  * - 仅浅拷贝变更路径上的父容器，未触及的兄弟对象/数组必须保持原始引用（`===`）；
  * - 正确处理 `r`、`s`、`d`、`a`、`p` 五种操作。
  */
-export function applyImmutable<T extends JsonValue>(
-	target: T | undefined,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	ops: readonly Op[],
-): T {
-	// TODO: 实现基于结构共享的不可变差分重放算法。
-	return target as T;
+export function applyImmutable<T extends JsonValue>(target: T | undefined, ops: readonly Op[]): T {
+	let current: JsonValue | undefined = target;
+
+	for (const op of ops) {
+		switch (op[0]) {
+			case "r": {
+				current = structuredClone(op[1]);
+				break;
+			}
+			case "s": {
+				assertSafePath(op[1]);
+				const value = structuredClone(op[2]);
+				current = updateAtPath(current, op[1], () => value);
+				break;
+			}
+			case "d": {
+				assertSafePath(op[1]);
+				current = deleteAtPath(current, op[1]);
+				break;
+			}
+			case "a": {
+				assertSafePath(op[1]);
+				const suffix = op[2];
+				current = updateAtPath(current, op[1], (prev) => {
+					if (typeof prev !== "string") {
+						throw new Error("a 操作的目标路径必须是字符串");
+					}
+					return prev + suffix;
+				});
+				break;
+			}
+			case "p": {
+				assertSafePath(op[1]);
+				const [, path, index, deleteCount, items] = op;
+				current = updateAtPath(current, path, (prev) => {
+					if (!Array.isArray(prev)) {
+						throw new Error("p 操作的目标路径必须是数组");
+					}
+					const copy = prev.slice();
+					copy.splice(index, deleteCount, ...items.map((item) => structuredClone(item)));
+					return copy;
+				});
+				break;
+			}
+		}
+	}
+
+	return current as T;
 }
 
 /**
