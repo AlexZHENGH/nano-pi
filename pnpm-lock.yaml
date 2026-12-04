@@ -256,6 +256,16 @@ importers:
         specifier: 5.1.0
         version: 5.1.0(@types/node@24.10.0)(vite@7.3.8(@types/node@24.10.0)(jiti@2.7.0)(yaml@2.9.0))
 
+  examples/hello-nano-chord:
+    dependencies:
+      nano-chord:
+        specifier: workspace:*
+        version: link:../../packages/nano-chord
+    devDependencies:
+      vitest:
+        specifier: 5.1.0
+        version: 5.1.0(@types/node@24.10.0)(vite@7.3.8(@types/node@24.10.0)(jiti@2.7.0)(yaml@2.9.0))
+
   examples/hello-nano-pi-agent-core:
     dependencies:
       nano-pi-agent-core:
@@ -369,6 +379,12 @@ importers:
       '@earendil-works/pi-tui':
         specifier: 1.7.0
         version: 1.7.0
+
+  packages/nano-chord:
+    dependencies:
+      nano-pi-schema:
+        specifier: workspace:*
+        version: link:../nano-pi-schema
 
   packages/nano-pi-agent-core:
     dependencies:

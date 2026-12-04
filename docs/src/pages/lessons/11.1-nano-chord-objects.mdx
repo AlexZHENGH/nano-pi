@@ -1,0 +1,98 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "11.1 实现合约、上下文与宿主生命周期"
+description: "搭建 packages/nano-chord 并从零实现对象合约类型推导、ChordError、显式 Context，以及 Host 的按需激活、同参复用、Schema 边界校验与引用计数回收。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+
+第 10.1 课我们用官方 `@earendil-works/chord` 体验了 `local()` 合约、`defineFacet()`、`createHost()`、活引用计数与 `ChordError` 边界校验。本节我们在 `packages/nano-chord` 中亲手把这套对象容器从零搭起来，并用完全相同的 `Clock`、`Greeter` 与 `Profile` 断言验收。
+
+## 为什么这套类型与运行时要分成四个模块？
+
+打开 `packages/nano-chord/src/`，本节的基础代码按职责拆成五个文件：
+
+- `errors.ts`：定义 `ChordError` 与带类型谓词收窄的 `isChordError(error, code?)`。
+- `context.ts`：定义 `BACKGROUND_CONTEXT`、强类型键值链 `createContextKey()` / `withContextValue()`、级联取消 `withCancel()` / `withAbortSignal()` 与可取消等待 `awaitWithContext()`，作为独立子路径 `nano-chord/context` 导出。
+- `contracts.ts`：基于 `nano-pi-schema` 的 `Schema` / `Static` / `StaticObject`，实现 `method()` 与 `local()`，并用条件类型与映射类型推导出 `ParamsOf<C>`、`ImplOf<C>` 与 `Reference<C>`。
+- `state.ts`：定义最小响应式接口 `Watchable<T>` 与只读常量包装 `constant(value)`。
+- `host.ts`：**本节练习的核心**，负责切面注册、对象实例表、引用计数、Schema 校验代理与宿主关闭。
+
+## 合约的类型推导是如何工作的？
+
+在 `packages/nano-chord/src/contracts.ts` 中，调用 `local("example.greeter", { ... })` 返回的是一个普通运行时对象，但它保留了 `TParams` 与 `TMembers` 两个泛型参数。借助 `nano-pi-schema` 的 `Static<S>`，`ImplOf<C>` 映射类型会自动把每个成员转换成对应的 TypeScript 类型：
+
+```ts
+export type ImplOf<C extends LocalContract> = C extends LocalContract<
+	Properties,
+	infer M
+>
+	? {
+			[K in keyof M]: M[K] extends Method
+				? MethodFn<M[K]>
+				: M[K] extends Schema
+					? Watchable<Static<M[K]>>
+					: never;
+		}
+	: never;
+```
+
+对 `Greeter` 而言，`ImplOf<typeof Greeter>` 会自动展开为：
+
+- `language: Watchable<string>`（状态成员）
+- `greet: (args: { name: string }, ctx: Context) => Promise<string>`（异步方法）
+
+而活引用 `Reference<C>` 只需在 `ImplOf<C>` 之上交集一个 `release(): void` 即可。
+
+## 宿主的三个核心实现点
+
+`packages/nano-chord/src/host.ts` 内部维护两张表：
+
+- `registrations: Map<string, Registration>`：按合约名保存切面通过 `host.serve()` 注册的工厂与预编译的 `params` 校验器。
+- `instances: Map<string, ManagedInstance>`：按规范化实例键（`${contract.name}@v${contract.version}:${sortedParamsJson}`）保存当前存活的受管对象实例及其 `refCount`。
+
+```mermaid
+flowchart TD
+    Load["host.load()"] --> Reg["注册 Facet 工厂到 registrations"]
+    Reg --> Eager["立即激活空参数合约（params 为空）"]
+    Get["host.get(Contract, params)"] --> Key["buildInstanceKey() 规范化键"]
+    Key --> Hit["命中存活实例：refCount++"]
+    Key --> Miss["未命中：调用工厂 + 编译方法校验器"]
+    Hit --> Proxy["createLiveReference() 包装活引用"]
+    Miss --> Proxy
+    Proxy --> Rel["ref.release() 幂等减 1，归零回收"]
+```
+
+实现时要特别注意三个边界细节：
+
+1. **空参数合约的宿主级存活**：`host.load()` 会主动激活所有 `Object.keys(params).length === 0` 的合约（如 `Clock`），并让宿主本身持有 1 个基准引用计数——这样哪怕业务代码 `get(Clock)` 后调用了 `clock.release()`，只要宿主未 `close()`，宿主级单例依然保持存活。
+2. **方法边界的运行时 Schema 校验**：创建实例时，对合约中所有带 `args` Schema 的方法用 `nano-pi-schema` 的 `compile(member.args)` 预编译校验器；调用活引用方法前先执行 `validator.parse(args)`，失败即抛出 `new ChordError("invalid", ..., "schema")`。
+3. **幂等 `release()`**：每份活引用内部维护一个布尔标记 `released`。重复对同一份引用调用 `ref.release()` 时，只有第一次会递减 `instance.refCount`，避免误扣其他共享引用的计数；当 `refCount` 归零时，标记 `instance.ended = true` 并从 `instances` 中删除。
+
+> [!PRACTICE]
+>
+> 切到本课起始分支并安装依赖：
+>
+> ```sh
+> git switch -c solve/11.1 11.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 打开 `packages/nano-chord/src/host.ts`，补全三处 `TODO`（补齐后删除临时的 `biome-ignore` 注释与 `void ...` 占位语句）：
+>
+> 1. **`acquireInstance()`**：检查合约是否已注册（否则抛 `ChordError("not_found")`），校验 `params`（失败抛 `ChordError("invalid", ..., "schema")`），用 `buildInstanceKey()` 查找或新建 `ManagedInstance`（预编译各方法的 `args` 校验器，命中时 `refCount++`）。
+> 2. **`createLiveReference()`**：为状态成员暴露带释放检查的只读 `.value` getter，为方法成员暴露先检查释放、再校验 `args`（失败抛 `invalid`）的异步包装函数，并实现幂等的 `release()`（归零时标记 `ended = true` 并从 `instances` 删除）。
+> 3. **`load()` 与 `close()`**：`load()` 构造 `registrar` 收集工厂并立即激活空参数合约；`close()` 标记 `closed = true`，将所有存活实例置为 `ended = true` 并清空 `instances`。
+>
+> 然后打开 `examples/hello-nano-chord/objects/objects.test.ts`，将两条 `it.skip` 改为 `it`，运行以下命令验证：
+>
+> ```sh
+> pnpm dev
+> pnpm test:run
+> pnpm check
+> pnpm build
+> ```
+>
+> 期望现象：`pnpm dev` 打印出与第 10.1 课完全一致的 `Clock` + `Greeter` 生命周期日志与 `invalid` / `released` 拦截结果；全部测试、类型检查与 `pnpm build` 通过。
+
+<LessonSolution slug="11.1-nano-chord-objects" tag="11.1-solution" />

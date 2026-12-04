@@ -1,0 +1,31 @@
+{
+	"name": "nano-chord",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"files": [
+		"dist"
+	],
+	"exports": {
+		".": "./src/index.ts",
+		"./context": "./src/context.ts"
+	},
+	"publishConfig": {
+		"exports": {
+			".": {
+				"types": "./dist/index.d.ts",
+				"import": "./dist/index.js"
+			},
+			"./context": {
+				"types": "./dist/context.d.ts",
+				"import": "./dist/context.js"
+			}
+		}
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json"
+	},
+	"dependencies": {
+		"nano-pi-schema": "workspace:*"
+	}
+}

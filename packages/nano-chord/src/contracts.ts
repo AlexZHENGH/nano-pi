@@ -1,0 +1,141 @@
+import type { Properties, Schema, Static, StaticObject } from "nano-pi-schema";
+import type { Context } from "./context.ts";
+import type { Watchable } from "./state.ts";
+
+/**
+ * 合约中一个异步方法的声明描述符。
+ *
+ * `args` 与 `result` 均保存运行时 JSON Schema，供宿主在调用边界校验参数；
+ * 若省略 `args` 表示无参方法，省略 `result` 表示返回 `null`。
+ */
+export type Method<
+	TArgs extends Schema | undefined = Schema | undefined,
+	TResult extends Schema | undefined = Schema | undefined,
+> = {
+	readonly kind: "method";
+	readonly args: TArgs;
+	readonly result: TResult;
+};
+
+/**
+ * 合约成员定义：要么是一个状态 Schema（如 `str()`），要么是一个 `method()` 描述符。
+ */
+export type MemberDef = Schema | Method;
+
+/**
+ * 本地对象合约（不跨进程链接）。
+ *
+ * 包含 `name`、`version`、`params` 与 `members`，供 `defineFacet()` 与 `host.get()`
+ * 在编译期推导精确的方法与状态类型，在运行期执行 Schema 校验。
+ */
+export type LocalContract<
+	TParams extends Properties = Properties,
+	TMembers extends Record<string, MemberDef> = Record<string, MemberDef>,
+> = {
+	readonly kind: "local";
+	readonly name: string;
+	readonly version: number;
+	readonly params: TParams;
+	readonly members: TMembers;
+};
+
+/**
+ * 从合约 `C` 推导出其寻址参数 `params` 的 TypeScript 对象类型。
+ *
+ * 推导示例：若合约声明 `params: { language: str() }`，则 `ParamsOf<typeof Greeter>` 展开为
+ * `{ language: string }`；若 `params: {}`，则展开为 `{}`。
+ */
+export type ParamsOf<C extends LocalContract> = C extends LocalContract<
+	infer P,
+	Record<string, MemberDef>
+>
+	? StaticObject<P>
+	: never;
+
+/**
+ * 将单个方法描述符 `M` 推导为对应的异步函数签名。
+ *
+ * 推导示例：
+ * - `method(obj({ name: str() }), str())` → `(args: { name: string }, ctx: Context) => Promise<string>`
+ * - `method()` → `(ctx: Context) => Promise<null>`
+ */
+export type MethodFn<M extends Method> = M extends Method<infer TArgs, infer TResult>
+	? TArgs extends Schema
+		? (
+				args: Static<TArgs>,
+				ctx: Context,
+			) => Promise<TResult extends Schema ? Static<TResult> : null>
+		: (ctx: Context) => Promise<TResult extends Schema ? Static<TResult> : null>
+	: never;
+
+/**
+ * 工厂函数需要返回的对象实现形状（状态成员为 `Watchable<T>`，方法成员为异步函数）。
+ *
+ * 推导示例：对 `Greeter`，`ImplOf<typeof Greeter>` 展开为：
+ * `{ language: Watchable<string>; greet: (args: { name: string }, ctx: Context) => Promise<string> }`。
+ */
+export type ImplOf<C extends LocalContract> = C extends LocalContract<Properties, infer M>
+	? {
+			[K in keyof M]: M[K] extends Method
+				? MethodFn<M[K]>
+				: M[K] extends Schema
+					? Watchable<Static<M[K]>>
+					: never;
+		}
+	: never;
+
+/**
+ * 调用方通过 `host.get()` 拿到的活引用类型。
+ *
+ * 在对象实现成员（`ImplOf<C>`）之上额外附带 `release()`，用于显式归还引用并驱动引用计数回收。
+ */
+export type Reference<C extends LocalContract> = ImplOf<C> & {
+	/** 释放当前活引用；当该实例的最后一个引用释放后，宿主立即回收对应实例。 */
+	release(): void;
+};
+
+/** 判断成员定义是否为 `Method`。 */
+export function isMethodDef(member: MemberDef): member is Method {
+	return (
+		typeof member === "object" && member !== null && "kind" in member && member.kind === "method"
+	);
+}
+
+/**
+ * 声明合约中的异步方法。
+ *
+ * 支持三种常见写法：`method()`、`method(argsSchema)`、`method(argsSchema, resultSchema)`。
+ */
+export function method<
+	TArgs extends Schema | undefined = undefined,
+	TResult extends Schema | undefined = undefined,
+>(args?: TArgs, result?: TResult): Method<TArgs, TResult> {
+	return {
+		kind: "method",
+		args: args as TArgs,
+		result: result as TResult,
+	};
+}
+
+/**
+ * 声明一个本地对象合约。
+ *
+ * 当 `params` 为空对象 `{}` 时，该合约为宿主级单例，会在 `host.load()` 期间立即激活；
+ * 当 `params` 非空时，宿主按不同参数值按需激活并复用实例。
+ */
+export function local<TParams extends Properties, TMembers extends Record<string, MemberDef>>(
+	name: string,
+	spec: {
+		version: number;
+		params: TParams;
+		members: TMembers;
+	},
+): LocalContract<TParams, TMembers> {
+	return {
+		kind: "local",
+		name,
+		version: spec.version,
+		params: spec.params,
+		members: spec.members,
+	};
+}
