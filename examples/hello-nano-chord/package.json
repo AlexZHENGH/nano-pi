@@ -3,11 +3,12 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:store",
+		"dev": "pnpm run dev:remote-jobs",
 		"dev:objects": "node objects/cli.ts",
 		"dev:delta": "node delta/cli.ts",
 		"dev:documents": "node documents/cli.ts",
 		"dev:store": "node store/cli.ts",
+		"dev:remote-jobs": "node remote-jobs/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {

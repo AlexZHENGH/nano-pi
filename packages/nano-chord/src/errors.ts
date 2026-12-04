@@ -4,7 +4,15 @@
  * 与官方 `@earendil-works/chord` 相比，教学版保留最常用的五类错误码，
  * 省略了热重载冲突、网络流控等分布式运维错误码。
  */
-export type ChordErrorCode = "invalid" | "released" | "closed" | "not_found" | "denied";
+export type ChordErrorCode =
+	| "invalid"
+	| "released"
+	| "closed"
+	| "not_found"
+	| "denied"
+	| "canceled"
+	| "busy"
+	| "internal";
 
 /**
  * Chord 运行时边界错误。

@@ -1,0 +1,70 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "11.5 实现跨进程链接、身份视图与作业"
+description: "实现 nano-chord 的 hostKind、remote 远程合约、admit 与 ticks 权限裁剪、基于 JSON 增量帧的 memoryLinkPair 跨宿主同步，以及 start/run/finish 作业（Job）调度。"
+---
+import LessonSolution from "../../components/LessonSolution.astro";
+
+本节是第 11 章的收官课。我们将在 `packages/nano-chord` 中补齐最后两块核心原语——**跨宿主链接与身份视图**（`link.ts` + `host.ts`）以及**作业（`Job`）**（`jobs.ts`），用 `10.4` 同款的 `Notes` / `ShellRunner` 与 `BuildRoom` 验收测试跑通整套精简版对象运行时。
+
+## 跨宿主 Link 的 7 帧增量同步协议
+
+`memoryLinkPair()` 用两段经 `JSON.parse(JSON.stringify(frame))` 彻底隔离对象引用的异步消息通道模拟跨进程边界。客户端与服务端围绕 7 种消息帧协作：
+
+```mermaid
+sequenceDiagram
+    participant Client as 客户端宿主（owner / guest）
+    participant Link as memoryLinkPair（JSON 隔离）
+    participant Server as 服务端宿主（server）
+
+    Client->>Link: open (contract, params)
+    Link->>Server: 附带服务端盖章的 principal
+    Server->>Server: admit() → expandGrantedTicks()
+    Server-->>Client: open_ok (handleId, granted, initialState)
+    Client->>Server: call (handleId, method, args)
+    Server->>Server: assertRemoteMethodAllowed() → 执行方法
+    Server-->>Client: call_ok (result) / call_err
+    Server-->>Client: state_delta (handleId, member, ops[])
+    Client->>Client: applyRemoteDelta() → applyImmutable()
+    Client->>Server: release (handleId)
+```
+
+这套协议有三个关键安全与性能边界：
+
+1. **身份权威由服务端盖章**：客户端在 `open` 帧里根本不发送 `principal`，服务端在 `server.accept(link, { principal })` 接入链接时就已绑定身份，彻底杜绝伪造。
+2. **双端权限裁剪**：`expandGrantedTicks()` 把 `admit()` 授予的 tick 名及其 `gives` 成员名展开为 `granted` 集合；客户端拿到的远程引用上未授权成员直接为 `undefined`，同时服务端在 `call` 处理入口通过 `assertRemoteMethodAllowed()` 二次拦截越权调用。
+3. **增量推送而非全量广播**：服务端通过 `watch()` 监听已授权状态，将 `11.2` 产出的 `Op[]` 经 `state_delta` 帧推送到客户端，客户端调用 `applyRemoteDelta()` 用 `applyImmutable()` 重放并触发本地监听。
+
+## 宿主内依赖组合与作业（`Job`）
+
+### `self.get()` 同步对象组合
+
+在远程视图工厂（例如 `Notes` 或 `BuildRoom`）内部，可以通过 `self.get(LocalContract, params)` 同步获取同一宿主内的本地共享状态对象。宿主会把这些子引用登记在父实例的托管列表里，当客户端调用 `release()` 释放远程视图或宿主关闭时自动归还引用计数。
+
+### `self.job()` 的异步托管与事务边界
+
+作业（`Job`）由宿主异步托管、生命周期脱离单次调用（既可以是静默执行的任务，也可以是实时向界面流式输出的前台命令或构建流程）。为了不让长耗时 I/O 占用事务锁，它严格区分“事务内登记/收尾”与“事务外执行副作用”：
+
+1. **`start(args, ctx, { key })`**：先按 `key` 做幂等去重（命中直接返回原 `{ id }`），再校验 `concurrency` 并发上限（超限抛出 `ChordError("busy", ...)`），通过后分配 `id`、创建专属运行态文档 `state` 与 `withCancel(BACKGROUND_CONTEXT)` 取消上下文，立即在后台异步启动 `run()` 并返回 `{ id }`。
+2. **`run(args, jobCtx)`**：在事务之外推进耗时操作；`sleep(ms, ctx)` 监听 `abortSignal` 会在 `abort(id)` 调用时立刻 reject 中断，而 `jobCtx.state.change()` 不受中断信号阻塞，确保 `finally` 块能把已完成的步数刷入 `state`。
+3. **`finish(outcome, tx)`**：无论 `run()` 正常返回（`"done"`）、被中止（`"aborted"`）还是抛错（`"failed"`），都会在 `self.tx()` 原子事务中把最终摘要写入业务文档，并在收尾后释放并发名额。
+
+> [!PRACTICE]
+>
+> 1. 检出练习分支并先运行一次基线测试，确认基础原语通过：
+>    ```bash
+>    git checkout -b practice/11.5 11.5-learn
+>    pnpm test:run examples/hello-nano-chord/remote-jobs/remote-jobs.test.ts
+>    ```
+> 2. 打开 `packages/nano-chord/src/link.ts` 与 `packages/nano-chord/src/jobs.ts`，依次补全 3 组核心 TODO（并删除对应的临时 `biome-ignore` 与占位语句）：
+>    - `memoryLinkPair()` 与 `applyRemoteDelta()`：实现 JSON 隔离的异步双工通道以及客户端 `Op[]` 增量重放；
+>    - `expandGrantedTicks()` 与 `assertRemoteMethodAllowed()`：实现 `admit` 准入校验、`ticks` 权限展开与未授权方法拦截；
+>    - `createJobHandle()`：实现幂等 `key` 去重、`concurrency` 并发限制、`abort()` 中断传播与 `finish` 事务收尾。
+> 3. 将 `examples/hello-nano-chord/remote-jobs/remote-jobs.test.ts` 中的 2 条 `it.skip` 改为 `it`，运行演示与验收测试：
+>    ```bash
+>    pnpm dev
+>    pnpm test:run examples/hello-nano-chord/remote-jobs/remote-jobs.test.ts
+>    ```
+>    预期现象：`pnpm dev` 打印 `owner` 拿到 `["author","authored","add"]`、`guest` 为空且 `guestCanAdd: false`、`guest` 自动同步到脱敏笔记 `[{"text":"hello chord"}]`、幂等去重与并发拒绝均生效、`shellEntries` 记录 1 条 `done` 与 1 条 `aborted`，且全部测试通过。
+
+<LessonSolution slug="11.5-nano-chord-remote-jobs" tag="11.5-solution" />

@@ -179,6 +179,162 @@ export function method<
 	};
 }
 
+/** 宿主类型地址，用于在远程合约中声明对象归属于哪一类宿主。 */
+export type HostAddress = {
+	readonly kind: "host-address";
+	readonly hostKind: string;
+};
+
+/** 宿主类型工厂：调用后返回对应的 `HostAddress`。 */
+export type HostKindFactory = (() => HostAddress) & {
+	readonly hostKind: string;
+};
+
+/** 声明一种宿主类型（例如 `const Server = hostKind("server")`）。 */
+export function hostKind(name: string): HostKindFactory {
+	const factory = (): HostAddress => ({ kind: "host-address", hostKind: name });
+	factory.hostKind = name;
+	return factory;
+}
+
+/** 远程合约的单个权限标签（tick）定义：`gives` 列出该标签解锁的状态或方法名。 */
+export type TickDef<TMemberName extends string = string> = {
+	readonly gives: readonly TMemberName[];
+};
+
+/** 远程合约 `admit` 准入回调返回的决策结果。 */
+export type AdmitDecision<TTickName extends string = string> = {
+	readonly allowed: boolean;
+	readonly granted: readonly TTickName[];
+};
+
+/** 允许准入当前调用方，并授予指定的一组权限标签（`granted`）。 */
+export function allow<const TTickName extends string = string>(
+	options: { readonly granted?: readonly TTickName[] } = {},
+): AdmitDecision<TTickName> {
+	return {
+		allowed: true,
+		granted: options.granted ?? [],
+	};
+}
+
+/**
+ * 跨进程/跨宿主远程对象合约。
+ *
+ * 与 `LocalContract` 的区别：显式拆分 `state` 与 `methods`，绑定目标 `hostAddress`，
+ * 并通过 `ticks` 声明哪些成员受权限标签保护。
+ */
+export type RemoteContract<
+	TParams extends Properties = Properties,
+	TState extends Record<string, Schema> = Record<string, Schema>,
+	TMethods extends Record<string, MethodDef> = Record<string, MethodDef>,
+	TTicks extends Record<string, TickDef> = Record<string, TickDef>,
+> = {
+	readonly kind: "remote";
+	readonly name: string;
+	readonly version: number;
+	readonly params: TParams;
+	hostAddress(params: StaticObject<TParams>): HostAddress;
+	readonly state: TState;
+	readonly methods: TMethods;
+	readonly ticks: TTicks;
+};
+
+/** 提取远程合约中所有受 `ticks` 保护的成员名联合类型。 */
+type GatedMembersOf<TTicks extends Record<string, TickDef>> = TTicks[keyof TTicks]["gives"][number];
+
+/** 从远程合约推导出 `params` 类型。 */
+export type RemoteParamsOf<C extends RemoteContract> = C extends RemoteContract<
+	infer P,
+	Record<string, Schema>,
+	Record<string, MethodDef>,
+	Record<string, TickDef>
+>
+	? StaticObject<P>
+	: never;
+
+/**
+ * 远程对象工厂需要返回的实现形状。
+ *
+ * 受 `ticks` 保护的状态成员支持返回惰性函数 `() => Watchable<T>`，仅在授予对应权限时才求值。
+ */
+export type RemoteImplOf<C extends RemoteContract> = C extends RemoteContract<
+	Properties,
+	infer TState,
+	infer TMethods,
+	infer TTicks
+>
+	? {
+			[K in keyof TState]: K extends GatedMembersOf<TTicks>
+				? Watchable<Static<TState[K]>> | (() => Watchable<Static<TState[K]>>)
+				: Watchable<Static<TState[K]>>;
+		} & {
+			[K in keyof TMethods]: MethodFn<TMethods[K]>;
+		}
+	: never;
+
+/**
+ * 客户端通过 `host.get(RemoteContract, ...)` 拿到的远程活引用类型。
+ *
+ * 未受 `ticks` 保护的成员始终存在；受保护成员的类型为可选（未授权时运行时为 `undefined`），
+ * 同时额外附带只读的 `granted` 权限集合与 `release()`。
+ */
+export type RemoteReference<C extends RemoteContract> = C extends RemoteContract<
+	Properties,
+	infer TState,
+	infer TMethods,
+	infer TTicks
+>
+	? {
+			readonly [K in Exclude<keyof TState, GatedMembersOf<TTicks>>]: Watchable<Static<TState[K]>>;
+		} & {
+			readonly [K in Extract<keyof TState, GatedMembersOf<TTicks>>]?: Watchable<Static<TState[K]>>;
+		} & {
+			readonly [K in Exclude<keyof TMethods, GatedMembersOf<TTicks>>]: MethodFn<TMethods[K]>;
+		} & {
+			readonly [K in Extract<keyof TMethods, GatedMembersOf<TTicks>>]?: MethodFn<TMethods[K]>;
+		} & {
+			/** 本次准入最终授予的所有权限名（包含 tick 名与其解锁的成员名）。 */
+			readonly granted: ReadonlySet<string>;
+			/** 释放远程活引用，退订状态同步并通知服务端释放对应视图。 */
+			release(): void;
+		}
+	: never;
+
+/**
+ * 声明一个跨宿主远程对象合约。
+ */
+export function remote<
+	TParams extends Properties,
+	TState extends Record<string, Schema>,
+	TMethods extends Record<string, MethodDef>,
+	const TTicks extends Record<
+		string,
+		TickDef<(keyof TState & string) | (keyof TMethods & string)>
+	> = Record<never, TickDef<never>>,
+>(
+	name: string,
+	spec: {
+		version: number;
+		params: TParams;
+		hostAddress: (params: StaticObject<TParams>) => HostAddress;
+		state: TState;
+		methods: TMethods;
+		ticks?: TTicks;
+	},
+): RemoteContract<TParams, TState, TMethods, TTicks> {
+	return {
+		kind: "remote",
+		name,
+		version: spec.version,
+		params: spec.params,
+		hostAddress: spec.hostAddress,
+		state: spec.state,
+		methods: spec.methods,
+		ticks: (spec.ticks ?? {}) as TTicks,
+	};
+}
+
 /**
  * 声明一个本地对象合约。
  *
