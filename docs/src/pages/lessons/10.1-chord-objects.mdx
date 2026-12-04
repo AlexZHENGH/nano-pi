@@ -1,0 +1,189 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "10.1 合约、宿主与活引用"
+description: "用 Clock 与 Greeter 认识 @earendil-works/chord 的 local() 合约、Schema 运行时校验、defineFacet()、createHost()，以及活引用的引用计数与生命周期。"
+---
+
+import ChordObjectsDemo from "../../components/ChordObjectsDemo.tsx";
+import LessonSolution from "../../components/LessonSolution.astro";
+
+在普通 TypeScript 应用里，对象通常由调用方直接 `new` 出来，谁创建谁负责销毁，入参校验靠 TypeScript 编译期类型保证。但一旦对象需要被多方共享、跨越进程边界或配合热重载，直接传递实例就会失控：调用方无法确定对方发来的参数是否合法，也难以统一管理对象的创建与回收时机。
+
+`@earendil-works/chord` 把对象的“接口声明”“实现注册”与“实例生命周期”拆成三件事。本节先通过完整的 `Clock` 与 `Greeter` 示范走通这套核心模型，再在课后练习中亲手实现另一个受管对象 `Profile`。
+
+## 核心概念
+
+在看代码之前，先理清本节涉及的四个领域词汇：
+
+- **合约（Contract）**：一份独立于具体实现的运行时接口描述，用 `pi-schema` 约定一类对象的名称、版本、寻址参数（`params`）、可读状态与可调用方法。调用方只依赖合约，不直接耦合实现类。
+- **宿主（Host）**：运行和托管对象实例的容器。注意 `createHost()` 只是在**当前 JavaScript 进程的内存里**创建一个对象容器，本身不会启动新进程或建立 IPC；应用入口通过 `host.load()` 为宿主装配插件，业务代码通过 `host.get()` 向宿主申请对象。本节是单进程场景，使用 `local()` 合约只需一个本地宿主；到 `10.4` 跨进程场景时，才会在不同进程（如服务端、Worker 或浏览器）中各自调用 `createHost()`，用 `hostKind()` 区分地址，再通过 `Link` 连接并盖上调用方身份（`Principal`）。
+- **切面（Facet）**：为什么叫“切面”而不直接叫“插件”？因为在跨进程应用里，同一个插件往往要同时为多种宿主提供代码（例如服务端一份、Worker 一份、浏览器一份）；插件面向**单个宿主**提供的那一份注册声明（“我在这个宿主上提供哪些对象工厂”）就称为一个 **Facet**。本节只有一个本地宿主，所以只需定义一个 Facet。
+- **活引用（Live Reference）**：调用方通过 `host.get()` 拿到的受管句柄，而不是底层对象本身。引用存活期间，宿主保持对应实例存活；调用方通过它读取状态和调用方法，用完后显式 `release()`。后续跨进程调用时拿到的同样是活引用，使用方式完全一致。
+
+## 用 `local()` 声明对象合约
+
+合约是一个运行时值，用来描述一类对象的名称、版本、寻址参数（`params`）以及对外暴露的状态与方法。Chord 直接复用了第 2–3 章学过的 `@earendil-works/pi-schema` 构建器（并从 `@earendil-works/chord` 重新导出 `int`、`str`、`obj` 等函数）：
+
+```ts
+import { int, local, method, obj, str } from "@earendil-works/chord";
+
+export const Clock = local("example.clock", {
+	version: 1,
+	params: {},
+	members: {
+		started: int(),
+	},
+});
+
+export const Greeter = local("example.greeter", {
+	version: 1,
+	params: { language: str() },
+	members: {
+		language: str(),
+		greet: method(obj({ name: str() }), str()),
+	},
+});
+```
+
+这里有三个关键设计：
+
+- **`params` 决定对象如何寻址与激活**：`Clock` 的 `params` 为 `{}`，表示整个宿主只有唯一一个实例，会在 `host.load()` 期间立即激活；`Greeter` 的 `params` 为 `{ language: str() }`，表示每种 `language` 对应一个受管实例，且延迟到首次 `host.get()` 时才创建。
+- **`members` 同时声明状态与方法**：直接传入 Schema（如 `started: int()`、`language: str()`）表示可读的响应式状态成员；用 `method(argsSchema, resultSchema)` 包裹则表示异步方法。
+- **运行时边界校验**：因为合约本身是带 JSON Schema 的运行时对象，宿主不仅能在编译期推导出精确的 TypeScript 类型，还能在运行时校验每次方法调用的入参——即使跳过类型检查传入 `{ name: 42 }`，宿主也会在方法执行前拒绝调用，并抛出 `code` 为 `"invalid"` 的 `ChordError`。
+
+## 用 `defineFacet()` 声明工厂，由 `Host` 调度激活
+
+声明好 `Clock` 与 `Greeter` 合约后，下一步通过 `defineFacet()` 把两个工厂函数注册给宿主，再用 `createHost()` 与 `host.load()` 启动宿主：
+
+```ts
+import { constant, createHost, defineFacet } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+
+export function createObjectsFacet(events: string[]) {
+	return defineFacet((host) => {
+		host.serve(Clock, () => {
+			events.push("clock: created at load");
+			return { started: constant(Date.now()) };
+		});
+
+		host.serve(Greeter, ({ language }) => {
+			events.push(`greeter ${language}: created`);
+			return {
+				language: constant(language),
+				greet: async ({ name }) =>
+					language === "zh" ? `你好，${name}` : `Hello, ${name}`,
+			};
+		});
+	});
+}
+
+const events: string[] = [];
+const host = createHost({
+	onError: (error) => console.error("background error:", error),
+});
+await host.load(
+	[{ name: "@example/objects", facet: createObjectsFacet(events) }],
+	BACKGROUND_CONTEXT,
+);
+```
+
+- **切面只声明，宿主来激活**：`defineFacet()` 的回调在 `host.load()` 时执行，通过 `host.serve(Contract, factory)` 把合约与工厂绑定。工厂必须为合约中的每个状态成员返回一个可观察值（本节先用最简单的只读常量 `constant(value)`），为每个方法返回一个异步函数。
+- **显式上下文 `Context`**：Chord 中几乎所有异步操作（`load`、`get`、方法调用、`close`）都要求传入一个 `Context`（用于取消与遥测追踪）。不需要取消信号时，直接传入 `@earendil-works/chord/context` 导出的 `BACKGROUND_CONTEXT`。
+
+## 活引用、实例复用与释放
+
+宿主加载完成后，通过 `host.get()` 获取对象的**活引用（Live Reference）**。下面的代码展示了同参复用、非法入参拦截与引用释放的完整流程：
+
+```ts
+import { isChordError } from "@earendil-works/chord";
+
+// 两次相同参数 host.get() 共享同一底层实例，工厂只执行一次。
+const first = await host.get(Greeter, { language: "zh" }, BACKGROUND_CONTEXT);
+const second = await host.get(Greeter, { language: "zh" }, BACKGROUND_CONTEXT);
+console.log(first.language.value);
+console.log(await first.greet({ name: "世界" }, BACKGROUND_CONTEXT));
+
+// 传入非法入参时，宿主在对象边界拒绝调用并抛出 code === "invalid"。
+try {
+	await first.greet({ name: 42 as unknown as string }, BACKGROUND_CONTEXT);
+} catch (error) {
+	if (isChordError(error, "invalid")) console.log("refused:", error.code);
+}
+
+// 释放全部活引用后对象随之结束，继续读取会抛出 code === "released"。
+first.release();
+second.release();
+try {
+	void first.language.value;
+} catch (error) {
+	if (isChordError(error, "released"))
+		console.log("after release:", error.code);
+}
+
+await host.close(BACKGROUND_CONTEXT);
+```
+
+对应的受管对象生命周期（以带参数合约为例；空参数合约在 `host.load()` 时直接进入“存活”）：
+
+```mermaid
+---
+config:
+  wrappingWidth: 360
+  flowchart:
+    wrappingWidth: 360
+---
+stateDiagram-v2
+    state "未激活" as Idle
+    state "存活 (refs=1)" as Single
+    state "共享中 (refs≥2)" as Shared
+    state "已回收 (refs=0)" as Recycled
+    state "宿主已关闭" as Closed
+
+    [*] --> Idle: host.load()
+    Idle --> Single: 首次 host.get()
+    Single --> Shared: 同参 host.get()
+    Shared --> Single: release() 降至 1
+    Single --> Recycled: 最后一次 release()
+    Recycled --> Single: 再次 host.get()
+    Single --> Closed: host.close()
+    Shared --> Closed: host.close()
+    Recycled --> Closed: host.close()
+```
+
+- **同参复用、异参隔离**：用相同的 `params` 多次 `host.get()`，会共享同一个底层对象实例，工厂只执行一次；传入不同的 `params`（例如 `"zh"` 与 `"en"`），则会创建互不干扰的独立实例。
+- **引用计数驱动实例回收**：调用方需要显式调用 `ref.release()`。宿主按“合约 + `params`”为每个对象实例单独维护引用计数：每次 `host.get()` 加 1，每次 `ref.release()` 减 1。当计数归零时，宿主只回收**该组 `params` 对应的单个对象实例**（切面 `Facet` 与工厂注册依然保留在宿主中）；此后继续访问已释放的引用会抛出 `code` 为 `"released"` 的 `ChordError`，而再次 `host.get()` 则会重新调用工厂激活一个全新实例。
+- **宿主关闭**：调用 `await host.close(context)` 会统一结束宿主内仍存活的所有对象。
+
+点击下方按钮，分别观察正常流程下的按需激活与同参复用，以及异常流程下 `invalid` 与 `released` 两类错误拦截：
+
+<ChordObjectsDemo client:load />
+
+> [!NOTE]
+>
+> **这一节与后续 `pi-durable` 的关系**：在 Durable Agent Harness 中，每一条持久化会话、每一个作业（`Job`）图都不是由调用方随意 `new` 出来的散落对象，而是由宿主按 `sessionId` 统一寻址、受合约 Schema 约束并按引用计数托管的受管对象。本节建立的 `Contract` + `Host` + `Live Reference` 模型，正是后面文档持久化与跨进程同步的统一入口。
+
+> [!PRACTICE]
+>
+> 切到本课起始分支并安装依赖：
+>
+> ```sh
+> git switch -c solve/10.1 10.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 先运行 `pnpm dev`，观察示范流程 `Clock` 与 `Greeter` 的完整输出；然后打开 `examples/hello-chord/objects/objects.ts`，按照上面学到的模式为预定义的 `Profile` 合约完成两处 `TODO`（补齐后删除临时的 `biome-ignore` 注释）：
+>
+> 1. 在 `createProfileFacet()` 中调用 `host.serve(Profile, ...)` 注册身份铭牌工厂：激活时向 `events` 推入 `` `profile ${role}: created` ``，返回 `role: constant(role)` 以及异步方法 `badge({ name })`（返回 `` `[${role}] ${name}` ``）。
+> 2. 在 `runProfileExercise()` 中获取两个 `{ role: "admin" }` 活引用验证同参复用，读取 `role` 并调用 `badge({ name: "Alice" })`，传入非法入参 `{ name: 123 as unknown as string }` 捕获 `isChordError(error, "invalid")`，最后依次 `release()` 并验证释放后读取 `role.value` 抛出 `isChordError(error, "released")`。
+>
+> 然后打开 `examples/hello-chord/objects/objects.test.ts`，将两条 `it.skip` 改为 `it`，运行以下命令验证：
+>
+> ```sh
+> pnpm dev
+> pnpm test:run
+> pnpm check
+> ```
+>
+> 期望现象：`pnpm dev` 在 `练习流程（Profile）` 下打印 `profile.role: admin`、`profile.badge: [admin] Alice`、`sameInstance: true`、`invalidErrorCode: invalid` 与 `releasedErrorCode: released`；全部测试与检查通过。
+
+<LessonSolution slug="10.1-chord-objects" tag="10.1-solution" />

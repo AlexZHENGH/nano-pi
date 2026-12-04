@@ -13,7 +13,7 @@
 	"packageManager": "pnpm@12.21.0",
 	"scripts": {
 		"prepare": "husky",
-		"dev": "pnpm --filter hello-nano-pi-coding-agent dev",
+		"dev": "pnpm --filter hello-chord dev",
 		"nano-pi": "node --env-file-if-exists=.env packages/nano-pi-coding-agent/src/cli.ts",
 		"nano-pi:init": "node --env-file-if-exists=.env scripts/init-user-config.ts",
 		"build": "pnpm -r --filter \"./packages/*\" build",
