@@ -1,0 +1,84 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "11. 实现 nano-chord"
+description: "基于 nano-pi-schema 与 Node 内置 node:sqlite 从零实现精简版跨进程对象运行时 nano-chord：对象合约与宿主、JSON 差分追踪、事务文档与背压监听、SQLite 存储与表分页、跨进程链接与作业（Job）。"
+---
+
+第 10 章通过官方 `@earendil-works/chord` 走通了对象运行时支撑持久化 Agent Harness 的四块核心原语。本章我们在 `packages/nano-chord` 中基于自己实现的 `nano-pi-schema` 与 Node 内置 `node:sqlite`，**零额外第三方运行时依赖**地从零实现精简版对象运行时 `nano-chord`，并在 `examples/hello-nano-chord` 中用第 10 章同款输入与断言逐节验收。
+
+## `nano-chord` 的模块架构与子导出
+
+为了做到与官方包无缝对照，`packages/nano-chord` 暴露与 `@earendil-works/chord` 一致的四个子导出入口（同时支持 `pnpm build` 产出 `dist/*.js` 与 `.d.ts`）：
+
+- **`nano-chord`**：主入口，导出合约构建器（`local`、`remote`、`method`、`hostKind` 及 `nano-pi-schema` 的 Schema 构建器）、错误类型（`ChordError`、`isChordError`）、宿主与切面（`createHost`、`defineFacet`、`allow`）、状态原语（`constant`、`mapShared`、`defineDocument`）、存储与表（`openStore`、`sqliteBackend`、`defineTable`、`query`、`eq`、`prefix`、`add`）、链接（`memoryLinkPair`）与作业（`defineJob`、`sleep`）。
+- **`nano-chord/context`**：显式上下文（`BACKGROUND_CONTEXT`、`withCancel`）。
+- **`nano-chord/delta`**：不可变 JSON 差分引擎（`Op`、`track`、`applyImmutable`）。
+- **`nano-chord/sqlite/node`**：基于 Node 内置 `node:sqlite` 的数据库适配器（`openNodeSqliteDatabase`）。
+
+内部各模块之间的依赖层次如下：
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 40
+    padding: 10
+    wrappingWidth: 280
+---
+flowchart TD
+    subgraph NanoChord["packages/nano-chord"]
+        Contracts["contracts"]
+        Errors["errors"]
+        Context["context"]
+        Delta["delta"]
+        Documents["documents"]
+        State["state"]
+        Store["store"]
+        Sqlite["sqlite/node"]
+        Link["link"]
+        Jobs["jobs"]
+        Host["host"]
+
+        Host --> Contracts
+        Host --> Errors
+        Host --> Context
+        Host --> Documents
+        Host --> State
+        Host --> Store
+        Host --> Link
+        Host --> Jobs
+        Documents --> Delta
+        Documents --> State
+        Documents --> Store
+        Store --> Sqlite
+        Link --> Delta
+        Jobs --> Documents
+    end
+
+    subgraph Deps["外部依赖"]
+        Schema["nano-pi-schema"]
+        NodeSqlite["node:sqlite"]
+    end
+
+    Contracts --> Schema
+    Sqlite --> NodeSqlite
+```
+
+> [!NOTE]
+>
+> **与官方 `@earendil-works/chord` 的教学取舍**：为了保持源码精炼可读，同时完整覆盖第 10 章断言与第 14–15 章 `nano-pi-durable` 所需底座，`nano-chord` 做了四项明确精简：
+> - **`delta`**：实现 5 种核心 `Op`（`r` 替换、`s` 设值、`d` 删除、`a` 字符串追加、`p` 数组 splice），省略网络路径字典压缩（`WireOp`）与数组重排 `m`。
+> - **`store` / `table`**：实现 `eq`、`prefix`、`add`、`where`、`orderBy`、不透明游标 `page()` 与 `count()`，省略多表联结与 `evolveTable` 结构迁移。
+> - **`link`**：实现内存双工通道 `memoryLinkPair()` 与 JSON 消息帧（RPC 请求响应 + 增量状态推送），省略断线重连（linger/retry）与 zlib 压缩。
+> - **`jobs`**：实现内存态 `start` → `run` → `finish` 作业执行、幂等 `key`、`concurrency` 并发限制与 `abort()` 中止；进程崩溃后的持久化作业恢复留到第 14–15 章 Durable Harness 实现。
+
+## 本章路线
+
+- **11.1 实现合约、上下文与宿主生命周期**。搭建 `packages/nano-chord` 与 `examples/hello-nano-chord`，实现 `local()`、`method()`、`ChordError` / `isChordError()`、`BACKGROUND_CONTEXT` / `withCancel()`、`constant()`、`defineFacet()` 与 `createHost()`，支持按 `params` 寻址、引用计数回收与 Schema 边界校验，并用 `10.1` 同款断言验收。
+- **11.2 实现 JSON 差分追踪引擎**。在 `nano-chord/delta` 中实现 `Op` 元组操作集、基于 Proxy 的草稿追踪器（`track` / `beginChange` / `prepare` / `adopt`）以及结构共享的不可变重放函数 `applyImmutable()`。
+- **11.3 实现事务文档、派生与背压监听**。基于 `11.2` 的差分引擎实现 `defineDocument()`（单例与按键）、`self.tx()` 原子提交与抛错回滚、`self.derive()` + `mapShared()` 惰性增量派生，以及支持异步有序派发与慢监听折叠的 `watch()`，用 `10.2` 同款断言验收。
+- **11.4 实现 SQLite 持久化存储与结构化表**。封装 `node:sqlite` 实现 `openNodeSqliteDatabase()`、`sqliteBackend()` 与 `openStore()`，支持持久化文档与 `checkpointWhen` 检查点、`defineTable()`、`query()` / `eq()` / `prefix()` / `add()`、原子表更新、不透明游标分页与重启恢复，用 `10.3` 同款断言验收。
+- **11.5 实现跨进程链接、身份视图与作业**。实现 `hostKind()`、`remote()` + `ticks` + `allow()` / `admit`、`memoryLinkPair()` 跨宿主 RPC 与增量状态同步，以及 `defineJob()` / `self.job()` 作业调度、幂等 `key` 去重、`concurrency` 限制与 `abort()` 中止，用 `10.4` 同款断言验收。
