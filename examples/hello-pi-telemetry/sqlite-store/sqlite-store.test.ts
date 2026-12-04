@@ -25,7 +25,7 @@ describe("chord/telemetry-sqlite 持久化遥测与只读查询", () => {
 		});
 	});
 
-	it.skip("练习验收：runOfflineDiagnosticsExercise 只读翻页、定位错误 Trace 并查询聚合指标", async () => {
+	it("练习验收：runOfflineDiagnosticsExercise 只读翻页、定位错误 Trace 并查询聚合指标", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "pi-telemetry-diag-test-"));
 		const dbPath = join(dir, "diag.db");
 		try {

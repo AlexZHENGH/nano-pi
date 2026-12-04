@@ -1,0 +1,13 @@
+## 解答思路
+
+1. **只读打开与资源释放**：
+   - 调用 `openTelemetryStore(dbPath)` 以 SQLite 只读模式打开遥测文件，并把全部查询放进 `try/finally` 块中，确保退出前执行 `await reader.close()`。
+2. **不透明游标全量翻页**：
+   - 使用 `do ... while (cursor !== undefined)` 循环调用 `reader.findTraces({ limit: 1, cursor })`，依次收集每页返回的 `traceId`，直到不再返回 `cursor`。
+3. **错误定位与聚合指标查询**：
+   - 调用 `reader.findTraces({ errors: true })` 筛出错误 Trace，再经 `reader.getTrace(errorTraceId)` 与 `renderTrace(errorTrace.spans)` 渲染诊断树；
+   - 调用 `reader.findMetrics({ name: "tool.duration_ms", attributes: { tool: "shell" } })` 读取 10 秒时间桶聚合后的 `count`、`sum`、`min`、`max`。
+
+## 关键实现
+
+在 `examples/hello-pi-telemetry/sqlite-store/sqlite-store.ts` 中补全 `runOfflineDiagnosticsExercise()`（通过上方“解答代码”按钮可查看 `12.3-learn..12.3-solution` 的完整逐行差异）。

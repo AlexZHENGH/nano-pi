@@ -170,11 +170,50 @@ export type OfflineDiagnosticsResult = {
  *    提取首行聚合统计的 `count`、`sum`、`min`、`max` 并返回。
  */
 export async function runOfflineDiagnosticsExercise(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	dbPath: string,
 ): Promise<OfflineDiagnosticsResult> {
-	// TODO: 用 openTelemetryStore() 实现游标全量翻页、错误 Trace 定位渲染与指标查询。
-	void openTelemetryStore;
-	void renderTrace;
-	throw new Error("尚未实现 runOfflineDiagnosticsExercise()");
+	const reader = await openTelemetryStore(dbPath);
+	try {
+		// 1. 借助不透明 cursor 以 limit: 1 逐页拉取全部 Trace ID。
+		const allTraceIds: string[] = [];
+		let cursor: string | undefined;
+		do {
+			const page = await reader.findTraces(
+				cursor === undefined ? { limit: 1 } : { limit: 1, cursor },
+			);
+			for (const trace of page.traces) {
+				allTraceIds.push(trace.traceId);
+			}
+			cursor = page.cursor;
+		} while (cursor !== undefined);
+
+		// 2. 筛选含错误的 Trace，再用 `getTrace()` + `renderTrace()` 渲染完整诊断树。
+		const errorPage = await reader.findTraces({ errors: true });
+		const errorTraceId = errorPage.traces[0]?.traceId ?? "";
+		const errorTrace = errorTraceId
+			? await reader.getTrace(errorTraceId)
+			: undefined;
+		const errorRendered = errorTrace ? renderTrace(errorTrace.spans) : "";
+
+		// 3. 查询 `tool.duration_ms`（tool="shell"）的 10 秒时间桶聚合统计。
+		const metricRows = await reader.findMetrics({
+			name: "tool.duration_ms",
+			attributes: { tool: "shell" },
+		});
+		const row = metricRows[0];
+
+		return {
+			allTraceIds,
+			errorTraceId,
+			errorRendered,
+			shellLatency: {
+				count: row?.count ?? 0,
+				sum: row?.sum ?? 0,
+				min: row?.min ?? 0,
+				max: row?.max ?? 0,
+			},
+		};
+	} finally {
+		await reader.close();
+	}
 }
