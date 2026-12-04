@@ -1,0 +1,253 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "10.3 SQLite 存储与持久化恢复"
+description: "通过 Notebook 与 Edits 表接入 openNodeSqliteDatabase() 和 openStore()，掌握持久化文档与检查点（checkpointWhen）、结构化表（defineTable）、原子表达式更新、不透明游标分页以及跨宿主重启恢复。"
+---
+
+import ChordStoreDemo from "../../components/ChordStoreDemo.tsx";
+import LessonSolution from "../../components/LessonSolution.astro";
+
+前两节里的文档都只活在内存中——一旦宿主关闭或进程退出，所有数据随之消失。要在进程重启后恢复状态，同时支持按条件筛选、排序与分页检索，就需要把宿主接入持久化存储。
+
+`@earendil-works/chord` 提供了跨运行时的 SQLite 抽象与统一 **存储层**（Store）：同一个对象既可以拥有自动落盘的持久化文档，也可以声明带索引的结构化表，而且文档与表的写入可以放进**同一笔 `self.tx()` 原子事务**。本节先通过 `Notebook` 与 `History` 示范走通重启恢复与游标分页，再在练习中实现 `AuditJournal`。
+
+## 核心概念
+
+- **存储（Store）与 SQLite 后端**：通过 `@earendil-works/chord/sqlite/node` 的 `openNodeSqliteDatabase(path)`（基于 Node 内置 `node:sqlite`，支持文件路径或 `":memory:"`）结合 `sqliteBackend()` 和 `openStore()` 打开持久化存储，并在 `createHost({ store })` 时挂给宿主。关闭时应先 `host.close()` 再 `store.close()`。
+- **持久化文档与检查点（Checkpoint）**：在 `defineDocument()` 中开启 `persist: true` 后，每次事务提交产出的 `Delta Op` 会自动写入 SQLite。为了避免重启时重放过长的增量链，`checkpointWhen` 回调决定何时将最新状态存为一份新的完整基础快照（Base）。
+- **结构化表（Table）**：用 `defineTable()` 声明扁平列（`str`、`int`、`bool`、`opt`、`json` 等）、主键 `key` 与二级索引 `indexes`。表适合存储需要按字段过滤、排序、聚合或分页的记录；文档与表都要求宿主对象拥有稳定身份（即空 `params: {}` 的 `local()` 合约）。
+- **游标分页（Cursor Pagination）**：通过 `query(Table).where(...).orderBy(...)` 构建不可变查询对象，再调用 `table.page(q, limit, ctx, { after })` 按页读取。返回的 `page.next` 是一个不透明游标字符串，传给下一页查询的 `after` 即可稳定翻页，避免传统 `OFFSET` 在并发写入时漏行或重复。
+
+```mermaid
+flowchart TD
+    Host["Host"] --> Tx["self.tx()"]
+    Tx --> Doc["Persisted Document"]
+    Tx --> Table["Table"]
+    Doc --> Store["Store"]
+    Table --> Store
+    Store --> SQLite["SQLite"]
+```
+
+## 持久化文档：开启 `persist: true` 与 `checkpointWhen`
+
+下面声明 `Notebook` 合约及其两份持久化文档：`TagsDoc`（单例，每 20 次增量写一次检查点）与 `NotesDoc`（按键多文档）：
+
+```ts
+import {
+	arr,
+	defineDocument,
+	local,
+	method,
+	obj,
+	str,
+} from "@earendil-works/chord";
+
+export const TagsDoc = defineDocument("tags", {
+	schema: obj({ tags: arr(str()) }),
+	version: 1,
+	initial: () => ({ tags: [] }),
+	persist: true,
+	checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 20,
+});
+
+export const NotesDoc = defineDocument("notes", {
+	schema: obj({ body: str() }),
+	version: 1,
+	initial: () => ({ body: "" }),
+	keyed: true,
+	persist: true,
+	checkpointWhen: () => false,
+});
+
+export const Notebook = local("example.notebook", {
+	version: 1,
+	params: {},
+	members: {
+		tags: obj({ tags: arr(str()) }),
+		write: method(obj({ id: str(), body: str(), tag: str() })),
+		read: method(str(), str()),
+	},
+});
+```
+
+在 `host.serve(Notebook, ...)` 中，写入逻辑与第 10.2 节的内存文档完全一致：在 `self.tx()` 里修改 `notes` 与 `tags` 草稿，提交时两份文档会原子落入同一个 SQLite 事务。
+
+## 结构化表：声明索引、原子更新与游标分页
+
+当需要按路径前缀批量更新、原子递增计数器或按时间倒序分页时，使用 `defineTable()` 声明表结构，并用 `self.table()` 领取表句柄：
+
+```ts
+import {
+	add,
+	arr,
+	bool,
+	defineFacet,
+	defineTable,
+	eq,
+	int,
+	local,
+	method,
+	obj,
+	opt,
+	prefix,
+	query,
+	str,
+} from "@earendil-works/chord";
+
+export const EditsTable = defineTable("edits", {
+	version: 1,
+	columns: {
+		id: str(),
+		path: str(),
+		at: int(),
+		hits: int({ default: 0 }),
+		done: bool({ default: false }),
+		note: opt(str()),
+	},
+	key: ["id"],
+	indexes: { by_path: ["path", "at"] },
+});
+
+export const History = local("example.history", {
+	version: 1,
+	params: {},
+	members: {
+		record: method(obj({ id: str(), path: str(), at: int() })),
+		hit: method(str()),
+		finish: method(str()),
+		hits: method(str(), int()),
+		open: method(
+			obj({ after: opt(str()) }),
+			obj({ ids: arr(str()), next: opt(str()) }),
+		),
+		finished: method(obj({}), int()),
+	},
+});
+
+export function createHistoryFacet() {
+	return defineFacet((host) => {
+		host.serve(History, (_, self) => {
+			const edits = self.table(EditsTable);
+			const openQuery = query(EditsTable)
+				.where((e) => eq(e.done, false))
+				.orderBy((e) => e.at, "desc");
+
+			return {
+				record: async (row, ctx) => {
+					await self.tx(async (tx) => tx.put(edits, row), ctx);
+					return null;
+				},
+				hit: async (id, ctx) => {
+					await self.tx(
+						async (tx) =>
+							tx.update(edits, { id }, (e) => ({ hits: add(e.hits, 1) })),
+						ctx,
+					);
+					return null;
+				},
+				finish: async (pathPrefix, ctx) => {
+					await self.tx(
+						async (tx) =>
+							tx.updateWhere(edits, (e) => prefix(e.path, pathPrefix), {
+								done: true,
+							}),
+						ctx,
+					);
+					return null;
+				},
+				hits: async (id, ctx) => (await edits.get({ id }, ctx))?.hits ?? 0,
+				open: async ({ after }, ctx) => {
+					const page = await edits.page(
+						openQuery,
+						1,
+						ctx,
+						after === undefined ? {} : { after },
+					);
+					return {
+						ids: page.items.map((row) => row.id),
+						...(page.next === undefined ? {} : { next: page.next }),
+					};
+				},
+				finished: async (_, ctx) =>
+					edits.count(
+						query(EditsTable).where((e) => eq(e.done, true)),
+						ctx,
+					),
+			};
+		});
+	});
+}
+```
+
+> [!NOTE]
+>
+> **为什么 Chord 用类型化查询 DSL 而不是裸 SQL？** 上面的 `query(EditsTable).where(...).orderBy(...)` 背后有四层工程考量：
+> 1. **存储后端无关**：`openStore(backend)` 接收抽象后端，同一套查询可在 Node 的 `node:sqlite`、Cloudflare Durable Objects SQLite 或其他后端间无缝切换，上层代码无需改动。
+> 2. **插件隔离与安全改写**：多插件共用同一个 `Store` 时，运行时能自动加上表命名空间前缀、主键平局排序、游标条件（`after`）与参数化绑定，防止越权查表或 SQL 注入。
+> 3. **可静态分析的查询 AST**：因为查询是结构化 AST 而非黑盒字符串，运行时可以在事务提交时直接判断新写入的行是否命中某个已订阅查询，为响应式列表和增量更新打下基础。
+> 4. **端到端类型安全**：`e.done`、`e.at` 的列名和列类型直接从 `defineTable()` 推导，写错列名或类型不匹配在编译期即可拦截。
+
+## 关闭并重建宿主验证重启恢复
+
+将同一个 SQLite 文件路径先后交给两个独立的 `Store` 与 `Host`，即可直接验证重启恢复：
+
+```ts
+import { createHost, openStore, sqliteBackend } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
+
+async function openNotebookHost(dbPath: string) {
+	const store = await openStore(
+		sqliteBackend(await openNodeSqliteDatabase(dbPath)),
+		BACKGROUND_CONTEXT,
+	);
+	const host = createHost({
+		store,
+		onError: (error) => console.error(error),
+	});
+	await host.load(
+		[{ name: "@example/store-demo", facet: createStoreDemoFacet() }],
+		BACKGROUND_CONTEXT,
+	);
+	return { host, store };
+}
+
+// 首个宿主写入后关闭，第二个宿主挂接同一文件即可恢复完整状态。
+const first = await openNotebookHost("/tmp/demo.db");
+await first.host.close(BACKGROUND_CONTEXT);
+await first.store.close(BACKGROUND_CONTEXT);
+```
+
+点击下方按钮，分别观察持久化文档跨宿主重启恢复，以及结构化表的原子更新与游标分页：
+
+<ChordStoreDemo client:load />
+
+> [!NOTE]
+>
+> **这一节与后续 `pi-durable` 的关系**：第 14 章的 `pi-durable` 正是建立在 `@earendil-works/chord/sqlite/node`、`defineTable()` 与持久化文档之上——会话列表、回合记录与任务图索引存放在结构化表里供快速查询与游标翻页，而会话正文与运行态则作为持久化文档以增量 `Delta` + `checkpointWhen` 检查点落盘，从而做到进程崩溃后毫秒级精确恢复。
+
+> [!PRACTICE]
+>
+> 切到本课起始分支并安装依赖：
+>
+> ```sh
+> git switch -c solve/10.3 10.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 先运行 `pnpm dev` 观察 `Notebook` 重启恢复与 `Edits` 游标分页的示范输出，再打开 `examples/hello-chord/store/store.ts`，为预定义的 `AuditJournal` 合约补全两处 `TODO`（补齐后删除临时的 `biome-ignore` 注释）：
+>
+> 1. 在 `createAuditFacet()` 中调用 `host.serve(AuditJournal, ...)`：领取持久化文档 `AuditSummaryDoc` 与表 `AuditEntriesTable`；在 `append(row, ctx)` 的**同一笔 `self.tx()`** 中同时 `tx.put(entries, row)` 并递增 `summary.total`；实现 `markReviewed(category, ctx)`（`tx.updateWhere` 匹配 `eq(e.category, category)` 更新 `{ reviewed: true }`）、`pendingPage({ after, limit }, ctx)`（按 `seq` 降序分页查询未审行）与 `reviewedCount(_, ctx)`（统计已审行数）。
+> 2. 在 `runAuditRestartExercise(dbPath)` 中完成双阶段重启恢复：首个宿主写入 `a1`（`auth`, `seq: 1`）、`a2`（`billing`, `seq: 2`）、`a3`（`auth`, `seq: 3`）、`a4`（`billing`, `seq: 4`）并调用 `markReviewed("auth")` 后关闭宿主与存储；再用同一 `dbPath` 重建新宿主，读取 `summary.value.total`、以 `limit: 1` 连续翻两页拉取 `pendingPage` 并统计 `reviewedCount`。
+>
+> 然后打开 `examples/hello-chord/store/store.test.ts`，将两条 `it.skip` 改为 `it`，运行以下命令验证：
+>
+> ```sh
+> pnpm dev
+> pnpm test:run
+> pnpm check
+> ```
+>
+> 期望现象：`pnpm dev` 在 `练习流程（AuditJournal 重启恢复）` 下打印 `restoredTotal: 4`、`pending page 1: ["a4"]`、`pending page 2: ["a2"]`、`reviewedCount: 2`；全部测试与检查通过。
+
+<LessonSolution slug="10.3-chord-store" tag="10.3-solution" />

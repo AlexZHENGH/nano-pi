@@ -3,9 +3,10 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:documents",
+		"dev": "pnpm run dev:store",
 		"dev:objects": "node objects/cli.ts",
 		"dev:documents": "node documents/cli.ts",
+		"dev:store": "node store/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {
