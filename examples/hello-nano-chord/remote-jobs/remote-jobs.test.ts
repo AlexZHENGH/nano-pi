@@ -25,7 +25,7 @@ describe("nano-chord 跨进程链接、身份视图与作业", () => {
 		);
 	});
 
-	it.skip("对照验收：Notes 按 Principal 裁剪权限并跨 Link 同步，ShellJob 支持去重、单并发与中止", async () => {
+	it("对照验收：Notes 按 Principal 裁剪权限并跨 Link 同步，ShellJob 支持去重、单并发与中止", async () => {
 		const result = await runRemoteJobsDemo();
 
 		expect(result.ownerGranted).toContain("author");
@@ -41,7 +41,7 @@ describe("nano-chord 跨进程链接、身份视图与作业", () => {
 		expect(result.shellEntries[1]).toMatch(/^watch: aborted \(\d+ steps\)$/);
 	});
 
-	it.skip("对照验收：runRemoteBuildExercise 验证权限裁剪、幂等去重、跨链接同步与任务中止收尾", async () => {
+	it("对照验收：runRemoteBuildExercise 验证权限裁剪、幂等去重、跨链接同步与任务中止收尾", async () => {
 		const result = await runRemoteBuildExercise();
 
 		expect(result.guestCanTrigger).toBe(false);
