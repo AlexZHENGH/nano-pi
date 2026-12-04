@@ -1,0 +1,16 @@
+{
+	"name": "hello-pi-telemetry",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "pnpm run dev:spans",
+		"dev:spans": "node spans/cli.ts",
+		"test:run": "vitest run"
+	},
+	"dependencies": {
+		"@earendil-works/pi-telemetry": "1.8.0"
+	},
+	"devDependencies": {
+		"vitest": "5.1.0"
+	}
+}
