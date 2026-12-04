@@ -288,11 +288,47 @@ export type BatchWorkItem = {
  * 4. 在 `"batch.run"` 结束前设置 `{ succeeded: items.length }`，返回累计 `totalBytes`。
  */
 export async function runToolBatchMetricsExercise(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	items: readonly BatchWorkItem[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	telemetry: TelemetryContext = NOOP_TELEMETRY_CONTEXT,
 ): Promise<{ readonly processed: number; readonly totalBytes: number }> {
-	// TODO: 使用 createTypedSpanStarter 与 createTypedMetrics 完成批处理埋点并返回汇总。
-	throw new Error("尚未实现 runToolBatchMetricsExercise()");
+	const startSpan = createTypedSpanStarter(telemetry, [BatchTelemetrySchema]);
+	const metrics = createTypedMetrics(
+		telemetry.metrics ?? NOOP_TELEMETRY_METRICS,
+		[BatchTelemetrySchema],
+	);
+
+	const itemsCounter = metrics.counter("batch.items");
+	const activeCounter = metrics.upDownCounter("batch.active");
+	const latencyHistogram = metrics.histogram("batch.latency_ms");
+
+	return startSpan(
+		"batch.run",
+		{ batch_size: items.length },
+		async (batchSpan, startChildSpan) => {
+			activeCounter.add(1);
+			try {
+				let totalBytes = 0;
+				for (const item of items) {
+					await startChildSpan(
+						"batch.item",
+						{ item_id: item.id },
+						async (itemSpan) => {
+							totalBytes += item.bytes;
+							itemSpan.setAttributes({ bytes: item.bytes });
+							itemsCounter.add(1, { outcome: "ok" });
+							latencyHistogram.record(
+								item.latencyMs,
+								{ kind: item.kind },
+								itemSpan,
+							);
+						},
+					);
+				}
+				batchSpan.setAttributes({ succeeded: items.length });
+				return { processed: items.length, totalBytes };
+			} finally {
+				activeCounter.add(-1);
+			}
+		},
+	);
 }

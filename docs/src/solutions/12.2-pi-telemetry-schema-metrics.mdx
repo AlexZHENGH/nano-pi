@@ -1,0 +1,12 @@
+## 解答思路
+
+1. **绑定类型化入口**：
+   - 调用 `createTypedSpanStarter(telemetry, [BatchTelemetrySchema])` 与 `createTypedMetrics(telemetry.metrics ?? NOOP_TELEMETRY_METRICS, [BatchTelemetrySchema])`，并取出 `batch.items`、`batch.active`、`batch.latency_ms` 三个指标工具。
+2. **对称维护 `upDownCounter`**：
+   - 在 `"batch.run"` 回调进入时调用 `activeCounter.add(1)`，并用 `try/finally` 确保退出时对称执行 `activeCounter.add(-1)`，避免异常路径造成活跃计数泄漏。
+3. **逐项记录子 Span 与绑定上下文的 `histogram`**：
+   - 遍历 `items` 调用 `startChildSpan("batch.item", { item_id: item.id }, ...)`，设置 `{ bytes: item.bytes }`、累加 `itemsCounter.add(1, { outcome: "ok" })`，并在 `latencyHistogram.record(item.latencyMs, { kind: item.kind }, itemSpan)` 中传入当前 `itemSpan`，把延迟测量关联到对应条目 Span。
+
+## 关键实现
+
+在 `examples/hello-pi-telemetry/schema-metrics/schema-metrics.ts` 中补全 `runToolBatchMetricsExercise()`（通过上方“解答代码”按钮可查看 `12.2-learn..12.2-solution` 的完整逐行差异）。
