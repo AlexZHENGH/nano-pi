@@ -21,7 +21,7 @@ describe("pi-telemetry 类型化 Schema 与指标", () => {
 		expect(result.histogramHasContext).toBe(true);
 	});
 
-	it.skip("练习验收：runToolBatchMetricsExercise 正确记录批处理 Span、3 类指标与 NOOP 兼容", async () => {
+	it("练习验收：runToolBatchMetricsExercise 正确记录批处理 Span、3 类指标与 NOOP 兼容", async () => {
 		const items: BatchWorkItem[] = [
 			{ id: "i1", kind: "file", latencyMs: 12, bytes: 128 },
 			{ id: "i2", kind: "shell", latencyMs: 45, bytes: 256 },
