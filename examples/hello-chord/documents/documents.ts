@@ -277,18 +277,40 @@ export type BookmarkExerciseResult = {
  * 创建注册 `BookmarkStore` 的练习切面。
  */
 export function createBookmarkFacet() {
-	return defineFacet(
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-		(host) => {
-			// 注册 BookmarkStore 工厂：
-			// 1. 通过 `self.document(BookmarksDoc)` 与 `self.document(DetailsDoc)` 获取文档句柄；
-			// 2. 用 `self.derive()` 派生去重后的 `tags` 列表（`Array.from(new Set(...))`）与 `count`；
-			// 3. 实现 `save({ title, tag, url }, ctx)`：在 `self.tx()` 中先写入 `bookmarks`，
-			//    若 `!url.startsWith("https://")` 则抛出错误触发回滚，否则同时写入 `details` 按键文档并返回 `id`；
-			// 4. 实现 `urlOf({ id }, ctx)`：读取按键文档，不存在时返回 `"(未找到)"`。
-			// TODO: 调用 `host.serve(BookmarkStore, ...)` 完成切面实现。
-		},
-	);
+	return defineFacet((host) => {
+		// 注册 BookmarkStore 工厂：
+		// 1. 通过 `self.document(BookmarksDoc)` 与 `self.document(DetailsDoc)` 获取文档句柄；
+		// 2. 用 `self.derive()` 派生去重后的 `tags` 列表（`Array.from(new Set(...))`）与 `count`；
+		// 3. 实现 `save({ title, tag, url }, ctx)`：在 `self.tx()` 中先写入 `bookmarks`，
+		//    若 `!url.startsWith("https://")` 则抛出错误触发回滚，否则同时写入 `details` 按键文档并返回 `id`；
+		// 4. 实现 `urlOf({ id }, ctx)`：读取按键文档，不存在时返回 `"(未找到)"`。
+		host.serve(BookmarkStore, (_, self) => {
+			const bookmarks = self.document(BookmarksDoc);
+			const details = self.document(DetailsDoc);
+
+			return {
+				bookmarks,
+				tags: self.derive([bookmarks], ([b]) =>
+					Array.from(new Set(b.items.map((item) => item.tag))),
+				),
+				count: self.derive([bookmarks], ([b]) => b.items.length),
+				save: async ({ title, tag, url }, ctx) => {
+					return self.tx(async (tx) => {
+						const draft = await tx.draft(bookmarks);
+						const id = draft.next++;
+						draft.items.push({ id, title, tag });
+						if (!url.startsWith("https://")) {
+							throw new Error("书签链接必须使用 https:// 协议");
+						}
+						(await tx.draft(details, String(id))).url = url;
+						return id;
+					}, ctx);
+				},
+				urlOf: async ({ id }, ctx) =>
+					(await details.get(String(id), ctx))?.url ?? "(未找到)",
+			};
+		});
+	});
 }
 
 /**
@@ -318,14 +340,57 @@ export async function runBookmarkExercise(
 		//    再尝试保存一条非 https 书签 `{ title: "无效链接", tag: "bad", url: "http://bad.test" }` 验证回滚；
 		// 3. 等待监听帧派发完成后取消监听并等待 `watch.closed`，读取 `tags`、`count`、`firstUrl`，
 		//    释放引用并返回完整结果。
-		// TODO: 补全 BookmarkStore 的监听、事务写入、回滚验证与差分重放流程。
+		const store = await host.get(BookmarkStore, {}, context);
+		const { context: watchCtx, cancel } = withCancel(context);
+		const watch = await store.bookmarks.watch(watchCtx);
+		let replayed = watch.value;
+		const opsBatches: Op[][] = [];
+		watch.start(async (call) => {
+			if (call.kind === "value") {
+				opsBatches.push([...call.ops]);
+				replayed = applyImmutable(replayed, call.ops);
+			}
+		});
+
+		const firstId = await store.save(
+			{ title: "Chord 文档", tag: "chord", url: "https://example.com/chord" },
+			context,
+		);
+		await store.save(
+			{
+				title: "SQLite 指南",
+				tag: "sqlite",
+				url: "https://example.com/sqlite",
+			},
+			context,
+		);
+
+		let rolledBack = false;
+		try {
+			await store.save(
+				{ title: "无效链接", tag: "bad", url: "http://bad.test" },
+				context,
+			);
+		} catch {
+			rolledBack = store.count.value === 2;
+		}
+
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		cancel();
+		await watch.closed;
+
+		const tags = [...store.tags.value];
+		const count = store.count.value;
+		const firstUrl = await store.urlOf({ id: firstId }, context);
+		store.release();
+
 		return {
-			tags: [],
-			count: 0,
-			firstUrl: "",
-			rolledBack: false,
-			opsBatches: [],
-			replayed: { items: [], next: 1 },
+			tags,
+			count,
+			firstUrl,
+			rolledBack,
+			opsBatches,
+			replayed,
 		};
 	} finally {
 		await host.close(context);
