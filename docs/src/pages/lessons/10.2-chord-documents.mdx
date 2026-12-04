@@ -1,0 +1,205 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "10.2 事务文档、派生与差分监听"
+description: "通过 TodoBoard 掌握 defineDocument() 单例与按键文档、self.tx() 原子事务与回滚、self.derive() 与 mapShared() 增量派生、watch() 监听折叠，以及 @earendil-works/chord/delta 不可变 JSON 差分追踪。"
+---
+
+import ChordDocumentsDemo from "../../components/ChordDocumentsDemo.tsx";
+import LessonSolution from "../../components/LessonSolution.astro";
+
+上一节中，`Clock` 和 `Greeter` 的状态成员都是通过 `constant()` 包装的只读常量。但真实应用的状态会不断变化，而且往往需要跨多个数据结构原子修改、按需派生展示视图，并把变更精确推送给所有观察者。
+
+`@earendil-works/chord` 把“可变状态”统一收拢为 **事务文档**（Document），在此之上自然生长出增量 **派生**（Derive）、背压安全的 **监听**（Watch）以及跨边界可重放的 **JSON 差分**（Delta）。本节先通过完整的 `TodoBoard` 示范走通这组原语，再在练习中动手实现 `BookmarkStore`。
+
+## 核心概念
+
+- **文档（Document）**：受管对象拥有的命名 JSON 状态，带 Schema 与版本号。分为**单例文档**（每个对象一份，未写入前自动返回 `initial()`）和**按键文档**（`keyed: true`，按字符串键存多份，未写入的键读取为 `undefined`）。
+- **事务（Transaction）**：通过 `self.tx()` 开启的原子写入边界。在回调中通过 `tx.draft(doc)` 直接修改草稿，回调正常返回时所有变更一起提交；一旦中途抛错，本次事务中对所有文档的修改全部回滚，且事务结束后草稿立即失效。
+- **派生（Derive）**：通过 `self.derive(sources, compute)` 定义的纯计算视图。它采用**惰性求值**——没人读取或监听时不会重算；配合 `mapShared()` 可以按数组元素的对象引用缓存投影结果，追加新元素时旧元素不会重复计算。
+- **监听（Watch）**：通过 `ref.member.watch(ctx)` 订阅状态变更。获取时先拿到当前快照 `watch.value`，调用 `watch.start()` 后按顺序异步接收后续提交帧；当异步监听器处理较慢时，忙碌期间发生的多次提交会自动**折叠**为下一次回调，避免积压。
+- **差分操作（Delta Op）**：Chord 用紧凑的元组数组 `Op[]` 描述两次 JSON 状态之间的最小变化，例如 `["s", path, val]` 表示设置字段、`["a", path, str]` 表示追加字符串、`["p", path, idx, del, ins]` 表示数组 splice、`["r", val]` 表示整体替换（完整操作集见官方 [Delta Operations 文档](https://github.com/earendil-works/pi/blob/main/packages/chord/src/delta/README.md#operations)）。每次 `watch` 帧都携带 `call.ops`，外部也能用 `@earendil-works/chord/delta` 的 `applyImmutable()` 将其无副作用地重放到副本上。
+
+```mermaid
+flowchart TD
+    Tx["self.tx()"] --> Doc["Document"]
+    Doc --> Delta["Delta Op"]
+    Doc --> Derive["Derive"]
+    Delta --> Watch["Watch"]
+    Derive --> Watch
+    Watch --> Replica["applyImmutable()"]
+```
+
+## 声明单例与按键文档，并在事务中原子写入
+
+下面以 `TodoBoard` 为例，同时声明一份单例待办列表 `TodosDoc` 和一份按键备注 `NotesDoc`：
+
+```ts
+import {
+	arr,
+	defineDocument,
+	int,
+	local,
+	method,
+	obj,
+	opt,
+	str,
+} from "@earendil-works/chord";
+
+export const TodosDoc = defineDocument("todos", {
+	schema: obj({
+		items: arr(obj({ id: int(), text: str() })),
+		next: int(),
+	}),
+	version: 1,
+	initial: () => ({ items: [], next: 1 }),
+});
+
+export const NotesDoc = defineDocument("notes", {
+	schema: obj({ body: str() }),
+	version: 1,
+	initial: () => ({ body: "" }),
+	keyed: true,
+});
+
+export const TodoBoard = local("example.todo-board", {
+	version: 1,
+	params: {},
+	members: {
+		todos: obj({
+			items: arr(obj({ id: int(), text: str() })),
+			next: int(),
+		}),
+		titles: arr(str()),
+		count: int(),
+		add: method(obj({ text: str(), note: opt(str()) }), int()),
+		note: method(obj({ id: int() }), str()),
+	},
+});
+```
+
+在 `host.serve()` 的工厂函数中，通过第二个参数 `self` 领取文档句柄，并用 `self.tx()` 保证两份文档要么一起成功、要么一起回滚；同时用 `self.derive()` 和 `mapShared()` 派生标题列表与总数：
+
+```ts
+import { defineFacet, mapShared } from "@earendil-works/chord";
+
+export function createTodoBoardFacet(computedTitles: string[]) {
+	return defineFacet((host) => {
+		host.serve(TodoBoard, (_, self) => {
+			const todos = self.document(TodosDoc);
+			const notes = self.document(NotesDoc);
+
+			// mapShared 按条目对象引用缓存投影：追加新条目时旧条目不会重算。
+			const projectTitle = mapShared((item: { id: number; text: string }) => {
+				computedTitles.push(item.text);
+				return `#${item.id} ${item.text.slice(0, 12)}`;
+			});
+
+			return {
+				todos,
+				titles: self.derive([todos], ([t]) => projectTitle(t.items)),
+				count: self.derive([todos], ([t]) => t.items.length),
+				add: async ({ text, note }, ctx) => {
+					return self.tx(async (tx) => {
+						const draft = await tx.draft(todos);
+						const id = draft.next++;
+						draft.items.push({ id, text });
+						if (text.trim().length === 0) {
+							throw new Error("待办标题不能为空");
+						}
+						if (note !== undefined) {
+							(await tx.draft(notes, String(id))).body = note;
+						}
+						return id;
+					}, ctx);
+				},
+				note: async ({ id }, ctx) =>
+					(await notes.get(String(id), ctx))?.body ?? "(无备注)",
+			};
+		});
+	});
+}
+```
+
+注意两点细节：
+
+- **单例句柄直接就是可观察成员**：上面直接把 `todos` 挂到了返回对象的 `todos` 成员上，无需再包一层 `constant()`。
+- **事务抛错即回滚**：当 `text.trim().length === 0` 抛出异常时，前面已经改过的 `draft.next++` 和 `draft.items.push(...)` 都会被完整撤销，不会残留脏数据，也不会触发任何 `watch` 通知。
+
+## 监听变更帧、慢监听折叠与独立 Delta 追踪
+
+在调用侧，配合 `withCancel(context)` 可以按需开启与关闭 `watch()`；而 `@earendil-works/chord/delta` 也允许在对象外部独立追踪 JSON 差分并重放不可变副本：
+
+```ts
+import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
+import { applyImmutable, type Op, track } from "@earendil-works/chord/delta";
+
+const watchOps: Op[][] = [];
+const { context: watchCtx, cancel: cancelWatch } =
+	withCancel(BACKGROUND_CONTEXT);
+const watch = await board.todos.watch(watchCtx);
+watch.start(async (call) => {
+	if (call.kind === "value") watchOps.push([...call.ops]);
+});
+
+// 慢监听器：处理一帧期间发生的多次提交会自动折叠为下一次回调。
+const { context: slowCtx, cancel: cancelSlow } = withCancel(BACKGROUND_CONTEXT);
+const slow = await board.todos.watch(slowCtx);
+let slowFrameCount = 0;
+slow.start(async (call) => {
+	if (call.kind !== "value") return;
+	slowFrameCount++;
+	await new Promise((resolve) => setTimeout(resolve, 25));
+});
+
+// 结束时取消上下文并等待 watch.closed，确保监听资源释放干净。
+cancelWatch();
+cancelSlow();
+await watch.closed;
+await slow.closed;
+
+// 独立使用 delta 追踪变更并重放不可变副本。
+const tracker = track({ output: "", count: 0 });
+const change = tracker.beginChange();
+change.state.output += "ready\n";
+change.state.count += 1;
+const prepared = change.prepare();
+tracker.adopt(prepared);
+const replica = applyImmutable(prepared.base, prepared.ops);
+console.log(slowFrameCount, watchOps.length, replica);
+```
+
+点击下方按钮，分别观察事务回滚与 `mapShared` 增量计算，以及 `watch` 差分帧、慢监听折叠与 `applyImmutable` 重放：
+
+<ChordDocumentsDemo client:load />
+
+> [!NOTE]
+>
+> **派生异常自愈与 `pi-durable` 的联系**：
+> - 如果某个 `derive` 在某次状态变化中抛出异常，Chord 会向监听者派发一次 `call.kind === "failed"` 的帧，但**不会关闭该监听**；当上游状态再次变化使派生恢复正常时，下一帧会自动以整体替换（`["r", value]`）自愈。
+> - 在第 14 章的 `pi-durable` 中，模型流式输出的每个 token、每一步工具结果都通过类似的事务差分（`Op[]`）记录与推送：落盘时只写最小增量，前端或观察者则通过 `Watch` + `applyImmutable()` 实时维护本地只读视图。
+
+> [!PRACTICE]
+>
+> 切到本课起始分支并安装依赖：
+>
+> ```sh
+> git switch -c solve/10.2 10.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 先运行 `pnpm dev` 观察 `TodoBoard` 示范流程的输出（包括真实 `Op` 差分帧与慢监听器折叠结果），再打开 `examples/hello-chord/documents/documents.ts`，为预定义的 `BookmarkStore` 合约补全两处 `TODO`（补齐后删除临时的 `biome-ignore` 注释）：
+>
+> 1. 在 `createBookmarkFacet()` 中调用 `host.serve(BookmarkStore, ...)`：领取 `BookmarksDoc` 与 `DetailsDoc` 句柄，用 `self.derive()` 派生去重后的 `tags`（按首次出现顺序）与 `count`；在 `save({ title, tag, url }, ctx)` 中使用 `self.tx()` 先写入 `bookmarks`，若 `!url.startsWith("https://")` 则抛出错误触发回滚，否则同时写入按键文档 `details` 并返回 `id`；实现 `urlOf({ id }, ctx)`（不存在时返回 `"(未找到)"`）。
+> 2. 在 `runBookmarkExercise()` 中获取 `BookmarkStore` 活引用并用 `withCancel(context)` 开启 `bookmarks.watch()`，在监听器中收集 `call.ops` 并用 `applyImmutable()` 持续重放副本 `replayed`；依次保存两条合法书签与一条非 `https://` 书签验证回滚，等待帧派发后取消监听、等待 `watch.closed` 并返回结果。
+>
+> 然后打开 `examples/hello-chord/documents/documents.test.ts`，将两条 `it.skip` 改为 `it`，运行以下命令验证：
+>
+> ```sh
+> pnpm dev
+> pnpm test:run
+> pnpm check
+> ```
+>
+> 期望现象：`pnpm dev` 在 `练习流程（BookmarkStore）` 下打印 `tags: ["chord","sqlite"]`、`count: 2`、`firstUrl: https://example.com/chord`、`rolledBack: true` 与 `replayed.items 数量: 2`；全部测试与检查通过。
+
+<LessonSolution slug="10.2-chord-documents" tag="10.2-solution" />
