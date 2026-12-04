@@ -1,0 +1,29 @@
+## 解答思路
+
+1. **`acquireInstance()` 管理实例表与引用计数**：先校验合约已注册及 `params` 合法，再用规范化键 `buildInstanceKey()` 查找 `instances`；命中未结束实例直接 `refCount++`，未命中则执行工厂并为每个带 `args` Schema 的方法预编译校验器。
+2. **`createLiveReference()` 隔离每份引用状态**：每份活引用各自持有局部 `released` 标志，保证重复 `release()` 幂等；读取状态 `.value` 或调用方法前都先执行 `assertAlive()`（释放或实例已结束即抛 `ChordError("released")`），方法执行前再按预编译校验器检查参数（不合法即抛 `ChordError("invalid")`）。
+3. **`load()` 与 `close()` 收尾宿主生命周期**：`load()` 收集所有切面的工厂并主动激活空参数单例（宿主持有基准计数 1），`close()` 标记宿主关闭并结束清空所有存活实例。
+
+## 关键实现
+
+在 `packages/nano-chord/src/host.ts` 中完成核心调度逻辑：
+
+```ts
+export function createHostCore() {
+	const instances = new Map<string, { refCount: number; ended: boolean }>();
+
+	function releaseInstance(key: string): void {
+		const instance = instances.get(key);
+		if (!instance || instance.ended) return;
+		instance.refCount -= 1;
+		if (instance.refCount <= 0) {
+			instance.ended = true;
+			instances.delete(key);
+		}
+	}
+
+	return { instances, releaseInstance };
+}
+```
+
+完整实现见 `packages/nano-chord/src/host.ts`（通过上方“解答代码”按钮可直接查看 `11.1-learn..11.1-solution` 的逐行差异）。
