@@ -106,8 +106,74 @@ export function createTripChecklistTask(): Task<
 	TripChecklistResult,
 	object
 > {
-	// TODO: 使用 defineTask() 实现包含 dispatch -> waiting -> summarize 阶段的父任务
-	throw new Error("请完成 createTripChecklistTask() 中的 TODO");
+	return defineTask<
+		TripChecklistInput,
+		TripChecklistCheckpoint,
+		TripChecklistResult
+	>({
+		name: "app.trip-checklist",
+		version: 1,
+		initial: () => ({ phase: "dispatch" }),
+		phases: {
+			dispatch: async (task, runtime, ctx) => {
+				await runtime.commit(async (tx) => {
+					const childIds: TaskId<CheckItemResult>[] = [];
+					for (const item of task.input.items) {
+						childIds.push(
+							await tx.createTask(
+								CheckItemTask,
+								{ item },
+								{ ownership: { kind: "task", taskId: task.id } },
+							),
+						);
+					}
+					return {
+						status: "waiting",
+						checkpoint: { phase: "summarize", childIds },
+						on: childIds,
+						policy: "allSettled",
+					};
+				}, ctx);
+			},
+			summarize: async (task, runtime, ctx) => {
+				const outcomes = await runtime.outcomes(
+					task.state.checkpoint.childIds,
+					ctx,
+				);
+				const notes: string[] = [];
+				let readyCount = 0;
+				for (const outcome of outcomes) {
+					if (outcome.status === "completed") {
+						readyCount += 1;
+						notes.push(`${outcome.result.item}：${outcome.result.note}`);
+					}
+				}
+				await runtime.commit(
+					() => ({
+						status: "terminal",
+						outcome: {
+							status: "completed",
+							result: {
+								total: task.input.items.length,
+								readyCount,
+								notes,
+							},
+						},
+					}),
+					ctx,
+				);
+			},
+		},
+		abort: async (_task, runtime, ctx) => {
+			await runtime.commit(
+				() => ({
+					status: "terminal",
+					outcome: { status: "aborted", reason: "checklist_aborted" },
+				}),
+				ctx,
+			);
+		},
+	});
 }
 
 /** 基准辅助：单独运行一个 `CheckItemTask` 并验证 `InMemoryTelemetryContext` 收到 `pi.durable.phase` Span。 */

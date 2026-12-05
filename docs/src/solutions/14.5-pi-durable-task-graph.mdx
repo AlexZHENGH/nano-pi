@@ -1,0 +1,44 @@
+本节解答在 `examples/hello-pi-durable/task-graph/task-graph.ts` 中完成了 `createTripChecklistTask()`，并在 `examples/hello-pi-durable/task-graph/task-graph.test.ts` 中启用了对应的验收测试。
+
+## 关键实现
+
+1. **`dispatch` 阶段同事务派生子任务并挂起**：在 `runtime.commit()` 中创建归属当前父任务（`ownership: { kind: "task", taskId: task.id }`）的子任务列表，直接返回 `{ status: "waiting", checkpoint: { phase: "summarize", childIds }, on: childIds, policy: "allSettled" }`，彻底释放内存调用栈。
+2. **`summarize` 阶段读取子任务结果并汇总**：所有子任务终结后，调度器唤醒父任务进入 `summarize`，通过 `runtime.outcomes(childIds, ctx)` 按创建顺序读出每个子任务的终态结果并提交父任务 `completed` 终态。
+
+```ts
+const phases = {
+	summarize: async (task, runtime, ctx) => {
+		const outcomes = await runtime.outcomes(
+			task.state.checkpoint.childIds,
+			ctx,
+		);
+		const notes: string[] = [];
+		let readyCount = 0;
+		for (const outcome of outcomes) {
+			if (outcome.status === "completed") {
+				readyCount += 1;
+				notes.push(`${outcome.result.item}：${outcome.result.note}`);
+			}
+		}
+		await runtime.commit(
+			() => ({
+				status: "terminal",
+				outcome: {
+					status: "completed",
+					result: { total: task.input.items.length, readyCount, notes },
+				},
+			}),
+			ctx,
+		);
+	},
+};
+console.log(Object.keys(phases));
+```
+
+## 验证命令
+
+```bash
+pnpm dev
+pnpm test:run -- examples/hello-pi-durable/task-graph/task-graph.test.ts
+pnpm check
+```
