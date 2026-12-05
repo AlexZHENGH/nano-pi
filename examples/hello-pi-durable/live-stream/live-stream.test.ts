@@ -51,7 +51,7 @@ describe("pi-durable 实时流式输出、延迟落盘与转录本视图", () =>
 		expect(result.finalAnswer).toContain("夏夜的海风");
 	});
 
-	it.skip("小窗口 watch 结合 ConversationTranscript 可完成历史翻页、断线重连与缺口补齐", async () => {
+	it("小窗口 watch 结合 ConversationTranscript 可完成历史翻页、断线重连与缺口补齐", async () => {
 		const result = await runTranscriptResumeExercise();
 
 		expect(result.sawEarlierMarker).toBe(true);
