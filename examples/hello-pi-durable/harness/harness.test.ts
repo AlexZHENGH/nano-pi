@@ -20,7 +20,7 @@ describe("pi-durable Harness 基础与 Fork 分叉", () => {
 		);
 	});
 
-	it.skip("在首轮回答处 fork() 分叉后，根对话与分支共享前缀且后续互不干扰", async () => {
+	it("在首轮回答处 fork() 分叉后，根对话与分支共享前缀且后续互不干扰", async () => {
 		const result = await runConversationForkExercise();
 
 		expect(result.distinctIds).toBe(true);

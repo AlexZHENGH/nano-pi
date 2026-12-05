@@ -136,15 +136,117 @@ export type ConversationForkResult = {
  * 分别在根对话与分叉上推进不同的第 2 轮输入，验证“共享前缀、后续隔离”。
  */
 export async function runConversationForkExercise(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: HarnessBasicsOptions = {},
 ): Promise<ConversationForkResult> {
-	// 1. 用 createDurableModels({ live: options.live, responses: [...] }) 准备 3 条脚本化回复：
-	//    第 1 条为共享首轮回复，第 2 条给根对话续聊，第 3 条给分叉分支探索替代方案
-	// 2. 打开 MemoryStorage + Harness，获取 root 对话并提交第 1 轮输入，等待 settled.status === "done"
-	// 3. 以 settled.answer 为分叉点调用 root.fork(settled.answer, { ownership: { kind: "ownerless" } }, ctx) 创建 branch
-	// 4. 先向 root 提交第 2 轮输入并 wait()，再向 branch 提交另一条第 2 轮输入并 wait()
-	// 5. 分别读取 3 条 AssistantEntry 的文本，并调用 root.entries / branch.entries 统计各自条目数后返回
-	// TODO: 实现基于 root.fork() 的对话分叉与隔离验收流程
-	throw new Error("请完成 runConversationForkExercise() 中的 TODO");
+	const ctx = BACKGROUND_CONTEXT;
+
+	// 1. 准备 3 条脚本化回复：第 1 条为共享首轮，第 2 条给根对话，第 3 条给分叉分支
+	const { models, modelRef } = createDurableModels({
+		live: options.live,
+		responses: [
+			fauxAssistantMessage(
+				"出发前最重要的是查好潮汐与天气，并带上防晒和防风外套。",
+			),
+			fauxAssistantMessage(
+				"雨天可以改去海边美术馆看展，顺便在临海咖啡馆听雨休息。",
+			),
+			fauxAssistantMessage(
+				"晴朗无风时最值得傍晚沿着海岸线骑行，顺便看一场海上日落。",
+			),
+		],
+	});
+
+	// 2. 打开 Harness，获取 root 对话并完成第 1 轮共享提交
+	const storage = new MemoryStorage();
+	const registry = createRegistry();
+	const harness = await Harness.open(storage, { models, registry }, ctx);
+
+	try {
+		const root = await harness.root(ctx, { agent: { model: modelRef } });
+
+		const firstSub = await root.submit(
+			{
+				type: "input",
+				content: "周末去海边短途旅行，用一句话说出发前最重要的一项准备。",
+			},
+			ctx,
+		);
+		const firstSettled = await firstSub.wait(ctx);
+		if (firstSettled.status !== "done" || firstSettled.type !== "input") {
+			throw new Error(`首轮提交未正常回答，状态：${firstSettled.status}`);
+		}
+
+		// 3. 以首轮回答条目为分叉点创建独立分支，继承前缀历史与 pi.agent 配置
+		const branch = await root.fork(
+			firstSettled.answer,
+			{ ownership: { kind: "ownerless" } },
+			ctx,
+		);
+
+		// 4. 分别向 root 与 branch 提交不同的第 2 轮输入并等待各自结算
+		const rootSecondSub = await root.submit(
+			{
+				type: "input",
+				content: "如果当天预报有雨，用一句话给一个室内备选安排。",
+			},
+			ctx,
+		);
+		const rootSecondSettled = await rootSecondSub.wait(ctx);
+		if (
+			rootSecondSettled.status !== "done" ||
+			rootSecondSettled.type !== "input"
+		) {
+			throw new Error(
+				`根对话第 2 轮未正常回答，状态：${rootSecondSettled.status}`,
+			);
+		}
+
+		const branchSecondSub = await branch.submit(
+			{
+				type: "input",
+				content: "如果当天晴朗无风，用一句话给一个最值得安排的户外活动。",
+			},
+			ctx,
+		);
+		const branchSecondSettled = await branchSecondSub.wait(ctx);
+		if (
+			branchSecondSettled.status !== "done" ||
+			branchSecondSettled.type !== "input"
+		) {
+			throw new Error(
+				`分叉对话第 2 轮未正常回答，状态：${branchSecondSettled.status}`,
+			);
+		}
+
+		// 5. 读取 3 条 AssistantEntry 文本并查询两条对话各自的完整历史条目数
+		const [sharedEntry, rootSecondEntry, branchSecondEntry] = await Promise.all(
+			[
+				root.commit((tx) => tx.entry(AssistantEntry, firstSettled.answer), ctx),
+				root.commit(
+					(tx) => tx.entry(AssistantEntry, rootSecondSettled.answer),
+					ctx,
+				),
+				branch.commit(
+					(tx) => tx.entry(AssistantEntry, branchSecondSettled.answer),
+					ctx,
+				),
+			],
+		);
+
+		const [rootPage, branchPage] = await Promise.all([
+			root.entries({ order: "ascending" }, 50, undefined, ctx),
+			branch.entries({ order: "ascending" }, 50, undefined, ctx),
+		]);
+
+		return {
+			sharedFirstAnswer: extractAssistantText(sharedEntry),
+			rootSecondAnswer: extractAssistantText(rootSecondEntry),
+			branchSecondAnswer: extractAssistantText(branchSecondEntry),
+			rootEntryCount: rootPage.items.length,
+			branchEntryCount: branchPage.items.length,
+			distinctIds: root.id !== branch.id,
+		};
+	} finally {
+		await harness.close(ctx);
+	}
 }

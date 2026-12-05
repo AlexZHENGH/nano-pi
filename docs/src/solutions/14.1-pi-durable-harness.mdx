@@ -1,0 +1,26 @@
+本节解答在 `examples/hello-pi-durable/harness/harness.ts` 中完成了 `runConversationForkExercise()`，并在 `examples/hello-pi-durable/harness/harness.test.ts` 中启用了对应的验收测试。
+
+## 关键实现
+
+1. **首轮提交拿到分叉点**：等待首轮提交结算后，`firstSettled.answer` 就是首轮助手回复的 `EntryId`。以此作为 `at` 传入 `root.fork()`，新分支就会从这条回答（含）之前的完整历史自然分叉：
+
+```ts
+const branch = await root.fork(
+	firstSettled.answer,
+	{ ownership: { kind: "ownerless" } },
+	ctx,
+);
+await branch.submit(
+	{ type: "input", content: "给出激进的流式同步方案。" },
+	ctx,
+);
+```
+
+2. **双分支独立推进与读取**：依次在 `root` 和 `branch` 上提交各自的第 2 轮输入并等待 `settled.status === "done"`。随后分别在各自对话的 `commit()` 事务里用 `tx.entry(AssistantEntry, settled.answer)` 读出助手条目，并用 `entries({ order: "ascending" }, 50, undefined, ctx)` 核对两条对话的完整历史长度（均为 4 条：共享前缀 2 条 + 各自分支新增 2 条）。
+
+## 验证命令
+
+```bash
+pnpm test:run -- examples/hello-pi-durable/harness/harness.test.ts
+pnpm check
+```
