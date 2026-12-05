@@ -15,10 +15,12 @@ import {
 	type EntryRecord,
 	type Extension,
 	Harness,
+	hook,
 	type LiveState,
 	MemoryStorage,
 	section,
 	ToolResultEntry,
+	ToolTask,
 } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import {
@@ -104,9 +106,21 @@ export const todoExtension = defineExtension({
  * 对其他工具返回 `undefined` 放行。
  */
 export function createClearGuardExtension(): Extension {
-	// 提示：引入 hook 与 ToolTask，调用 defineExtension({ name: "todo-guard", hooks: [hook(ToolTask, { beforeTool: ... })] })
-	// TODO: 实现拦截 clear_todos 的 beforeTool 安全守卫扩展
-	throw new Error("请完成 createClearGuardExtension() 中的 TODO");
+	return defineExtension({
+		name: "todo-guard",
+		hooks: [
+			hook(ToolTask, {
+				beforeTool: (call) => {
+					if (call.name === "clear_todos") {
+						return {
+							block: "清空旅行准备清单属于高危操作，已被守卫拦截。",
+						};
+					}
+					return undefined;
+				},
+			}),
+		],
+	});
 }
 
 /** 14.3 主流程默认提示词。 */

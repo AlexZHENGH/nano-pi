@@ -1,0 +1,34 @@
+本节解答在 `examples/hello-pi-durable/extensions/extensions.ts` 中完成了 `createClearGuardExtension()`，并在 `examples/hello-pi-durable/extensions/extensions.test.ts` 中启用了对应的验收测试。
+
+## 关键实现
+
+使用 `defineExtension()` 声明名为 `"todo-guard"` 的扩展，并通过 `hook(ToolTask, { beforeTool })` 在工具执行前检查 `call.name`：
+
+```ts
+export function createClearGuardExtension(): Extension {
+	return defineExtension({
+		name: "todo-guard",
+		hooks: [
+			hook(ToolTask, {
+				beforeTool: (call) => {
+					if (call.name === "clear_todos") {
+						return {
+							block: "清空旅行准备清单属于高危操作，已被守卫拦截。",
+						};
+					}
+					return undefined;
+				},
+			}),
+		],
+	});
+}
+```
+
+当模型尝试调用 `clear_todos` 时，Harness 会在执行 `execute()` 之前终止该 `ToolTask`，将拦截原因写入带 `blocked` 诊断码的错误 `pi.tool-result` 条目，同时确保 `TodoDoc` 中的已持久化清单不受影响。
+
+## 验证命令
+
+```bash
+pnpm test:run -- examples/hello-pi-durable/extensions/extensions.test.ts
+pnpm check
+```
