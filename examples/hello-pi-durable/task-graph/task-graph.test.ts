@@ -14,7 +14,7 @@ describe("pi-durable 持久化任务图与内置遥测", () => {
 		expect(spanNames).toContain("pi.durable.phase");
 	});
 
-	it.skip("父任务派生 3 个并行子任务并挂起等待汇总，全程输出任务图与 content-free 遥测树", async () => {
+	it("父任务派生 3 个并行子任务并挂起等待汇总，全程输出任务图与 content-free 遥测树", async () => {
 		const result = await runTaskGraphTelemetry();
 
 		expect(result.mode).toBe("faux");
