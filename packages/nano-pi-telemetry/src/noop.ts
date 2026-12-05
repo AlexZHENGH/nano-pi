@@ -31,19 +31,13 @@ const NOOP_HISTOGRAM: TelemetryHistogram = Object.freeze({
  */
 export const NOOP_TELEMETRY_METRICS: TelemetryMetrics = Object.freeze({
 	counter(): TelemetryCounter {
-		// TODO: 返回冻结的空操作计数器单例 NOOP_COUNTER。
-		void NOOP_COUNTER;
-		throw new Error("尚未实现 NOOP_TELEMETRY_METRICS");
+		return NOOP_COUNTER;
 	},
 	upDownCounter(): TelemetryUpDownCounter {
-		// TODO: 返回冻结的空操作双向计数器单例 NOOP_UP_DOWN_COUNTER。
-		void NOOP_UP_DOWN_COUNTER;
-		throw new Error("尚未实现 NOOP_TELEMETRY_METRICS");
+		return NOOP_UP_DOWN_COUNTER;
 	},
 	histogram(): TelemetryHistogram {
-		// TODO: 返回冻结的空操作直方图单例 NOOP_HISTOGRAM。
-		void NOOP_HISTOGRAM;
-		throw new Error("尚未实现 NOOP_TELEMETRY_METRICS");
+		return NOOP_HISTOGRAM;
 	},
 });
 
@@ -54,11 +48,9 @@ export const NOOP_TELEMETRY_METRICS: TelemetryMetrics = Object.freeze({
  */
 export const NOOP_TELEMETRY_PROPAGATION: TelemetryPropagation = Object.freeze({
 	inject() {
-		// TODO: 返回 undefined。
-		throw new Error("尚未实现 NOOP_TELEMETRY_PROPAGATION");
+		return undefined;
 	},
 	extract(): TelemetryContext {
-		// TODO: 返回 NOOP_TELEMETRY_CONTEXT。
 		return NOOP_TELEMETRY_CONTEXT;
 	},
 });
@@ -90,11 +82,8 @@ export const NOOP_TELEMETRY_CONTEXT: TelemetryContext = Object.freeze({
 	propagation: NOOP_TELEMETRY_PROPAGATION,
 	startSpan<T>(
 		_options: Parameters<TelemetryContext["startSpan"]>[0],
-		// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 		callback: (span: TelemetrySpan) => T | Promise<T>,
 	): Promise<T> {
-		// TODO: 直接执行 callback(NOOP_SPAN) 并包装为 Promise 返回（同步抛错也应转为 reject）。
-		void NOOP_SPAN;
-		throw new Error("尚未实现 NOOP_TELEMETRY_CONTEXT.startSpan()");
+		return Promise.resolve().then(() => callback(NOOP_SPAN));
 	},
 });
