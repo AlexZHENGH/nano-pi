@@ -3,15 +3,17 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:live-stream",
+		"dev": "pnpm run dev:extensions",
 		"dev:harness": "node --env-file-if-exists=../../.env harness/cli.ts",
 		"dev:live-stream": "node --env-file-if-exists=../../.env live-stream/cli.ts",
+		"dev:extensions": "node --env-file-if-exists=../../.env extensions/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {
 		"@earendil-works/chord": "1.8.0",
 		"@earendil-works/pi-ai": "1.8.0",
 		"@earendil-works/pi-durable": "1.8.0",
+		"@earendil-works/pi-schema": "1.8.0",
 		"@earendil-works/pi-telemetry": "1.8.0"
 	},
 	"devDependencies": {

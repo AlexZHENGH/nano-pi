@@ -1,0 +1,155 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "14.3 编写扩展、工具守卫与自定义文档"
+description: "理解 pi-durable 为何把 Agent 与工具都架在持久化运行时之上、取消硬编码内置工具，并通过 TodoDoc、扩展工具与 beforeTool 守卫落地同事务状态管理。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiDurableExtensionsDemo from "../../components/PiDurableExtensionsDemo.tsx";
+
+在第 4–9 章里，我们已经在 `pi-agent-core` 和 `pi-coding-agent` 里写过工具、扩展和拦截钩子。看到 `pi-durable` 的 `defineTool()` 时，你可能会觉得它的签名和 `pi-agent-core` 很像——但它们的底层架构其实发生了一次彻底的重心反转。
+
+## 为什么要重写工具与扩展模型？
+
+在 `pi-agent-core` + `pi-coding-agent` 里，一切都围着内存里的 `Agent` 对象转：
+
+- 工具只是 `Agent` 循环里的一个异步回调函数，拿到 `(toolCallId, params, signal, onUpdate)`；
+- 如果工具只需要读个文件、算个结果，这套模型很轻巧；但一旦进入真实生产场景，**工具需要维护结构化业务状态**（例如待办清单、审批工单、任务配置），或者**工具之间需要彼此关联**，问题就立刻暴露了：工具只能把状态塞进内存闭包或自己去读写外部文件。
+- 一旦进程中途崩溃，或者用户从历史某一条消息 `fork()` 分叉探索，聊天记录、工具副作用和外部业务状态三边根本对不上账。
+
+`pi-durable` 的解法是**把持久化运行时沉到最底层**：
+
+1. **重心反转**：底层先建立单一原子提交线（`Session` + `Storage`）、不可变转录本（`Entry`）、类型化事务文档（`Document`）与可恢复状态机（`Task`）。在这个运行时上方，**Agent 回合（`pi.generation`）和工具执行（`pi.tool`）只是两种平起平坐的内置 `Task`**，不再是“工具挂在 Agent 内存循环里”。
+2. **零内置工具，全插件化**：`Harness` 内核本身不再硬编码任何业务工具（传一个空 `createRegistry()` 时，Agent 没有任何工具可用）。就连官方的 `read`、`write`、`edit`、`bash`，也被打包成了可选的标准扩展 `CodingTools`（位于 `@earendil-works/pi-durable/tools`，并通过 `ExecutionEnv` 与宿主机解耦）。这样做既避免非编程场景默认暴露 shell 权限，也让白名单、同名覆盖、`wrapTool()` 装饰与 `beforeTool` 守卫对官方工具和自定义工具完全一视同仁。
+3. **工具直接接入提交线**：`defineTool()` 的 `execute(args, api, ctx)` 拿到的是运行时句柄 `ToolExecutionApi`。通过 `api.commit(tx)`，工具对业务自定义文档（`defineDoc()`）的修改与对话转录本走在**同一条原子提交线**上；配合 `history: "rewindable"` 与 `fork: "asOf"`，对话分叉时业务状态也能自动回到分叉那一刻的快照。
+
+| 维度 | `pi-agent-core` / `pi-coding-agent` | `@earendil-works/pi-durable` |
+| --- | --- | --- |
+| 架构重心 | 以内存 `Agent` 对象为中心，工具是循环回调 | 以持久化运行时为中心，Agent 与工具都是 `Task` 状态机 |
+| 内置工具 | `pi-coding-agent` 默认内置文件与 shell 工具 | 内核零内置工具，`CodingTools` 也是普通 `Extension` |
+| 业务状态维护 | 内存闭包或外部文件，与对话历史、分叉脱节 | `defineDoc()` + `api.commit(tx)` 同事务落盘，支持 `fork: "asOf"` |
+| 工具拦截守卫 | 内存回调拦截 | `hook(ToolTask, { beforeTool })` 在 `pi.tool` 执行前拦截并落盘 `blocked` 诊断 |
+| 存储与代码分离 | 扩展直接挂在会话实例上 | `pi.agent` 文档只存扩展名，每次请求对照进程 `Registry` 解析代码 |
+
+## 工具执行与守卫拦截的生命周期
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 38
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Model["pi.generation 产出工具调用"] --> Spawn["为每个调用创建独立 pi.tool 子任务"]
+    Spawn --> Hook["执行扩展的 beforeTool Hook"]
+    Hook -->|"返回 { block }"| Blocked["写入带 blocked 诊断的 pi.tool-result（不执行工具）"]
+    Hook -->|"返回 undefined 放行"| Exec["执行 tool.execute() -> api.commit() 原子修改 TodoDoc"]
+    Exec --> Result["提交 pi.tool-result -> 唤醒下一轮 pi.generation"]
+    Blocked --> Result
+```
+
+点击下方按钮，观察模型调用 `add_todo` 原子写入 `TodoDoc`，以及启用 `beforeTool` 守卫后拦下高危 `clear_todos` 的完整过程：
+
+<PiDurableExtensionsDemo client:load />
+
+## 1. 声明与转录本同事务的自定义文档：`defineDoc()`
+
+在 `examples/hello-pi-durable/extensions/extensions.ts` 中，我们用 `defineDoc()` 声明一份对话级的旅行准备清单文档 `TodoDoc`，替代以前写在内存变量里的状态：
+
+```ts
+export const TodoDoc = defineDoc<{ items: string[] }>({
+	kind: "app.todo",
+	version: 1,
+	scope: "conversation",
+	history: "rewindable",
+	fork: "asOf",
+	initial: () => ({ items: [] }),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 20,
+});
+```
+
+- `scope: "conversation"` 表示每条对话拥有独立的一份清单；
+- `history: "rewindable"` 与 `fork: "asOf"` 保证对话分叉时，新分支自动继承分叉时刻的清单快照，不会和主分支互相污染；
+- `checkpointWhen` 控制每累计 20 条增量 Delta 压实一次完整基线，限制重放长度。
+
+> [!NOTE]
+> `defineDoc()` **不是**对第 10 章 `chord` 中 `defineDocument()` 的简单封装。它底层复用了 `chord/delta`（`Draft` 代理与最小 JSON 差分）和 `chord/watch`（增量监听），但文档存储本身由 `pi-durable` 独立实现——因为 Harness 文档需要绑定 `session` / `conversation` / `task` 三级作用域、声明 `fork` 回溯策略与 `version` 迁移，并且必须和 `Entry`、`Task`、`Submission` 落在同一笔 `Storage.commit()` 原子事务里。在完整应用里，跨对话由用户和多个 Agent 共同操作的业务数据通常放在 Chord 的 `Store`（`defineTable`），单会话内需要随 `fork: "asOf"` 回溯的状态放在 Durable 的 `defineDoc()`，两者可以通过 `StoreStorage` 共用同一个底层数据库。
+
+## 2. 组装扩展：`defineTool()`、`section()` 与 `defineExtension()`
+
+每个工具用 `@earendil-works/pi-schema` 的 `obj()` / `str()` 声明参数 Schema，`defineTool()` 自动推导 `args` 类型并在进入 `execute()` 前完成校验。注意 `execute()` 内部如何通过 `api.commit()` 直接在运行时提交线上修改 `TodoDoc`：
+
+```ts
+export const addTodoTool = defineTool({
+	name: "add_todo",
+	description: "向当前对话的旅行准备清单追加一项待办。",
+	parameters: obj({ item: str() }),
+	execute: async (args, api, ctx) => {
+		const count = await api.commit(async (tx) => {
+			const doc = await tx.doc(TodoDoc, api.conversationId);
+			if (!doc.items.includes(args.item)) {
+				doc.items.push(args.item);
+			}
+			return doc.items.length;
+		}, ctx);
+		api.output(`已加入清单：${args.item}（当前共 ${count} 项）`);
+		return {};
+	},
+});
+```
+
+接着用 `section()` 在每次模型请求前动态读取最新 `TodoDoc` 快照并注入系统提示词，最后把段落和工具一起打包进 `todoExtension` 安装到 `Registry`：
+
+```ts
+export const todoExtension = defineExtension({
+	name: "todo",
+	sections: [
+		section("todo-list", async ({ read, conversationId }, ctx) => {
+			const doc = await read.snapshot(TodoDoc, conversationId, ctx);
+			const items = doc?.items ?? [];
+			return items.length === 0
+				? "当前旅行准备清单为空。"
+				: `当前旅行准备清单：${items.join("、")}`;
+		}),
+	],
+	tools: [addTodoTool, clearTodosTool],
+});
+```
+
+> [!NOTE]
+> `Registry` 只保存在进程内存中，不会写入存储；持久化的 `pi.agent` 文档里记录的是扩展名与工具名。进程重启或热更新扩展代码后，后续任务会自动按当前 `Registry` 解析最新实现。另外，每个工具默认声明为 `replay: "unsafe"`：如果进程在 `execute()` 中途崩溃，重启后 Harness **不会**盲目重跑它，而是给模型返回一条 `interrupted` 错误结果；只有幂等工具才应显式标为 `replay: "safe"`，或用 `api.memo()` 将不可重复的外部副作用结果持久化防重。
+
+## 3. 用 `hook(ToolTask, { beforeTool })` 编写工具守卫
+
+因为每个工具调用都是独立的 `ToolTask` 状态机，任何扩展都可以用 `hook(ToolTask, { beforeTool })` 在工具执行前介入：
+
+- 返回 `undefined`：放行本次调用；
+- 返回 `{ arguments: ... }`：改写参数后继续执行；
+- 返回 `{ block: "拦截原因" }`：直接终止该 `ToolTask`，不进入 `execute()`，而是向转录本提交一条带 `blocked` 诊断码的错误 `pi.tool-result`，让模型明确知道操作被守卫拒绝。
+
+> [!PRACTICE]
+> 检出本节题目分支并完成 `examples/hello-pi-durable/extensions/extensions.ts` 中的 `createClearGuardExtension()`：
+>
+> ```bash
+> git checkout 14.3-learn
+> pnpm dev
+> ```
+>
+> 此时 `pnpm dev` 会直接抛出 `createClearGuardExtension()` 中未完成的 TODO 异常并给出文件行号堆栈。接下来：
+>
+> 1. 在 `examples/hello-pi-durable/extensions/extensions.ts` 中引入 `hook` 与 `ToolTask`，补全 `createClearGuardExtension()`：返回一个名为 `"todo-guard"` 的扩展，在 `beforeTool` 中判断 `call.name === "clear_todos"` 时返回 `{ block: "清空旅行准备清单属于高危操作，已被守卫拦截。" }`，否则返回 `undefined`。
+> 2. 在 `examples/hello-pi-durable/extensions/extensions.test.ts` 中把 `it.skip` 改为 `it`。
+> 3. 重新运行 `pnpm dev`（也可执行 `pnpm dev --live` 连接真实模型）与测试，确认 `clear_todos` 显示 `[BLOCKED]` 且 `TodoDoc` 完好保留 `["带护照", "查潮汐"]`：
+>
+> ```bash
+> pnpm dev
+> pnpm test:run -- examples/hello-pi-durable/extensions/extensions.test.ts
+> pnpm check
+> ```
+
+<LessonSolution slug="14.3-pi-durable-extensions" tag="14.3-solution" />
