@@ -3,11 +3,12 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "pnpm run dev:recovery",
+		"dev": "pnpm run dev:task-graph",
 		"dev:harness": "node --env-file-if-exists=../../.env harness/cli.ts",
 		"dev:live-stream": "node --env-file-if-exists=../../.env live-stream/cli.ts",
 		"dev:extensions": "node --env-file-if-exists=../../.env extensions/cli.ts",
 		"dev:recovery": "node --env-file-if-exists=../../.env recovery/cli.ts",
+		"dev:task-graph": "node --env-file-if-exists=../../.env task-graph/cli.ts",
 		"test:run": "vitest run"
 	},
 	"dependencies": {

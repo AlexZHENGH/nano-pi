@@ -1,0 +1,114 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "14.5 编排持久化任务图与接入遥测"
+description: "用 defineTask() 编排带 waiting 检查点的父子任务图，通过 watchTaskGraph() 观测实时依赖，并向 Harness 注入 pi-telemetry 观测 content-free 的 Trace 树与指标。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiDurableTaskGraphDemo from "../../components/PiDurableTaskGraphDemo.tsx";
+
+在 14.3 里我们看到，`pi.generation` 和 `pi.tool` 只是运行在持久化运行时之上的两种内置 `Task`。这意味着**任何需要多阶段编排、并行扇出汇总、且要求崩溃后能接着跑的业务工作流，都可以直接用 `defineTask()` 写成一等公民的持久化状态机**。
+
+同时，我们在第 12–13 章学过的 `@earendil-works/pi-telemetry` 也在这一节正式汇合：只需在 `Harness.open()` 时传入一个 `TelemetryContext`，整个 Harness 的提交、每个任务阶段、检查点与指标就会自动接入遥测，无需在业务代码里手工打点。
+
+## 父子任务图的 `waiting` 检查点机制
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 38
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Dispatch["父任务 dispatch 阶段：同事务创建 3 个子任务"] --> Wait["父任务提交 status: 'waiting' 检查点（释放调用栈）"]
+    Wait --> C1["子任务 #1：核查天气"]
+    Wait --> C2["子任务 #2：核查高铁"]
+    Wait --> C3["子任务 #3：核查民宿"]
+    C1 --> Join["全部子任务终结（policy: 'allSettled'）"]
+    C2 --> Join
+    C3 --> Join
+    Join --> Summarize["Harness 自动唤醒父任务进入 summarize 阶段汇总"]
+```
+
+点击下方按钮，预览父任务挂起等待 3 个并行子任务的过程，以及 `InMemoryTelemetryContext` + `renderTrace()` 渲染的 Trace 树：
+
+<PiDurableTaskGraphDemo client:load />
+
+## 1. 用 `defineTask()` 编排带 `ownership` 与 `waiting` 的父子任务
+
+在 `examples/hello-pi-durable/task-graph/task-graph.ts` 中，子任务 `CheckItemTask` 负责单项核查；父任务 `TripChecklistTask` 分成两个阶段：
+
+1. **`dispatch` 阶段**：在单笔 `runtime.commit()` 中循环创建子任务并提交 `waiting` 状态：
+   ```ts
+   await runtime.commit(async (tx) => {
+   	const childIds = [];
+   	for (const item of task.input.items) {
+   		childIds.push(
+   			await tx.createTask(
+   				CheckItemTask,
+   				{ item },
+   				{ ownership: { kind: "task", taskId: task.id } },
+   			),
+   		);
+   	}
+   	return {
+   		status: "waiting",
+   		checkpoint: { phase: "summarize", childIds },
+   		on: childIds,
+   		policy: "allSettled",
+   	};
+   }, ctx);
+   ```
+   - `ownership: { kind: "task", taskId: task.id }` 建立了父子归属边：父任务被中止时会自动级联中止子任务，且父任务在子任务全部排空前不会终结；
+   - `status: "waiting"` 会把父任务的下一阶段检查点持久化到存储，然后**彻底释放内存调用栈**——即便进程在子任务执行期间重启，子任务跑完后调度器依然会准确唤醒父任务进入 `summarize`。
+2. **`summarize` 阶段**：调用 `await runtime.outcomes(task.state.checkpoint.childIds, ctx)` 批量读出所有子任务的终态结果，汇总后提交 `{ status: "terminal", outcome: { status: "completed", result } }`。
+
+运行期间，可以通过 **`harness.watchTaskGraph(ctx)`** 实时订阅整个 Session 的活跃任务图（每个节点包含 `id`、`kind`、`owner` 与 `state.status`）。
+
+## 2. 一行接入 `pi-telemetry` 与 `DURABLE_TELEMETRY_SCHEMA`
+
+在 `Harness.open()` 的选项中传入第 12 章学过的 `InMemoryTelemetryContext`（生产环境可替换为 SQLite 或 OTel 适配器）：
+
+```ts
+const telemetry = new InMemoryTelemetryContext();
+const harness = await Harness.open(
+	new MemoryStorage(),
+	{ models, registry, telemetry },
+	ctx,
+);
+console.log(harness.wake());
+```
+
+`pi-durable` 会严格按照公开的 **`DURABLE_TELEMETRY_SCHEMA`** 自动产出遥测数据：
+
+- **Span**：`pi.durable.submit`（提交接纳）与 `pi.durable.phase`（每个任务的一次阶段执行，含 `task.id`、`task.name`、`phase`、`outcome`）；
+- **Event**：`pi.durable.entry`、`pi.durable.submission`、`pi.durable.checkpoint`；
+- **Metric**：`pi.durable.phase.duration`（阶段耗时分布）与 `pi.durable.tasks.active`（活跃任务计数）。
+
+> [!IMPORTANT]
+> **`DURABLE_TELEMETRY_SCHEMA` 严格遵守 content-free（内容无关）原则**：Span 属性和事件只记录 `conversation.id`、`entry.id`、`task.id`、`phase`、`outcome` 等结构化元数据，**绝不记录用户输入、模型回答或工具参数正文**。需要查看具体内容时，通过 ID 回到转录本查询——这样既避免隐私数据泄露到监控系统，也让遥测存储保持极小体积。
+
+> [!PRACTICE]
+> 检出本节题目分支并完成 `examples/hello-pi-durable/task-graph/task-graph.ts` 中的 `createTripChecklistTask()`：
+>
+> ```bash
+> git checkout 14.5-learn
+> pnpm dev
+> ```
+>
+> 1. 在 `examples/hello-pi-durable/task-graph/task-graph.ts` 中补全 `createTripChecklistTask()`：使用 `defineTask()` 实现 `dispatch`（创建 `ownership: { kind: "task", taskId: task.id }` 的 `CheckItemTask` 子任务并返回 `waiting` + `allSettled`）、`summarize`（通过 `runtime.outcomes()` 汇总结果并提交 `completed`）以及 `abort`。
+> 2. 在 `examples/hello-pi-durable/task-graph/task-graph.test.ts` 中把 `it.skip` 改为 `it`。
+> 3. 运行验证命令（也可执行 `pnpm dev --live` 观察真实模型请求的 Trace 树）：
+>
+> ```bash
+> pnpm dev
+> pnpm test:run -- examples/hello-pi-durable/task-graph/task-graph.test.ts
+> pnpm check
+> ```
+
+<LessonSolution slug="14.5-pi-durable-task-graph" tag="14.5-solution" />
