@@ -55,7 +55,7 @@ describe("nano-pi-telemetry 类型化 Schema、指标与 NOOP", () => {
 		expect(typeCheckOnly).toBeTypeOf("function");
 	});
 
-	it.skip("对照验收：复刻 12.2 Agent 回合强类型 Span、三类指标元数据透传与 NOOP 零开销兼容", async () => {
+	it("对照验收：复刻 12.2 Agent 回合强类型 Span、三类指标元数据透传与 NOOP 零开销兼容", async () => {
 		const result = await runTypedTelemetryDemo();
 
 		expect(result.memoryResult.totalTokens).toBe(165);
@@ -68,7 +68,7 @@ describe("nano-pi-telemetry 类型化 Schema、指标与 NOOP", () => {
 		expect(result.histogramBoundaries).toEqual([10, 50, 200]);
 	});
 
-	it.skip("对照验收：复刻 12.2 BatchTelemetrySchema 批处理埋点与 NOOP 双模式验收", async () => {
+	it("对照验收：复刻 12.2 BatchTelemetrySchema 批处理埋点与 NOOP 双模式验收", async () => {
 		const items: BatchWorkItem[] = [
 			{ id: "i1", kind: "file", latencyMs: 12, bytes: 128 },
 			{ id: "i2", kind: "shell", latencyMs: 45, bytes: 256 },

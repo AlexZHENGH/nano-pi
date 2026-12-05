@@ -419,15 +419,18 @@ export type TypedSpanStarter<Schemas extends TelemetrySchemaTuple> = UnionToInte
  * 3. 零运行时 Schema 校验，所有名称与属性约束均在 TypeScript 编译期完成。
  */
 export function createTypedSpanStarter<const Schemas extends TelemetrySchemaTuple>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	telemetryContext: TelemetryContext,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	schemas: Schemas & UniqueTelemetrySchemas<Schemas>,
 ): TypedSpanStarter<Schemas> {
-	// TODO: 将 telemetryContext.startSpan 包装为递归透传 (span, startChildSpan) 的类型化启动器。
-	let _unusedAttrs: SpanAttributes | undefined;
-	void _unusedAttrs;
-	throw new Error("尚未实现 createTypedSpanStarter()");
+	const starter = (
+		name: string,
+		attributes: SpanAttributes,
+		callback: (span: TelemetrySpan, startChildSpan: TypedSpanStarter<Schemas>) => unknown,
+	): Promise<unknown> =>
+		telemetryContext.startSpan({ name, attributes }, (span) =>
+			callback(span, createTypedSpanStarter(span, schemas)),
+		);
+	return starter as TypedSpanStarter<Schemas>;
 }
 
 // ============================================================================
@@ -523,16 +526,61 @@ export type TypedTelemetryMetrics<Schemas extends TelemetrySchemaTuple> = {
  *    首次访问时从 `definitions` 取出 `description`、`unit`（以及直方图的 `boundaries`）透传给底层 `metrics` 工厂。
  */
 export function createTypedMetrics<const Schemas extends TelemetrySchemaTuple>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	metrics: TelemetryMetrics,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	schemas: Schemas &
 		([DuplicateMetricNames<Schemas>] extends [never]
 			? unknown
 			: { readonly "duplicate telemetry metric names": DuplicateMetricNames<Schemas> }),
 ): TypedTelemetryMetrics<Schemas> {
-	// TODO: 收集指标定义元数据并按名称懒创建/缓存 counter、upDownCounter 与 histogram。
-	let _unusedTypes: TelemetryCounter | TelemetryUpDownCounter | TelemetryHistogram | undefined;
-	void _unusedTypes;
-	throw new Error("尚未实现 createTypedMetrics()");
+	const definitions = new Map<string, TelemetryMetricDefinition>();
+	for (const schema of schemas) {
+		if (!schema.metrics) continue;
+		for (const [name, def] of Object.entries(schema.metrics)) {
+			definitions.set(name, def);
+		}
+	}
+
+	const counters = new Map<string, TelemetryCounter>();
+	const upDownCounters = new Map<string, TelemetryUpDownCounter>();
+	const histograms = new Map<string, TelemetryHistogram>();
+
+	return {
+		counter(name) {
+			let inst = counters.get(name);
+			if (!inst) {
+				const def = definitions.get(name);
+				inst = metrics.counter(name, {
+					description: def?.description,
+					unit: def?.unit,
+				});
+				counters.set(name, inst);
+			}
+			return inst as never;
+		},
+		upDownCounter(name) {
+			let inst = upDownCounters.get(name);
+			if (!inst) {
+				const def = definitions.get(name);
+				inst = metrics.upDownCounter(name, {
+					description: def?.description,
+					unit: def?.unit,
+				});
+				upDownCounters.set(name, inst);
+			}
+			return inst as never;
+		},
+		histogram(name) {
+			let inst = histograms.get(name);
+			if (!inst) {
+				const def = definitions.get(name);
+				inst = metrics.histogram(name, {
+					description: def?.description,
+					unit: def?.unit,
+					boundaries: def?.kind === "histogram" ? def.boundaries : undefined,
+				});
+				histograms.set(name, inst);
+			}
+			return inst as never;
+		},
+	};
 }

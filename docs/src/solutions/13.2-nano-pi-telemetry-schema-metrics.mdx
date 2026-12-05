@@ -1,0 +1,14 @@
+## 解答思路
+
+1. **`NOOP_TELEMETRY_METRICS` / `NOOP_TELEMETRY_PROPAGATION` / `NOOP_TELEMETRY_CONTEXT`**：
+   - 所有工厂方法直接返回模块级冻结单例（`NOOP_COUNTER`、`NOOP_UP_DOWN_COUNTER`、`NOOP_HISTOGRAM`）；
+   - `NOOP_TELEMETRY_CONTEXT.startSpan()` 通过 `Promise.resolve().then(() => callback(NOOP_SPAN))` 透传业务回调，保证同步抛错与异步拒绝行为一致。
+2. **`createTypedSpanStarter()`（零运行时校验的递归包装）**：
+   - 返回薄包装函数，直接转发给 `telemetryContext.startSpan({ name, attributes }, ...)`，并在回调内递归调用 `createTypedSpanStarter(span, schemas)` 作为 `startChildSpan` 传入。
+3. **`createTypedMetrics()`（元数据透传与按名懒缓存）**：
+   - 构造时遍历 `schemas` 把全部 `schema.metrics` 收集进 `definitions` 映射；
+   - `counter(name)`、`upDownCounter(name)` 与 `histogram(name)` 分别维护本地 `Map` 缓存，首次创建时从 `definitions` 透传 `description`、`unit` 与直方图 `boundaries`。
+
+## 关键实现
+
+在 `packages/nano-pi-telemetry/src/noop.ts` 中完成 NOOP 单例，在 `packages/nano-pi-telemetry/src/schema.ts` 中完成 `createTypedSpanStarter()` 与 `createTypedMetrics()`（通过上方“解答代码”按钮可查看 `13.2-learn..13.2-solution` 的完整逐行差异）。
