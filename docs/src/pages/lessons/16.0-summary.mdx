@@ -1,0 +1,128 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "16. 总结：Pi 的架构演进与未来方向"
+description: "回顾 nano-pi 全书 15 章的模块化实现脉络，梳理 Pi 生态的分层架构与核心设计哲学，并结合 Earendil 公开文档与技术分享展望其未来演进方向。"
+---
+
+到这里，我们已经用 TypeScript 完整走过了从一条模型 HTTP 请求到持久化 Agent 运行时的全过程。这一章不再引入新的代码练习，而是用一页篇幅做三件事：回顾前面 15 章建立起的知识地图，提炼 Pi 这套 Agent 体系的整体架构与设计哲学，并结合官方仓库与核心作者的公开分享，梳理它正在走向何方。
+
+## 全书课程回顾
+
+整门课程采用“先跑通官方 API 建立心智模型，再从零实现精简版”的双章节奏，大致分为上下两个半场：
+
+- **上半场（第 1–9 章）：单机交互式 Coding Agent 技术栈**。围绕“单开发者在本地终端使用”的场景，依次拆解并实现了多协议模型层、内存态 Agent 循环、备用屏终端渲染引擎，以及由它们组装而成的终端编程助手。
+- **下半场（第 10–15 章）：跨进程、可观测、可崩溃恢复的持久化 Harness 技术栈**。当 Agent 需要长时间后台运行、承受进程崩溃或重启、并被多个客户端同时订阅时，内存态循环不再足够。我们引入了跨进程对象运行时、厂商中立遥测与持久化提交线，并接入了代码沙箱扩展。
+
+| 章节 | 官方对照包 | 课程实现包 | 核心解决的问题 |
+| --- | --- | --- | --- |
+| 第 2–3 章 | `@earendil-works/pi-ai` | `nano-pi-ai`、`nano-pi-schema` | 将多厂商 API 收敛为少数线协议与统一流式事件（含思考块与工具调用），并提供 JSON Schema 参数校验 |
+| 第 4–5 章 | `@earendil-works/pi-agent-core` | `nano-pi-agent-core` | 以无状态 `agentLoop` 与有状态 `Agent` 管理多轮对话、工具执行及 `steer` / `followUp` / `abort` 运行期控制 |
+| 第 6–7 章 | `@earendil-works/pi-tui` | `nano-pi-tui` | 零第三方依赖的备用屏终端 UI 引擎，通过宽字符排版、焦点分发与按行差分渲染实现流畅流式输出 |
+| 第 8–9 章 | `@earendil-works/pi-coding-agent` | `nano-pi-coding-agent` | 以“SDK 内核 + CLI 模式”组合基础工具、JSONL 会话树、上下文压缩、扩展守卫与三种运行模式 |
+| 第 10–11 章 | `@earendil-works/chord` | `nano-chord` | 跨进程对象运行时，提供类型化合约、不可变 JSON 差分、事务文档、SQLite 存储、跨进程链接与作业原语 |
+| 第 12–13 章 | `@earendil-works/pi-telemetry` | `nano-pi-telemetry` | 厂商中立的 Span、Metrics 与类型化 Schema 契约，配合终端时间线渲染与 SQLite 离线查询 |
+| 第 14–15 章 | `@earendil-works/pi-durable` | `nano-pi-durable` | 以单调提交线统一管理对话、版本化文档与持久化任务状态机，支持崩溃重开、延迟落盘、断线补洞、后台非阻塞上下文压缩与溢出恢复，以及 `pi-codemode` 沙箱 |
+
+回头看，整个课程最关键的收获并不只是复刻了 8 个课程包，而是看清了**为什么每一层要划在那里**：`pi-ai` 屏蔽协议差异但不碰循环状态；`pi-agent-core` 管循环但不绑死界面；`pi-tui` 专注终端渲染而不关心模型；`pi-durable` 没有在 `pi-agent-core` 外面硬套持久化壳子，而是绕开内存循环、围绕原子提交线和显式任务状态机重新设计运行时。
+
+## Pi 的整体架构与设计哲学
+
+在官方仓库 `earendil-works/pi` 中，这套体系已经演化为一个严格自底向上分层、同时支撑“本地终端”与“长周期持久化”双轨运行时的 TypeScript Monorepo：
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 22
+    rankSpacing: 38
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    subgraph Apps["上层应用与评测"]
+        CLI["pi-coding-agent (终端 CLI / SDK / RPC)"]
+        PersonalPi["个人常驻服务与多端应用 (p2 / p3 / p4 / pi-chat / OpenClaw)"]
+        Evals["pi-evals (行为与文档增益评测)"]
+    end
+
+    subgraph Runtimes["双轨运行时层"]
+        AgentCore["pi-agent-core + pi-tui"]
+        Durable["pi-durable (持久化 Harness)"]
+    end
+
+    subgraph Infra["正交基础与能力层"]
+        AI["pi-ai (统一模型流)"]
+        Schema["pi-schema"]
+        Chord["chord (跨进程对象运行时)"]
+        Telemetry["pi-telemetry (厂商中立遥测)"]
+        Codemode["pi-codemode (QuickJS WASM 沙箱)"]
+        MCP["pi-mcp (无状态 / 传统 MCP 客户端)"]
+        Env["pi-env (远端 Rust 守护进程执行面)"]
+    end
+
+    CLI --> AgentCore
+    CLI --> Codemode
+    CLI --> MCP
+    PersonalPi --> Durable
+    PersonalPi --> Chord
+    Evals --> CLI
+
+    AgentCore --> AI
+    AgentCore --> Schema
+
+    Durable --> AI
+    Durable --> Chord
+    Durable --> Telemetry
+    Durable --> Codemode
+    Durable --> Env
+```
+
+结合 Mario Zechner（Pi 作者）与 Armin Ronacher（Earendil 联合创始人）在博客文章、技术演讲与仓库文档中反复强调的取舍，Pi 的架构可以浓缩为五条核心哲学：
+
+1. **严格自底向上的正交分层**。底层基础包（`pi-ai`、`pi-schema`、`pi-telemetry`、`pi-codemode`、`pi-mcp`）尽量保持零内部依赖，对外暴露清晰的边界。这意味着开发者既可以把整套工具当作终端助手使用，也可以只抽走其中一层嵌入自己的产品（例如 OpenClaw 直接基于 Pi 的底层能力构建代理引擎）。
+2. **极简内核与高度可塑性（Minimal & Malleable）**。Pi 有意拒绝在内核里堆砌厚重的规划模式、内置子 Agent 框架或冗长的工具清单——其默认系统提示词加上 `read`、`write`、`edit`、`bash` 四个基础工具合计不到千级 Token，把上下文窗口留给真正的工程问题。需要特定工作流时，用户通过扩展、Skill、提示词模板或 Pi 包按需组合，甚至直接让 Agent 编写扩展来改造自己所处的 Harness（即 Earendil 团队常说的 “Building Pi With Pi”）。
+3. **安全边界交给环境隔离，而非弹窗确认**。Mario 在设计说明中明确提出，一个已经具备代码修改和 Shell 执行能力的本地 Agent，靠细粒度权限弹窗并不能构成真正的安全边界，反而会打断工作流。因此 Pi 默认以当前进程权限运行，而把强隔离交给外部环境——包括普通 Docker 容器、代理凭证的 Docker Sandboxes、策略沙箱 OpenShell，以及 Earendil 开源的 Linux 微虚拟机控制面 **Gondolin**（让 `pi` 进程与模型凭证留在宿主机，仅将工具调用与命令执行路由到微虚拟机内）。
+4. **从“内存循环”跃迁到“持久化提交线”**。在本地单会话终端中，`pi-agent-core` 的内存循环简单直接；但在需要跨进程重启、后台长周期执行与多端实时观看的场景下，Armin 与团队把在生产持久化系统（如 Absurd）中验证过的思路落到了 `pi-durable`：采用“记录意图 -> 执行副作用 -> 持久化结果”的检查点模式（effect sandwich），把对话条目、版本化文档和任务状态机统一收口在一条单调提交线上，且任何状态都遵循“先落盘、后展示”。
+5. **用代码编排替代工具定义膨胀（Codemode）**。当 Agent 需要接入大量外部工具或 MCP 服务时，把几十上百个工具 Schema 塞进上下文既浪费 Token 又降低选择准确率。Pi 1.0 引入的 `pi-codemode` 让模型在 QuickJS WASM 沙箱里编写短小的 JavaScript 脚本，在沙箱内并发编排、过滤和汇总多次工具调用，只把最终产出和返回值送回模型上下文，同时配合 `store` / `load` 跨回合保留中间数据。
+
+## Pi 与 Earendil 的发展方向
+
+随着 Mario Zechner 加入 Earendil 以及 Pi 1.0 的发布，官方仓库的演进与团队的公开分享（包括 Earendil RFC、Armin 关于 Codemode 与 Pi Durable 的文章与演讲、以及仓库内 `apps/` 与新基础包的迭代）呈现出五条清晰的发展脉络：
+
+### 1. 双轨并行：终端内核求稳，持久化底座求进
+
+Pi 1.0 确立了终端编程助手的稳定基线：强化供应链安全（锁定直接依赖、禁止安装期生命周期脚本、提供独立可执行文件与 Nix 离线构建），保持“单开发者终端利器”的克制定位不变。与此同时，面向长周期、异步与多端协同的新探索主要在 `pi-durable` 和 `chord` v2 中推进，待设计收敛后再将成熟能力反哺回核心 CLI。
+
+### 2. 从“单人终端工具”迈向“个人常驻服务与多端协同”
+
+观察官方仓库中的 `apps/p2`、`p3`（Pi Roam）到 `p4` 的连续原型演进，可以看到 Earendil 正在构建“每人一个常驻 Pi（One Pi per person）”的形态：在个人设备或自托管主机上运行常驻服务，按会话按需派生独立 Worker，底层由 `pi-durable` 保障崩溃恢复，由 `chord` v2 提供跨进程对象合约、热重载插件（无需重启即可滚动更新插件代码）以及统一的权限与资源抽象（如 `things`、`workspaces`、人员与分组权限 `ticks`）。在此之上，同一个 Agent 会话可以同时对接 Web 界面、原生桌面端（macOS / Windows）、移动端乃至 Slack 等团队聊天入口（如 `pi-chat`），支持多人协同引导（multi-human steering）与无人值守的后台运行。
+
+### 3. 控制面与执行面彻底解耦
+
+未来的 Agent 不一定与它操作的文件系统、终端或 GPU 运行在同一台机器上。官方仓库新增的 `@earendil-works/pi-env` 在目标机器上部署一个轻量的 Rust 守护进程，通过 SSH 或本地管道为 `pi-durable` 提供文件操作、交互式伪终端（PTY）以及子进程管道（可直接桥接远端 MCP 服务），而 Durable Worker、会话存储与 API 凭证始终留在控制面本地。再加上 `pi-durable` 对多运行时存储的抽象（SQLite、IndexedDB、Cloudflare Durable Objects）以及 `@earendil-works/pi-codemode/portable` 对边缘运行时的支持，控制面与执行面可以按场景自由拆分部署。
+
+### 4. 超越单一文本模型：Codemode、无状态 MCP 与虚拟模型路由
+
+Pi 1.0 之后的生态不再假设 Agent 只能以“单轮文本 + JSON 工具调用”与单一通用大模型交互：
+
+- **无状态与可扩展 MCP**：独立的 `@earendil-works/pi-mcp` 已开始支持新版无状态 MCP 协议（`2026-07-28`）与文件上传等扩展协议，并与 `pi-codemode` 结合，让工具发现与调用通过代码而非膨胀的提示词完成。
+- **专有模型与虚拟模型路由**：通过 `pi-codemode` 注入全局模型函数以及 Pi 的虚拟模型（Virtual Models）机制，扩展可以根据任务类型把请求动态路由到不同的底层模型——例如把分类、检索或图像生成交给更便宜、更快的专有模型，把复杂代码修改留给前沿推理模型。
+
+### 5. 以真实工程轨迹与对照评测驱动迭代
+
+相比追逐容易过拟合的合成基准，Pi 团队更强调基于真实工程反馈的闭环迭代。一方面，仓库中的 `packages/evals` 使用隔离 Docker 容器运行行为评测，并通过 `without_docs` 与 `with_docs` 成对实验量化文档对 Agent 实际完成率的真实增益（documentation lift）；另一方面，Mario 发起的开源编程会话共享计划（`pi-share-hf`）鼓励开发者把真实开源工作中的会话轨迹（含工具调用、失败排查与修复过程）公开为数据集，用真实世界的复杂度反哺 Harness 与模型生态。
+
+> [!NOTE]
+> Pi 生态仍在快速演进中，上述 `p2` / `p3` / `p4`、`pi-durable`、`pi-env` 与 `chord` v2 等模块在官方仓库中均处于活跃迭代阶段。你可以随时通过 [Earendil RFC](https://rfc.earendil.com/keyword/pi) 与 [earendil-works/pi](https://github.com/earendil-works/pi) 跟踪最新的架构决策与设计文档。
+
+## 接下来可以做什么
+
+完成这 15 章的动手实现后，你手里已经有了一套干净、可读、全部由自己跑通测试的 Agent 基础设施。你可以沿着几个方向继续深入：
+
+- 在 `packages/nano-pi-coding-agent` 或 `packages/nano-pi-durable` 上编写自己的扩展与工具守卫，把日常工作流接进去；
+- 尝试把 `nano-pi-durable` 的工具执行面替换为容器或远端环境，亲手体会控制面与执行面解耦的工程细节；
+- 阅读官方仓库中 `packages/chord/docs/design.md`、`packages/durable/docs/spec.md` 与 `packages/coding-agent/docs/how-pi-works.md`，对照自己写过的精简实现，观察生产系统为了处理边界条件、并发竞争与热重载额外付出的设计代价。
+
+愿这套从零搭建起来的骨架，能成为你理解和设计下一代 Agent 系统的稳固起点。
