@@ -1,0 +1,133 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "14.1 用 Harness 提交对话与分叉"
+description: "打开 @earendil-works/pi-durable 的 Harness，跑通根对话提交与等待结算、watch() 增量观测，并动手实现基于 root.fork() 的对话分叉隔离。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiDurableHarnessDemo from "../../components/PiDurableHarnessDemo.tsx";
+
+在传统内存版 Agent 里，发送一条消息往往等价于“直接发起一次 HTTP 流式请求、拿到结果后往内存数组里 `push` 一条记录”。一旦需要多端实时订阅状态、支持中途探索分叉，或者在崩溃后不丢消息，这套隐式内存数组就会立刻捉襟见肘。
+
+`@earendil-works/pi-durable` 把一次对话拆成四个显式的持久化原语：**`Harness`**（运行时总控）、**`Conversation`**（转录本句柄）、**`Submission`**（可等待的提交凭证）与 **`watch()`**（基于增量 Delta 的结构化视图）。本节先在内存存储 `MemoryStorage` 上跑通整条提交与观测链路，再亲手完成基于 `fork()` 的分支隔离练习。
+
+## 一次 `submit()` 背后的落盘与观测流
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 38
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Host["调用方 root.submit({ type: 'input', content })"] --> Admit["原子提交：写入 pi.user 与 Submission 记录"]
+    Admit --> Schedule["Harness 调度 pi.generation 任务"]
+    Admit --> Watch["watch() 推送增量 ConversationView"]
+    Schedule --> Model["调用 pi-ai Models 生成回答"]
+    Model --> CommitAns["原子提交：写入 pi.assistant 并结算 Submission"]
+    CommitAns --> Watch
+    CommitAns --> Wait["submission.wait() 返回 { status: 'done', answer }"]
+```
+
+点击下方按钮，可以先预览两轮连续提交的增量观测输出，以及从首轮回答处分叉后的双分支结果：
+
+<PiDurableHarnessDemo client:load />
+
+## 1. 离线默认 + `--live` 切换真实模型
+
+为了保证日常开发与 CI 测试 100% 离线确定性跑通，同时又能随时连上真实大模型验证真实体验，我们在 `examples/hello-pi-durable/shared/models.ts` 中封装了 `createDurableModels()`：
+
+```ts
+export function createDurableModels(
+	options: DurableModelsOptions = {},
+): DurableModelsHandle {
+	const models = createModels();
+
+	if (options.live) {
+		// 读取根目录 .env 中的 NANO_PI_OPENAI_COMPAT_* 变量，
+		// 用 createProvider() 组装 OpenAI 兼容 Provider 并注册到 models
+	}
+
+	// 默认模式：创建离线 Faux Provider，装入脚本化回复
+	const faux = fauxProvider();
+	faux.setResponses([...responses]);
+	models.setProvider(faux.provider);
+
+	const model = faux.getModel();
+	return {
+		models,
+		modelRef: { provider: model.provider, modelId: model.id },
+		mode: "faux",
+		faux,
+	};
+}
+```
+
+> [!TIP]
+> 在根目录运行 `pnpm dev` 默认使用离线模式；如果在根目录 `.env` 中配置了 `NANO_PI_OPENAI_COMPAT_BASE_URL`、`NANO_PI_OPENAI_COMPAT_MODEL` 和 `NANO_PI_OPENAI_COMPAT_API_KEY`，可以直接执行 `pnpm dev --live` 连接真实模型。
+
+## 2. 打开 Harness、挂载 `watch()` 与两轮提交
+
+核心示范位于 `examples/hello-pi-durable/harness/harness.ts` 中的 `runHarnessBasicsDemo()`：
+
+1. **打开 `Harness` 并获取根对话**：将 `MemoryStorage`、`models` 与空 `Registry` 交给 `Harness.open()`，再调用 `harness.root(ctx, { agent: { model: modelRef } })` 获取或初始化保留的根对话（`ROOT_CONVERSATION_ID`）。
+2. **订阅 `root.watch(ctx)`**：`watch.value` 是当前的 `ConversationView`（包含 `entries` 滑动窗口与 `docs` 内置文档映射，如 `pi.agent`、`pi.live`、`pi.usage`）；调用 `watch.start()` 后，每次提交落地都会触发 `call.kind === "value"` 的增量回调。
+3. **提交、等待并读取 `AssistantEntry`**：`root.submit({ type: "input", content }, ctx)` 原子写入 `pi.user` 并返回 `Submission` 句柄；`await submission.wait(ctx)` 阻塞直到该提交结算为 `{ status: "done", answer: EntryId }`。拿到 `settled.answer` 后，通过 `root.commit((tx) => tx.entry(AssistantEntry, settled.answer), ctx)` 按类型读出对应的助手消息条目。
+
+```ts
+const submission = await root.submit({ type: "input", content }, ctx);
+const settled = await submission.wait(ctx);
+if (settled.status !== "done" || settled.type !== "input") {
+	throw new Error(`提交未正常回答，当前状态：${settled.status}`);
+}
+const assistantEntry = await root.commit(
+	(tx) => tx.entry(AssistantEntry, settled.answer),
+	ctx,
+);
+answers.push(extractAssistantText(assistantEntry));
+```
+
+> [!NOTE]
+> `tx.entry(AssistantEntry, id)` 中的 `AssistantEntry` 是一个带类型守卫的条目令牌（`Entry<never>`）。传入令牌后，如果对应 ID 的条目不存在或不是 `pi.assistant` 类型，会安全返回 `undefined`，避免手写字符串比较和强制类型断言。
+
+## 3. 对话分叉：`root.fork(at, options, ctx)`
+
+在持久化转录本里，分叉不需要复制整个历史数组。调用：
+
+```ts
+const branch = await root.fork(
+	settled.answer,
+	{ ownership: { kind: "ownerless" } },
+	ctx,
+);
+await branch.submit({ type: "input", content: "尝试另一种实现路径" }, ctx);
+```
+
+会在存储中创建一条新的对话记录，记录 `parent: { conversationId: root.id, at: settled.answer }`，并把根对话的 `pi.agent` 配置与内置文档一并带入分叉点。此后：
+
+- 调用 `branch.entries({ order: "ascending" }, 50, undefined, ctx)` 会自动沿 `parent` 链拼接出“共享前缀 + 分叉自身的新条目”。
+- 根对话 `root` 与分叉 `branch` 拥有不同的 `conversationId`，后续各自的 `submit()` 互不干扰，非常适合“多方案对比”或“时间旅行回溯”。
+
+> [!PRACTICE]
+> 检出本节题目分支并完成 `examples/hello-pi-durable/harness/harness.ts` 中的 `runConversationForkExercise()`：
+>
+> ```bash
+> git checkout 14.1-learn
+> pnpm dev
+> ```
+>
+> 1. 在 `examples/hello-pi-durable/harness/harness.ts` 中补全 `runConversationForkExercise()`：完成第 1 轮共享对话后，在 `settled.answer` 处调用 `root.fork(settled.answer, { ownership: { kind: "ownerless" } }, ctx)` 创建分支，分别向 `root` 与 `branch` 提交不同的第 2 轮输入，读取各自回答并统计条目数；同时删除 `options` 参数上方临时的 `biome-ignore` 注释。
+> 2. 在 `examples/hello-pi-durable/harness/harness.test.ts` 中把 `it.skip` 改为 `it`。
+> 3. 运行验证命令，确认基础示范与 Fork 分叉隔离测试全部通过：
+>
+> ```bash
+> pnpm test:run -- examples/hello-pi-durable/harness/harness.test.ts
+> pnpm check
+> ```
+
+<LessonSolution slug="14.1-pi-durable-harness" tag="14.1-solution" />
