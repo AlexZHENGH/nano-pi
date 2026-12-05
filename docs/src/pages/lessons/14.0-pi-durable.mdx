@@ -1,0 +1,114 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "14. 使用 @earendil-works/pi-durable"
+description: "理解 @earendil-works/pi-durable 为何绕开 pi-agent-core 重构持久化编程模型，通过最小 Quick Start 与核心领域模型建立心智框架。"
+---
+
+第 4 章到第 9 章里，我们基于 `pi-agent-core` 构建了一套完整的 Coding Agent。但它的执行模型本质上是**内存态**的：`Agent` 在单个常驻进程里维护消息数组和工具循环，通过回调函数把事件推给终端。一旦进程在模型生成或工具执行中途崩溃、被云端无服务器平台驱逐，或者需要多端同时观测同一场对话，这套模型就会断在半路。
+
+`@earendil-works/pi-durable` **绕开了 `pi-agent-core`**，直接在 `pi-ai`（模型访问）、`chord`（上下文、事务文档与差分监听）和 `pi-telemetry`（遥测）之上重新定义了 Agent 的编程模型。它的核心约束只有一句话：**对话、模型回合、工具调用以及你自己的业务状态，都先通过单一提交线原子写入存储，再向外部可见**。进程在中途退出后，重新打开同一份存储就能从最近一个检查点继续推进。
+
+## 先看一段最小可运行代码
+
+下面这段代码完整跑通了“打开存储 → 创建根对话 → 提交用户输入 → 等待回答落盘”：
+
+```ts
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+	fauxAssistantMessage,
+	fauxProvider,
+} from "@earendil-works/pi-ai/providers/faux";
+import {
+	AssistantEntry,
+	createRegistry,
+	Harness,
+	MemoryStorage,
+} from "@earendil-works/pi-durable";
+
+const context = BACKGROUND_CONTEXT;
+
+const faux = fauxProvider();
+faux.setResponses([fauxAssistantMessage("巴黎。")]);
+const models = createModels();
+models.setProvider(faux.provider);
+
+const harness = await Harness.open(
+	new MemoryStorage(),
+	{ models, registry: createRegistry() },
+	context,
+);
+const root = await harness.root(context, {
+	agent: {
+		model: { provider: faux.getModel().provider, modelId: faux.getModel().id },
+	},
+});
+
+const submission = await root.submit(
+	{ type: "input", content: "法国的首都是哪里？" },
+	context,
+);
+const settled = await submission.wait(context);
+if (settled.status === "done" && settled.type === "input") {
+	const answer = await root.commit(
+		(tx) => tx.entry(AssistantEntry, settled.answer),
+		context,
+	);
+	console.log(answer?.model?.[0]);
+}
+await harness.close(context);
+```
+
+这几行代码背后发生了四件事：
+
+1. **`Harness.open()`** 在一份存储后端上打开持久化会话（`MemoryStorage` 保存在内存，生产环境可换为 SQLite 或 JSONL）。
+2. **`harness.root()`** 获取或首次创建保留的根对话，并把模型选择写入对话文档 `pi.agent`。对话本身是一份由不可变条目组成的转录本。
+3. **`root.submit()`** 原子写入一条 `pi.user` 条目并创建 `Submission` 凭证，同时调度内置的 `pi.generation` 任务去调用模型。
+4. **`submission.wait()`** 阻塞直到该提交结算为 `done`（带回助手回答的条目 ID）或 `unanswered`（带回失败原因）。每次异步调用都显式传入 Chord 的 `Context` 以传递取消信号与遥测 Span；取消 `wait()` 只取消等待本身，不会中止已经入队的持久化工作。
+
+## 核心领域模型
+
+因为编程模型从“内存循环”切换成了“持久化提交线 + 状态机”，`pi-durable` 引入了一组边界清晰的领域概念。按职责可以分成三层理解：
+
+### 1. 存储与提交层
+
+- **Harness**：一份已打开的存储加上调度 Agent 运行的宿主引擎。所有状态变更都排在一条串行原子提交线上，未落盘的普通变更不会对外暴露。
+- **Commit**：一笔原子写入事务。`conversation.commit((tx) => ...)` 可以在同一个事务里追加条目、修改文档、创建任务——要么全部落盘，要么全部回滚。
+- **Conversation**：一份带分叉谱系的转录本。`Conversation` 句柄本身无状态，比较两个句柄是否指向同一对话直接比较 `id`。
+
+> [!IMPORTANT]
+> 关于提交线有两条关键不变量：第一，**外部副作用绝不能放进 `commit()` 回调里**（调模型、执行工具、发网络请求都在事务外运行，事务内只做状态读写与检查点落盘）；第二，单提交线不意味着低吞吐——`Session` 支持 **Group Commit（组提交）**，回调逻辑按线串行，但多个无冲突提交的底层落盘会合并为一次批量 `Storage.commit(batches)`。
+- **Entry**：转录本中的单条不可变记录，内置类型包括用户输入（`pi.user`）、模型回复（`pi.assistant`）、工具结果（`pi.tool-result`）、提示词/工具变更（`pi.system`）、重置（`pi.reset`）与压缩摘要（`pi.compaction`），也允许业务定义自己的条目类型。
+- **Document**：与转录本并排存放的类型化 JSON 状态，在同一笔 `Commit` 中原子更新。内置文档包括对话配置（`pi.agent`）、供应商会话标识（`pi.provider`）、当前运行与流式进度（`pi.live`）、排队输入（`pi.inbox`）与用量统计（`pi.usage`）。
+
+### 2. 调度与执行层
+
+- **Submission**：提交给对话的一份持久化请求（用户输入、被动写入或续跑），提交方可以拿到句柄并 `wait()` 等待结算，也能通过 `requestId` 做到重启幂等去重。
+- **Task**：带阶段检查点的持久化状态机。每推进一个阶段就落盘一次检查点，进入 `waiting` 或 `sleeping` 后不占用任何内存调用栈，进程重启后从最新检查点续跑。每个任务都有明确的归属方（所属对话或父任务）。
+- **Turn 与 Run**：一次模型回复及其触发的工具调用构成一个 **Turn**；从接纳用户输入到最终给出回答（或失败结束）的若干个 Turn 构成一个 **Run**。Run 进行期间对话处于忙碌状态。
+
+一次带工具调用的用户输入，在条目与任务层面的完整流转如下：
+
+```text
+submit(input) → pi.user
+  pi.generation → pi.system（仅当提示词或工具变化时）, pi.assistant（含工具调用）
+    pi.tool × n → pi.tool-result × n（归属该 generation，父任务进入 waiting 等待）
+  pi.generation → pi.assistant（最终回答）→ submission done
+```
+
+### 3. 扩展与装配层
+
+- **Extension**：按名称打包的功能模块，可以声明工具、系统提示词段落、任务钩子、包装器以及自定义 `Task`。
+- **Registry**：当前进程已安装的扩展注册表。它可以在 Harness 运行期间热更新，新调度的任务会自动读取最新快照。
+- **Agent**：某条对话实际使用的运行配置（模型、思考等级、选中的扩展、启用的工具、指令与工作目录）。这些选择以名称形式持久化在 `pi.agent` 文档中，每次请求时再对照当前 `Registry` 解析出可执行对象。
+
+## 本章示例约定与路线
+
+本章示例放在 `examples/hello-pi-durable/` 下：**默认使用离线 Faux 模型**，保证零配置 `pnpm dev` 与测试确定性跑通；同时支持在 CLI 传入 `--live`（读取根目录 `.env` 中的 `NANO_PI_*` 变量）直接连接真实模型。共 6 节：
+
+- **14.1 用 Harness 提交对话与分叉**。跑通根对话提交、等待结算、增量监听，并动手实现从指定条目处分叉独立分支。
+- **14.2 实时流式输出与延迟落盘**。通过 `pi.live` 实时向终端流式输出文字，验证 `deferred` 延迟落盘如何抑制写放大，并用 `ConversationTranscript` 处理翻页与断线补洞。
+- **14.3 编写扩展、工具守卫与自定义文档**。用扩展组装工具、提示词段落与 `beforeTool` 拦截钩子，并在同一笔事务中写入业务自定义文档。
+- **14.4 用 SQLite 恢复任务与控制运行**。接入 SQLite 存储验证进程重启续跑，掌握忙碌对话的引导、拒绝、中止与重置。
+- **14.5 编排持久化任务图与接入遥测**。用 `defineTask()` 编排带等待检查点的父子任务图，并接入遥测观测完整 Trace 树。
+- **14.6 后台上下文压缩与溢出恢复**。配置三级压缩阈值体验非阻塞后台压缩与忙碌期手动 `compact()`，并演练上下文溢出自动重试与 `beforeCompact` 扩展钩子。
