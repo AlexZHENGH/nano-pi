@@ -141,9 +141,7 @@ export function ensureTelemetrySchema(db: SqliteDatabase): void {
  * 4. 若桶不存在：若 `buckets.size >= maxBuckets` 返回 `false`（表示背压丢弃）；否则创建新桶并返回 `true`。
  */
 export function recordMetricBucket(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	buckets: Map<string, PendingMetricBucket>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	input: {
 		readonly kind: "counter" | "upDownCounter" | "histogram";
 		readonly name: string;
@@ -154,8 +152,33 @@ export function recordMetricBucket(
 		readonly maxBuckets: number;
 	},
 ): boolean {
-	// TODO: 按 10 秒时间桶与规范化维度属性聚合 count/sum/min/max，超限时返回 false。
-	throw new Error("尚未实现 recordMetricBucket()");
+	const intervalMs = Math.floor(input.nowMs / METRIC_INTERVAL_MS) * METRIC_INTERVAL_MS;
+	const { cleaned, json } = canonicalAttributesJson(input.attributes);
+	const key = `${intervalMs}|${input.kind}|${input.name}|${json}`;
+
+	const existing = buckets.get(key);
+	if (existing) {
+		existing.count += 1;
+		existing.sum += input.value;
+		existing.min = Math.min(existing.min, input.value);
+		existing.max = Math.max(existing.max, input.value);
+		return true;
+	}
+
+	if (buckets.size >= input.maxBuckets) return false;
+	buckets.set(key, {
+		intervalMs,
+		name: input.name,
+		kind: input.kind,
+		unit: input.unit,
+		attributesJson: json,
+		attributes: cleaned,
+		count: 1,
+		sum: input.value,
+		min: input.value,
+		max: input.value,
+	});
+	return true;
 }
 
 /**
@@ -172,22 +195,79 @@ export function recordMetricBucket(
  *    - 删除 `started_ms < nowMs - retentionMs` 的旧 Span 与 `interval_ms < nowMs - retentionMs` 的旧指标。
  */
 export function flushBuffers(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	db: SqliteDatabase,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	pendingSpans: StoredSpan[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	buckets: Map<string, PendingMetricBucket>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: {
 		readonly nowMs: number;
 		readonly retentionMs: number;
 		readonly includePartialIntervals: boolean;
 	},
 ): void {
-	// TODO: 在 runSqliteTransaction 内批量写入 telemetry_spans、聚合合并 telemetry_metrics 并清理过期行。
-	void runSqliteTransaction;
-	throw new Error("尚未实现 flushBuffers()");
+	const spansToWrite = pendingSpans.splice(0, pendingSpans.length);
+	const bucketsToWrite: PendingMetricBucket[] = [];
+	for (const [key, bucket] of buckets) {
+		if (
+			options.includePartialIntervals ||
+			bucket.intervalMs + METRIC_INTERVAL_MS <= options.nowMs
+		) {
+			bucketsToWrite.push(bucket);
+			buckets.delete(key);
+		}
+	}
+
+	if (spansToWrite.length === 0 && bucketsToWrite.length === 0) return;
+
+	const cutoffMs = options.nowMs - options.retentionMs;
+	runSqliteTransaction(db, () => {
+		const insertSpan = db.prepare(`
+			INSERT OR IGNORE INTO telemetry_spans
+				(id, trace_id, parent_id, name, started_ms, ended_ms, status_json, is_error, attributes_json, events_json, links_json)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`);
+		for (const span of spansToWrite) {
+			insertSpan.run(
+				span.id,
+				span.traceId,
+				span.parentId ?? null,
+				span.name,
+				span.startedMs,
+				span.endedMs,
+				JSON.stringify(span.status),
+				span.status.status === "error" ? 1 : 0,
+				JSON.stringify(span.attributes),
+				JSON.stringify(span.events),
+				JSON.stringify(span.links),
+			);
+		}
+
+		const upsertMetric = db.prepare(`
+			INSERT INTO telemetry_metrics
+				(interval_ms, name, kind, unit, attributes_json, count, sum, min, max)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (interval_ms, name, kind, attributes_json) DO UPDATE SET
+				count = count + excluded.count,
+				sum = sum + excluded.sum,
+				min = MIN(min, excluded.min),
+				max = MAX(max, excluded.max)
+		`);
+		for (const bucket of bucketsToWrite) {
+			upsertMetric.run(
+				bucket.intervalMs,
+				bucket.name,
+				bucket.kind,
+				bucket.unit ?? null,
+				bucket.attributesJson,
+				bucket.count,
+				bucket.sum,
+				bucket.min,
+				bucket.max,
+			);
+		}
+
+		db.prepare("DELETE FROM telemetry_spans WHERE started_ms < ?").run(cutoffMs);
+		db.prepare("DELETE FROM telemetry_metrics WHERE interval_ms < ?").run(cutoffMs);
+	});
 }
 
 /** 将 SQLite 查出的 `telemetry_spans` 行反序列化为 `StoredSpan`。 */
@@ -230,13 +310,49 @@ export function querySqliteTrace(db: SqliteDatabase, traceId: string): StoredTra
  *    切片返回 `limit`（默认 20）条及下一页不透明 `cursor`。
  */
 export function querySqliteTraces(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	db: SqliteDatabase,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	query?: TraceQuery,
 ): { readonly traces: readonly StoredTrace[]; readonly cursor?: string } {
-	// TODO: 实现 SQLite Trace 分组、过滤与不透明游标分页查询。
-	throw new Error("尚未实现 querySqliteTraces()");
+	const rows = db.prepare("SELECT * FROM telemetry_spans ORDER BY started_ms ASC, id ASC").all();
+	const grouped = new Map<string, StoredSpan[]>();
+	for (const row of rows) {
+		const span = rowToStoredSpan(row);
+		const list = grouped.get(span.traceId);
+		if (list) list.push(span);
+		else grouped.set(span.traceId, [span]);
+	}
+
+	const traces: StoredTrace[] = [];
+	for (const [traceId, spans] of grouped) {
+		const earliest = spans[0];
+		if (query?.name !== undefined && earliest.name !== query.name) continue;
+		if (query?.errors === true && !spans.some((s) => s.status.status === "error")) continue;
+		if (query?.startMin !== undefined && earliest.startedMs < query.startMin) continue;
+		if (query?.startMax !== undefined && earliest.startedMs > query.startMax) continue;
+		if (query?.attributes) {
+			const entries = Object.entries(query.attributes);
+			const matched = spans.some((s) => entries.every(([k, v]) => s.attributes[k] === v));
+			if (!matched) continue;
+		}
+		traces.push({ traceId, spans });
+	}
+
+	traces.sort(
+		(a, b) => b.spans[0].startedMs - a.spans[0].startedMs || b.traceId.localeCompare(a.traceId),
+	);
+
+	const offset = query?.cursor
+		? Number(Buffer.from(query.cursor, "base64url").toString("utf8"))
+		: 0;
+	const limit = query?.limit ?? 20;
+	const sliced = traces.slice(offset, offset + limit);
+	const nextOffset = offset + sliced.length;
+	const cursor =
+		nextOffset < traces.length
+			? Buffer.from(String(nextOffset), "utf8").toString("base64url")
+			: undefined;
+
+	return cursor === undefined ? { traces: sliced } : { traces: sliced, cursor };
 }
 
 /**
@@ -248,13 +364,46 @@ export function querySqliteTraces(
  *    映射为 `StoredMetric[]` 返回。
  */
 export function querySqliteMetrics(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	db: SqliteDatabase,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	query: MetricQuery,
 ): readonly StoredMetric[] {
-	// TODO: 实现 SQLite telemetry_metrics 条件查询与属性过滤。
-	throw new Error("尚未实现 querySqliteMetrics()");
+	const conditions = ["name = ?"];
+	const params: Array<string | number> = [query.name];
+	if (query.startMin !== undefined) {
+		conditions.push("interval_ms >= ?");
+		params.push(query.startMin);
+	}
+	if (query.startMax !== undefined) {
+		conditions.push("interval_ms <= ?");
+		params.push(query.startMax);
+	}
+
+	const rows = db
+		.prepare(
+			`SELECT * FROM telemetry_metrics WHERE ${conditions.join(" AND ")} ORDER BY interval_ms ASC`,
+		)
+		.all(...params);
+
+	const results: StoredMetric[] = [];
+	const filterEntries = query.attributes ? Object.entries(query.attributes) : [];
+	for (const row of rows) {
+		const attributes = JSON.parse(String(row.attributes_json)) as SpanAttributes;
+		if (filterEntries.length > 0 && !filterEntries.every(([k, v]) => attributes[k] === v)) {
+			continue;
+		}
+		results.push({
+			intervalMs: Number(row.interval_ms),
+			name: String(row.name),
+			kind: String(row.kind) as StoredMetric["kind"],
+			...(row.unit !== null && row.unit !== undefined ? { unit: String(row.unit) } : {}),
+			attributes,
+			count: Number(row.count),
+			sum: Number(row.sum),
+			min: Number(row.min),
+			max: Number(row.max),
+		});
+	}
+	return results;
 }
 
 /**
