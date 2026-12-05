@@ -8,6 +8,7 @@ import {
 import {
 	AssistantEntry,
 	type CommitChange,
+	ConversationTranscript,
 	createRegistry,
 	type EntryRecord,
 	Harness,
@@ -346,18 +347,90 @@ export type TranscriptResumeResult = {
  * 依次完成历史翻页（`loadEarlier()`）、模拟断线重连（`transcript.resume`）与缺口补齐（`fillGap()`）。
  */
 export async function runTranscriptResumeExercise(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	options: LiveStreamOptions = {},
 ): Promise<TranscriptResumeResult> {
-	// 1. 准备 4 轮离线回复，打开 MemoryStorage + Harness 并获取 root 对话
-	// 2. 先提交并等待第 1、2 轮完成（此时转录本共 4 条条目）
-	// 3. 创建 ConversationTranscript((query, limit, c) => root.entries(query, limit, undefined, c), { pageSize: 2 })
-	// 4. 以小窗口 { min: 2, max: 3 } 挂载 watch1，调用 transcript.merge(watch1.value)：
-	//    检查是否出现 kind === "earlier" 占位项，并调用 transcript.loadEarlier(ctx) 补齐前 2 条，随后停止 watch1（模拟断线）
-	// 5. 断线期间继续在 root 上提交并等待第 3、4 轮完成（新增 4 条，超过窗口 max: 3）
-	// 6. 使用 root.watch(ctx, { ...transcript.resume, min: 2, max: 3 }) 重连 watch2 并调用 transcript.merge(watch2.value)：
-	//    检查是否出现 kind === "gap" 缺口项，循环调用 transcript.fillGap(gap, ctx) 补齐缺口并停止 watch2
-	// 7. 返回 { sawEarlierMarker, sawGapAfterReconnect, finalEntryCount, hasRemainingGapOrEarlier }
-	// TODO: 实现基于 ConversationTranscript 的历史翻页与断线缺口补齐流程
-	throw new Error("请完成 runTranscriptResumeExercise() 中的 TODO");
+	const ctx = BACKGROUND_CONTEXT;
+
+	// 1. 准备 4 轮脚本化回复并打开 Harness
+	const { models, modelRef } = createDurableModels({
+		live: options.live,
+		responses: [
+			fauxAssistantMessage("水星。"),
+			fauxAssistantMessage("金星。"),
+			fauxAssistantMessage("火星。"),
+			fauxAssistantMessage("木星。"),
+		],
+	});
+
+	const storage = new MemoryStorage();
+	const registry = createRegistry();
+	const harness = await Harness.open(storage, { models, registry }, ctx);
+
+	try {
+		const root = await harness.root(ctx, { agent: { model: modelRef } });
+
+		// 辅助函数：提交一轮输入并等待其结算完成
+		const submitTurn = async (content: string) => {
+			const sub = await root.submit({ type: "input", content }, ctx);
+			const settled = await sub.wait(ctx);
+			if (settled.status !== "done") {
+				throw new Error(`提交未完成，状态：${settled.status}`);
+			}
+		};
+
+		// 2. 先完成前 2 轮（共 4 条条目：2 条 user + 2 条 assistant）
+		await submitTurn("只用两个字说出一个太阳系行星的名称。");
+		await submitTurn("只用两个字说出另一个太阳系行星的名称。");
+
+		// 3. 创建客户端 ConversationTranscript，并挂载仅含最新 2 条的小窗口 watch1
+		const transcript = new ConversationTranscript(
+			(query, limit, c) => root.entries(query, limit, undefined, c),
+			{ pageSize: 2 },
+		);
+		const watch1 = await root.watch(ctx, { min: 2, max: 3 });
+		let view = transcript.merge(watch1.value);
+		const sawEarlierMarker = view.items.some((item) => item.kind === "earlier");
+
+		// 4. 向上翻页补齐更早历史，然后停止 watch1 模拟客户端断线
+		while (view.items.some((item) => item.kind === "earlier")) {
+			view = await transcript.loadEarlier(ctx);
+		}
+		await watch1.stop();
+
+		// 5. 断线期间服务端继续推进第 3、4 轮（新增 4 条条目，超过小窗口 max: 3）
+		await submitTurn("只用两个字说出第三个太阳系行星的名称。");
+		await submitTurn("只用两个字说出第四个太阳系行星的名称。");
+
+		// 6. 使用 transcript.resume 配合同样的小窗口重连，检测并补齐 gap 缺口
+		const watch2 = await root.watch(ctx, {
+			...transcript.resume,
+			min: 2,
+			max: 3,
+		});
+		view = transcript.merge(watch2.value);
+		const sawGapAfterReconnect = view.items.some((item) => item.kind === "gap");
+
+		while (true) {
+			const gap = view.items.find((item) => item.kind === "gap");
+			if (!gap) break;
+			view = await transcript.fillGap(gap, ctx);
+		}
+		await watch2.stop();
+
+		const finalEntryCount = view.items.filter(
+			(item) => item.kind === "entry",
+		).length;
+		const hasRemainingGapOrEarlier = view.items.some(
+			(item) => item.kind === "gap" || item.kind === "earlier",
+		);
+
+		return {
+			sawEarlierMarker,
+			sawGapAfterReconnect,
+			finalEntryCount,
+			hasRemainingGapOrEarlier,
+		};
+	} finally {
+		await harness.close(ctx);
+	}
 }

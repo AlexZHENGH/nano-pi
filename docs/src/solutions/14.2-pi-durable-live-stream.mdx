@@ -1,0 +1,31 @@
+本节解答在 `examples/hello-pi-durable/live-stream/live-stream.ts` 中完成了 `runTranscriptResumeExercise()`，并在 `examples/hello-pi-durable/live-stream/live-stream.test.ts` 中启用了对应的验收测试。
+
+## 关键实现
+
+1. **小窗口触发 `earlier` 与 `loadEarlier()`**：完成前 2 轮对话（4 条条目）后，以 `{ min: 2, max: 3 }` 挂载 `watch1`。首次 `transcript.merge(watch1.value)` 只拿到最新 2 条并带出 `before`，因此 `view.items` 头部自动插入 `earlier` 占位项；循环调用 `await transcript.loadEarlier(ctx)` 即可把前 2 条历史拉回客户端。
+2. **断线重连触发 `gap` 与 `fillGap()`**：停止 `watch1` 并在服务端新增 4 条条目（超过窗口上限 `max: 3`）后，用 `{ ...transcript.resume, min: 2, max: 3 }` 重连 `watch2`：
+
+```ts
+const watch2 = await root.watch(ctx, {
+	...transcript.resume,
+	min: 2,
+	max: 3,
+});
+view = transcript.merge(watch2.value);
+
+while (true) {
+	const gap = view.items.find((item) => item.kind === "gap");
+	if (!gap) break;
+	view = await transcript.fillGap(gap, ctx);
+}
+await watch2.stop();
+```
+
+`ConversationTranscript` 自动在断线前后条目之间插入 `gap` 占位项，循环调用 `fillGap(gap, ctx)` 后即可无遗漏补齐全部 8 条条目。
+
+## 验证命令
+
+```bash
+pnpm test:run -- examples/hello-pi-durable/live-stream/live-stream.test.ts
+pnpm check
+```
