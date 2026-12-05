@@ -1,0 +1,123 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "14.2 实时流式输出与延迟落盘"
+description: "通过 pi.live 实时向终端流式输出文字，验证 deferred 延迟落盘如何抑制写放大，并用 ConversationTranscript 处理历史翻页与断线缺口补齐。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiDurableLiveStreamDemo from "../../components/PiDurableLiveStreamDemo.tsx";
+
+上一节跑通了 `submit()` 到 `wait()` 的闭环，但如果真要基于 `pi-durable` 写一个 Coding Agent，立刻会遇到两个现实问题：
+
+1. **流式吐字时到底提交还是不提交？** 如果模型每吐一个 token 就写一次不可变 `Entry` 和 SQLite 事务，磁盘写放大会瞬间失控；如果完全不提交、等几十秒生成完才写，终端就会全程“卡住”。
+2. **客户端怎么承接长对话与断线重连？** `root.watch()` 默认只推送最新 50–100 条的滑动窗口（`ConversationWindow`），用户向上翻历史、或者断线重连漏掉消息时，渲染层该如何无缝拼接？
+
+`pi-durable` 用三件套把这两个问题一次解决：**`pi.live` 运行态文档**、**`deferred` 延迟落盘提交**与 **`ConversationTranscript` 客户端状态机**。
+
+## 流式帧如何“先上屏、后合并落盘”？
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 38
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Stream["模型流式吐字（token 块）"] --> Throttle["按 partialIntervalMs 节流写入 pi.live"]
+    Throttle --> Memory["Session 内存采纳（persistence: deferred）"]
+    Memory --> Watch["立刻推送 watch() -> 终端当场输出新增文字"]
+    Memory --> Hold["暂留内存，合并后续增量"]
+    Hold --> Flush["达到 persistWithinMs / 阶段边界 / close() 时统一刷盘"]
+    Stream --> Done["生成完成 -> 原子提交 pi.assistant 并清空 pi.live.generation"]
+    Done --> Watch
+    Done --> Flush
+```
+
+点击下方按钮，观察终端文字逐段上屏的同时，下方状态面板里“UI 内存帧数”持续增长（10 帧），而“Storage 定期合并落盘”仅按窗口刷盘 2 次，直到生成完成再原子落盘 `pi.assistant`：
+
+<PiDurableLiveStreamDemo client:load />
+
+## 1. 消费 `pi.live` 实时写屏幕，并验证 `deferred` 延迟落盘
+
+模型流式回复不会写入不可变转录本，而是节流更新内置文档 **`pi.live`（`LiveDoc`）** 中的 `generation.message`（工具执行期间的流式输出同样节流写入 `pi.live.tools[i].output`）。
+
+这些进度提交内部带有 `persistence: { kind: "deferred" }` 标记。只要一笔提交只修改满足 `history: "latest"` 且 `fork: "initial"` 的对话文档，Session 会**立刻在内存中采纳并通知所有 `watch()`**，但把真正的磁盘写入推迟并合并到以下时机：
+
+- 超过 `settings.progress.persistWithinMs`（**生产默认 `1000` 毫秒**，配合默认 `partialIntervalMs: 100` 毫秒，大约把 10 帧内存进度合并为 1 次磁盘写入；若显式设为 `Infinity` 才完全推迟到阶段边界或关闭时刷盘）；
+- 下一笔读或写该文档的普通提交（例如整轮结束原子提交 `pi.assistant`）；
+- `harness.close()` 关闭会话。
+
+在 `examples/hello-pi-durable/live-stream/live-stream.ts` 的 `runLiveStreamDemo()` 中，我们把节流与落盘窗口按比例缩小为 `partialIntervalMs: 25`、`persistWithinMs: 250`，以便在 1–2 秒内直观看到“UI 实时收到多帧思考与正文增量，同时 Storage 定期合并落盘几次（既防崩溃丢失进度，又显著减少写盘次数）”的效果。在 `watch.start()` 里每次拿到新的 `pi.live.generation.message` 就切出新增片段，立刻通过 `onThinkingDelta` / `onTextDelta` 上屏；同时挂载 `harness.observeCommits()` 记录真正写入 `Storage` 的提交：
+
+```ts
+let emittedLength = 0;
+watch.start(async (call) => {
+	if (call.kind !== "value") return;
+	const liveDoc = call.value.docs["pi.live"] as LiveState | undefined;
+	const partialText = extractLiveGenerationText(liveDoc);
+	if (partialText.length > emittedLength) {
+		const delta = partialText.slice(emittedLength);
+		emittedLength = partialText.length;
+		process.stdout.write(delta);
+	}
+});
+```
+
+> [!NOTE]
+> `deferred` 延迟落盘只用于“丢了也不影响最终一致性”的运行进度态（如 `pi.live`）。如果进程在流式生成中途崩溃，最多丢失最近约 `persistWithinMs` 内的打字机进度；重启后任务会从上一笔已原子落盘的检查点安全恢复，绝不会出现半条损坏的 `pi.assistant` 条目。
+
+## 2. 用 `ConversationTranscript` 处理历史翻页与断线补洞
+
+`root.watch(ctx, window)` 默认只推送最新 50 条条目（超出 100 条时丢弃最旧的）。需要完整历史滚动和断线续传的 UI 可以直接使用纯客户端状态机 `ConversationTranscript`：
+
+```ts
+const transcript = new ConversationTranscript(
+	(query, limit, c) => root.entries(query, limit, undefined, c),
+	{ pageSize: 2 },
+);
+
+// 1. 将每次 watch 帧合入客户端转录本，产出 items（entry / earlier / gap）
+let view = transcript.merge(watch.value);
+
+// 2. 若头部存在 earlier 占位项，向上翻页按需加载更早历史
+if (view.items[0]?.kind === "earlier") {
+	view = await transcript.loadEarlier(ctx);
+}
+
+// 3. 断线重连时把 transcript.resume 作为新 watch 的窗口参数
+const reconnected = await root.watch(ctx, {
+	...transcript.resume,
+	min: 2,
+	max: 3,
+});
+view = transcript.merge(reconnected.value);
+console.log(view.items.length);
+```
+
+当断线期间服务端新增条目超过窗口上限时，`merge()` 不会静默丢消息，而是在新旧条目之间插入一个 `{ kind: "gap", after, upTo }` 占位项；UI 只需调用 `await transcript.fillGap(gap, ctx)` 就能把漏掉的区间补齐。
+
+> [!PRACTICE]
+> 检出本节题目分支并完成 `examples/hello-pi-durable/live-stream/live-stream.ts` 中的 `runTranscriptResumeExercise()`：
+>
+> ```bash
+> git checkout 14.2-learn
+> pnpm dev
+> ```
+>
+> 运行 `pnpm dev` 可以看到终端实时逐段输出思考与正文，随后打印 Storage 落盘清单（流式中间帧被按 `persistWithinMs` 合并为少量定期落盘，远少于 UI 实时帧数）。接下来：
+>
+> 1. 在 `examples/hello-pi-durable/live-stream/live-stream.ts` 中补全 `runTranscriptResumeExercise()`：先完成 2 轮对话后用小窗口 `{ min: 2, max: 3 }` 挂载 `watch1` 并通过 `ConversationTranscript` 触发 `earlier` 与 `loadEarlier()`；停止 `watch1` 模拟断线并在服务端再推进 2 轮对话；用 `{ ...transcript.resume, min: 2, max: 3 }` 重连 `watch2`，检测 `gap` 并循环调用 `fillGap()` 补齐全部 8 条条目；同时删除 `options` 参数上方临时的 `biome-ignore` 注释。
+> 2. 在 `examples/hello-pi-durable/live-stream/live-stream.test.ts` 中把 `it.skip` 改为 `it`。
+> 3. 运行验证命令（也可执行 `pnpm dev --live` 连接真实模型观察流式输出）：
+>
+> ```bash
+> pnpm test:run -- examples/hello-pi-durable/live-stream/live-stream.test.ts
+> pnpm check
+> ```
+
+<LessonSolution slug="14.2-pi-durable-live-stream" tag="14.2-solution" />
