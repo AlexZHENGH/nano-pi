@@ -18,7 +18,7 @@ describe("pi-durable 扩展、工具守卫与自定义文档", () => {
 		expect(result.todos).toEqual([]);
 	});
 
-	it.skip("装入 beforeTool 守卫后，拦截 clear_todos 并返回 blocked 诊断，TodoDoc 数据完好", async () => {
+	it("装入 beforeTool 守卫后，拦截 clear_todos 并返回 blocked 诊断，TodoDoc 数据完好", async () => {
 		const result = await runGuardedTodoSession({
 			fauxOptions: {
 				tokensPerSecond: 200,
