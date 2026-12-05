@@ -1,0 +1,69 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "13.3 实现 nano-chord SQLite 遥测落盘与只读查询"
+description: "在 packages/nano-chord 中接入 nano-pi-telemetry，补齐 context 遥测衔接（withTelemetry / traceIn），实现缓冲批量落盘与 10 秒时间桶聚合的 createSqliteTelemetry 以及只读查询的 openTelemetryStore。"
+---
+import LessonSolution from "../../components/LessonSolution.astro";
+
+本节是第 13 章的收官课。我们在 `packages/nano-chord` 中接入 `nano-pi-telemetry` 工作区依赖，补齐 `nano-chord/context` 的 `withTelemetry()` / `traceIn()`，新增 `nano-chord/telemetry-sqlite` 与 `nano-chord/telemetry-sqlite/node` 两个子导出，并用 `12.3` 同款的 SQLite 落盘与离线诊断场景验收。
+
+## 缓冲落盘与只读诊断架构
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 36
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Hot["热路径 startSpan() / histogram.record()"] --> MemBuf["内存缓冲（pendingSpans + 10s metricBuckets）"]
+    MemBuf -. 超出 maxQueuedSpans .-> Drop["背压丢弃（droppedSpans / droppedMeasurements）"]
+    MemBuf --> Flush["flush()（仅刷已走完 10s 桶）"]
+    MemBuf --> Close["close()（连同未满 10s 桶全刷）"]
+    Flush --> Tx["runSqliteTransaction() 批量落盘 + 清理过期行"]
+    Close --> Tx
+    Tx --> DB["SQLite（telemetry_spans + telemetry_metrics）"]
+    DB --> RO["openTelemetryStore（readOnly: true）"]
+```
+
+## 三个核心实现点
+
+### 1. 10 秒时间桶聚合与背压保护（`recordMetricBucket` & `flushBuffers`）
+
+- 每次指标记录按 `intervalMs = Math.floor(nowMs / 10_000) * 10_000` 落入对应 10 秒时间桶，维度属性通过 `canonicalAttributesJson()` 按键名排序序列化为去重键，原地累加 `count`、`sum`、`min`、`max`；新桶数量达到 `maxBuckets` 时返回 `false` 触发背压计数。
+- `flushBuffers()` 在一笔 `runSqliteTransaction()` 内用 `INSERT OR IGNORE INTO telemetry_spans` 写入所有待刷盘 Span，用 `INSERT INTO telemetry_metrics ... ON CONFLICT DO UPDATE` 原子合并多批次落入同一 10 秒桶的指标行，并顺带清理早于 `nowMs - retentionMs` 的历史数据。
+
+### 2. SQLite Trace 过滤与不透明游标分页（`querySqliteTraces` & `querySqliteMetrics`）
+
+- `querySqliteTraces()` 按 `trace_id` 组装完整 `StoredTrace[]`，过滤 `name`、`errors: true`、`attributes` 与起止时间边界，按最早 Span 倒序排列并用 Base64URL 游标分页；
+- `querySqliteMetrics()` 按指标名与时间窗口查询 `telemetry_metrics`，反序列化 `attributes_json` 后筛选匹配维度属性的 `StoredMetric[]`。
+
+### 3. 只读模式并发打开（`openTelemetryStore`）
+
+- `openNodeSqliteDatabase(path, { readOnly: true })` 直接向 Node 内置 `DatabaseSync` 传入 `{ readOnly: true }` 且跳过写 WAL 的 PRAGMA，保证只读工具既不会创建空库，也不会与正在写入的 Agent 进程抢锁；
+- 打开后先查 `sqlite_master` 校验 `telemetry_spans` 与 `telemetry_metrics` 表是否存在，缺失则关闭连接并抛 `ChordError("not_found", ...)`；调用 `close()` 后继续查询抛出 `ChordError("closed", ...)`。
+
+> [!PRACTICE]
+>
+> 1. 检出练习分支并先运行一次基线测试，确认建表与 `withTelemetry` / `traceIn` 联动通过：
+>    ```bash
+>    git checkout -b practice/13.3 13.3-learn
+>    pnpm test:run examples/hello-nano-pi-telemetry/sqlite-store/sqlite-store.test.ts
+>    ```
+> 2. 打开 `packages/nano-chord/src/telemetry-sqlite.ts` 与 `telemetry-sqlite-node.ts`，依次补全 3 组核心 TODO（并删除对应的临时 `biome-ignore` 与占位语句）：
+>    - `recordMetricBucket()` 与 `flushBuffers()`：实现 10 秒指标桶聚合、背压丢弃、事务批量落盘与过期清理；
+>    - `querySqliteTraces()` 与 `querySqliteMetrics()`：实现过滤、倒序游标分页与指标查询；
+>    - `openTelemetryStore()`：实现只读打开、表校验与 `close()` 后拒绝读取。
+> 3. 将 `examples/hello-nano-pi-telemetry/sqlite-store/sqlite-store.test.ts` 中的 2 条 `it.skip` 改为 `it`，运行演示与验收测试：
+>    ```bash
+>    pnpm dev
+>    pnpm test:run examples/hello-nano-pi-telemetry/sqlite-store/sqlite-store.test.ts
+>    ```
+>    预期现象：`pnpm dev` 打印与 `12.3` 一致的 SQLite 落盘与诊断输出，且全部 3 条测试通过。
+
+<LessonSolution slug="13.3-nano-chord-telemetry-sqlite" tag="13.3-solution" />

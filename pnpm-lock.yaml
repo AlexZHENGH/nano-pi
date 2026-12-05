@@ -311,6 +311,9 @@ importers:
 
   examples/hello-nano-pi-telemetry:
     dependencies:
+      nano-chord:
+        specifier: workspace:*
+        version: link:../../packages/nano-chord
       nano-pi-telemetry:
         specifier: workspace:*
         version: link:../../packages/nano-pi-telemetry
@@ -408,6 +411,9 @@ importers:
       nano-pi-schema:
         specifier: workspace:*
         version: link:../nano-pi-schema
+      nano-pi-telemetry:
+        specifier: workspace:*
+        version: link:../nano-pi-telemetry
 
   packages/nano-pi-agent-core:
     dependencies:

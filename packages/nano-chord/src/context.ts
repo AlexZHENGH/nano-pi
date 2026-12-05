@@ -1,3 +1,10 @@
+import {
+	NOOP_TELEMETRY_CONTEXT,
+	type SpanOptions,
+	type TelemetryContext,
+	type TelemetrySpan,
+} from "nano-pi-telemetry";
+
 /**
  * 携带在 `Context` 上的强类型键。
  *
@@ -11,12 +18,13 @@ export type ContextKey<T> = {
 /**
  * 显式传递的不可变调用上下文（类似 Go `context.Context` 的键值链）。
  *
- * 11.1 先承载取消信号 `abortSignal` 与通用类型键 `value(key)`；
- * 遥测 Span（`telemetry`）在第 13 章 `nano-pi-telemetry` 接入。
+ * 承载取消信号 `abortSignal`、当前活跃的遥测 Span `telemetry` 与通用类型键 `value(key)`。
  */
 export type Context = {
 	/** 当上下文被取消时触发中断的信号；永不取消的根上下文中为 `undefined`。 */
 	readonly abortSignal: AbortSignal | undefined;
+	/** 当前调用链关联的活跃遥测上下文；未绑定时回退到 `NOOP_TELEMETRY_CONTEXT`。 */
+	readonly telemetry: TelemetryContext;
 	/** 按类型键向上回溯查找绑定的值；未绑定时返回 `undefined`。 */
 	value<T>(key: ContextKey<T>): T | undefined;
 	toString(): string;
@@ -26,12 +34,20 @@ const ABORT_SIGNAL_CONTEXT_KEY: ContextKey<AbortSignal | undefined> = Object.fre
 	token: Symbol("chord.abortSignal"),
 });
 
+const TELEMETRY_CONTEXT_KEY: ContextKey<TelemetryContext> = Object.freeze({
+	token: Symbol("chord.telemetry"),
+});
+
 abstract class BaseContext implements Context {
 	abstract value<T>(key: ContextKey<T>): T | undefined;
 	abstract toString(): string;
 
 	get abortSignal(): AbortSignal | undefined {
 		return this.value(ABORT_SIGNAL_CONTEXT_KEY);
+	}
+
+	get telemetry(): TelemetryContext {
+		return this.value(TELEMETRY_CONTEXT_KEY) ?? NOOP_TELEMETRY_CONTEXT;
 	}
 }
 
@@ -92,6 +108,29 @@ export function withContextValue<T>(
 	parent: Context = BACKGROUND_CONTEXT,
 ): Context {
 	return new ContextValue(parent, key, value);
+}
+
+/**
+ * 从父上下文派生一个携带指定遥测上下文的子上下文，不改变原有取消信号与其余键值。
+ */
+export function withTelemetry<T extends TelemetryContext>(
+	telemetry: T,
+	parent: Context = BACKGROUND_CONTEXT,
+): Context & { readonly telemetry: T } {
+	return withContextValue(TELEMETRY_CONTEXT_KEY, telemetry, parent) as Context & {
+		readonly telemetry: T;
+	};
+}
+
+/**
+ * 在当前 `context` 的遥测父级下启动一个子 Span，并把携带该子 Span 的派生 `Context` 传给 `fn`。
+ */
+export function traceIn<T>(
+	options: SpanOptions,
+	fn: (context: Context & { readonly telemetry: TelemetrySpan }) => T | Promise<T>,
+	parent: Context = BACKGROUND_CONTEXT,
+): Promise<T> {
+	return parent.telemetry.startSpan(options, (span) => fn(withTelemetry(span, parent)));
 }
 
 /**

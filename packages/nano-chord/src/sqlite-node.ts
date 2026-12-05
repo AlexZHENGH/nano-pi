@@ -26,18 +26,29 @@ export type SqliteDatabase = {
 	close(): void;
 };
 
+/** 打开 SQLite 数据库的可选配置。 */
+export type OpenNodeSqliteOptions = {
+	/** 为 `true` 时以 SQLite 只读模式打开（不建库、不写 WAL、不抢写锁）。 */
+	readonly readOnly?: boolean;
+};
+
 /**
  * 使用 Node 内置 `node:sqlite` 打开指定路径（或 `":memory:"`）的 SQLite 数据库。
  *
  * 按需动态导入 `node:sqlite`，避免纯内存场景触发 Node 实验特性警告；
- * 对磁盘文件数据库自动开启 WAL 日志模式与忙等待超时，提升并发读写的稳定性。
+ * 对可写磁盘文件数据库自动开启 WAL 日志模式与忙等待超时，提升并发读写的稳定性。
  */
-export async function openNodeSqliteDatabase(path: string): Promise<SqliteDatabase> {
+export async function openNodeSqliteDatabase(
+	path: string,
+	options: OpenNodeSqliteOptions = {},
+): Promise<SqliteDatabase> {
 	const { DatabaseSync } = await import("node:sqlite");
-	const raw = new DatabaseSync(path);
+	const raw = options.readOnly
+		? new DatabaseSync(path, { readOnly: true })
+		: new DatabaseSync(path);
 
-	// 磁盘文件数据库启用 WAL 模式与 5 秒忙等待；内存数据库不支持持久化 WAL。
-	if (path !== ":memory:") {
+	// 可写磁盘文件数据库启用 WAL 模式与 5 秒忙等待；只读或内存数据库不执行写 PRAGMA。
+	if (path !== ":memory:" && !options.readOnly) {
 		raw.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
 	}
 

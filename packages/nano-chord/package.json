@@ -10,7 +10,9 @@
 		".": "./src/index.ts",
 		"./context": "./src/context.ts",
 		"./delta": "./src/delta.ts",
-		"./sqlite/node": "./src/sqlite-node.ts"
+		"./sqlite/node": "./src/sqlite-node.ts",
+		"./telemetry-sqlite": "./src/telemetry-sqlite.ts",
+		"./telemetry-sqlite/node": "./src/telemetry-sqlite-node.ts"
 	},
 	"publishConfig": {
 		"exports": {
@@ -29,6 +31,14 @@
 			"./sqlite/node": {
 				"types": "./dist/sqlite-node.d.ts",
 				"import": "./dist/sqlite-node.js"
+			},
+			"./telemetry-sqlite": {
+				"types": "./dist/telemetry-sqlite.d.ts",
+				"import": "./dist/telemetry-sqlite.js"
+			},
+			"./telemetry-sqlite/node": {
+				"types": "./dist/telemetry-sqlite-node.d.ts",
+				"import": "./dist/telemetry-sqlite-node.js"
 			}
 		}
 	},
@@ -36,6 +46,7 @@
 		"build": "tsc -p tsconfig.build.json"
 	},
 	"dependencies": {
-		"nano-pi-schema": "workspace:*"
+		"nano-pi-schema": "workspace:*",
+		"nano-pi-telemetry": "workspace:*"
 	}
 }
