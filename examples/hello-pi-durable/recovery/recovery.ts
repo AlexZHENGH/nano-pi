@@ -7,8 +7,10 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import {
 	AssistantEntry,
+	ConversationBusy,
 	createRegistry,
 	Harness,
+	MemoryStorage,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createDurableModels, extractAssistantText } from "../shared/models.ts";
@@ -264,16 +266,113 @@ export type BusyControlResult = {
  * 3. `root.reset(handoff)` 写入 `pi.reset` 切出新上下文，同时完整保留历史转录本。
  */
 export async function runBusyControlExercise(): Promise<BusyControlResult> {
-	// 提示步骤：
-	// 1. 构造一个带手动 release 闸门的 FauxResponseStep 作为第 1 轮回复，第 2 轮回复给出高铁交通方案
-	// 2. 用 MemoryStorage 打开 Harness（可配置 settings: { followUpMode: "all" }），向 root 提交第 1 轮输入使其进入忙碌态
-	// 3. 忙碌期间依次：
-	//    - 提交 whenBusy: "reject" 并捕获 ConversationBusy
-	//    - 提交 whenBusy: "steer"（如“请优先考虑高铁，不要推荐自驾。”）
-	//    - 提交一条普通排队输入并立刻调用 withdrawnSub.abort(ctx) 撤回
-	// 4. 放行第 1 轮闸门，等待 firstSub 与 steerSub 均 settle 为 done，读出 steerSub 的回答文本
-	// 5. 调用 root.reset("新阶段交接：去程已定高铁，接下来只规划返程安排。", ctx)
-	// 6. 分别调用 root.context(ctx) 与 root.entries({ order: "ascending" }, 50, undefined, ctx) 收集结果并返回
-	// TODO: 实现忙碌对话控制（reject / steer / abort）与非破坏性 reset() 练习
-	throw new Error("请完成 runBusyControlExercise() 中的 TODO");
+	const ctx = BACKGROUND_CONTEXT;
+
+	// 1. 准备可控闸门：第 1 轮响应在 release() 前一直挂起，确保对话保持忙碌态
+	let releaseFirst!: () => void;
+	const firstHeld = new Promise<void>((resolve) => {
+		releaseFirst = resolve;
+	});
+	const slowFirst: FauxResponseStep = async () => {
+		await firstHeld;
+		return fauxAssistantMessage("可以先考虑自驾或高铁前往青岛。");
+	};
+
+	const { models, modelRef } = createDurableModels({
+		responses: [
+			slowFirst,
+			fauxAssistantMessage(
+				"已按你的引导改用高铁方案：建议乘坐高铁直达青岛站，省去堵车烦恼。",
+			),
+		],
+	});
+
+	// 2. 打开 MemoryStorage + Harness，提交第 1 轮输入让对话进入忙碌态
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{
+			models,
+			registry: createRegistry(),
+			settings: { followUpMode: "all" },
+		},
+		ctx,
+	);
+
+	try {
+		const root = await harness.root(ctx, { agent: { model: modelRef } });
+		const firstSub = await root.submit(
+			{ type: "input", content: "帮我规划周末去青岛的交通方式。" },
+			ctx,
+		);
+
+		// 3. 忙碌期间测试 whenBusy: "reject" 必须抛出 ConversationBusy
+		let rejectedBusy = false;
+		try {
+			await root.submit(
+				{
+					type: "input",
+					content: "仅在空闲时才允许提交。",
+					whenBusy: "reject",
+				},
+				ctx,
+			);
+		} catch (error) {
+			rejectedBusy = error instanceof ConversationBusy;
+		}
+
+		// 4. 提交 whenBusy: "steer" 引导消息，以及一条待撤回的排队输入
+		const steerSub = await root.submit(
+			{
+				type: "input",
+				content: "请优先考虑高铁，不要推荐自驾。",
+				whenBusy: "steer",
+			},
+			ctx,
+		);
+		const withdrawnSub = await root.submit(
+			{ type: "input", content: "顺便查下机票（稍后撤回）。" },
+			ctx,
+		);
+		const withdrawStatus = await withdrawnSub.abort(ctx);
+
+		// 5. 放行第 1 轮回答，等待首轮与 steer 轮均结算完成
+		releaseFirst();
+		const firstSettled = await firstSub.wait(ctx);
+		const steerSettled = await steerSub.wait(ctx);
+		await withdrawnSub.wait(ctx);
+
+		if (firstSettled.status !== "done" || steerSettled.status !== "done") {
+			throw new Error(
+				`提交未正常结算：first=${firstSettled.status}, steer=${steerSettled.status}`,
+			);
+		}
+		if (steerSettled.type !== "input") {
+			throw new Error("steerSettled 类型异常");
+		}
+		const steerEntry = await root.commit(
+			(tx) => tx.entry(AssistantEntry, steerSettled.answer),
+			ctx,
+		);
+
+		// 6. 执行非破坏性 reset()：切出新活跃上下文，同时保留全部原始转录本历史
+		await root.reset("新阶段交接：去程已定高铁，接下来只规划返程安排。", ctx);
+		const activeContext = await root.context(ctx);
+		const fullHistory = await root.entries(
+			{ order: "ascending" },
+			50,
+			undefined,
+			ctx,
+		);
+
+		return {
+			rejectedBusy,
+			withdrawStatus,
+			steerAnswer: extractAssistantText(steerEntry),
+			resetHeadKind: activeContext.head?.kind,
+			activeEntryCount: activeContext.entries.length,
+			totalHistoryEntries: fullHistory.items.length,
+		};
+	} finally {
+		await harness.close(ctx);
+	}
 }
