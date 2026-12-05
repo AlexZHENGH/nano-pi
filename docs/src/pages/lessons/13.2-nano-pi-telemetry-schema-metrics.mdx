@@ -1,0 +1,43 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "13.2 实现类型化 Schema 引擎、指标与 NOOP"
+description: "在 packages/nano-pi-telemetry 中实现零开销 NOOP 遥测上下文与编译期强类型 Schema 引擎（defineTelemetrySchema、createTypedSpanStarter、createTypedMetrics），并用 12.2 同款场景与编译期负向断言验收。"
+---
+import LessonSolution from "../../components/LessonSolution.astro";
+
+本节为 `packages/nano-pi-telemetry` 补齐另外两块核心能力：**零开销 NOOP 空实现**（`noop.ts`）与**编译期强类型 Schema / 指标引擎**（`schema.ts`），并在 `examples/hello-nano-pi-telemetry/schema-metrics/` 中用 `12.2` 同款断言与 `@ts-expect-error` 类型负向测试验收。
+
+## 关键类型推导拆解
+
+`schema.ts` 的核心魅力在于**运行期几乎只有十几行薄包装，全部词表约束都交给 TypeScript 编译器完成**。骨架中已经写定了四块关键类型工具：
+
+1. **字面量枚举推导（`AttributeDefinitionValue`）**：配合 `defineTelemetrySchema<const T>()` 的 `const` 泛型，当属性声明了 `values: ["interactive", "headless"]` 时，条件类型提取出精确联合 `"interactive" | "headless"`；否则退回基础类型 `string` / `number` / `boolean`。
+2. **精确属性约束（`ExactTelemetryAttributes<Expected, Actual>`）**：把调用方多传的未知键 `Exclude<keyof Actual, keyof Expected>` 映射为 `never`，因此即便通过变量传参，拼错字段名或塞入未声明键也会在 `tsc` 编译期直接报错。
+3. **跨 Schema 重名检测（`DuplicateTelemetrySpanNames` / `DuplicateMetricNames`）**：递归遍历传入的 Schema 元组，用 `Seen` 累积已见名称；若某份 Schema 与前面出现重名，返回冲突键名并在函数参数上触发直观的类型错误提示。
+4. **重载合成（`UnionToIntersection`）**：把所有 Span 名称对应的单个启动函数签名合并为交叉重载集，让 `startSpan("agent.turn", ...)` 与 `startSpan("tool.run", ...)` 各自推断出精确的属性与子 `span` 类型。
+
+## 运行时三处实现要点
+
+- **`NOOP_TELEMETRY_CONTEXT` / `NOOP_TELEMETRY_METRICS`**：所有工厂方法都返回预创建的冻结单例（`Object.freeze`），`startSpan()` 通过 `Promise.resolve().then(() => callback(NOOP_SPAN))` 透传业务回调（同时把同步抛错统一转为 Promise rejection）。
+- **`createTypedSpanStarter(telemetryContext, schemas)`**：返回一个函数 `(name, attributes, callback)`，内部调用 `telemetryContext.startSpan({ name, attributes }, (span) => callback(span, createTypedSpanStarter(span, schemas)))`，递归传递子启动器且不做任何运行时校验。
+- **`createTypedMetrics(metrics, schemas)`**：先收集所有 `schema.metrics` 元数据，再按指标名懒缓存 `counter` / `upDownCounter` / `histogram` 实例，首次创建时把 Schema 里的 `description`、`unit` 与直方图 `boundaries` 透传给底层 `TelemetryMetrics`。
+
+> [!PRACTICE]
+>
+> 1. 检出练习分支并先运行一次基线测试，确认 `@ts-expect-error` 编译期负向断言通过：
+>    ```bash
+>    git checkout -b practice/13.2 13.2-learn
+>    pnpm test:run examples/hello-nano-pi-telemetry/schema-metrics/schema-metrics.test.ts
+>    ```
+> 2. 打开 `packages/nano-pi-telemetry/src/noop.ts` 与 `schema.ts`，依次补全 3 处核心 TODO（并删掉临时的 `biome-ignore` 与占位语句）：
+>    - `noop.ts`：完成 `NOOP_TELEMETRY_METRICS`、`NOOP_TELEMETRY_PROPAGATION` 与 `NOOP_TELEMETRY_CONTEXT.startSpan()`；
+>    - `schema.ts`：完成 `createTypedSpanStarter()` 的递归子启动器包装；
+>    - `schema.ts`：完成 `createTypedMetrics()` 的元数据收集与懒缓存透传。
+> 3. 将 `examples/hello-nano-pi-telemetry/schema-metrics/schema-metrics.test.ts` 中的 2 条 `it.skip` 改为 `it`，运行演示与验收测试：
+>    ```bash
+>    pnpm dev
+>    pnpm test:run examples/hello-nano-pi-telemetry/schema-metrics/schema-metrics.test.ts
+>    ```
+>    预期现象：`pnpm dev` 打印与 `12.2` 一致的双模式对照结果，且全部 3 条测试通过。
+
+<LessonSolution slug="13.2-nano-pi-telemetry-schema-metrics" tag="13.2-solution" />
