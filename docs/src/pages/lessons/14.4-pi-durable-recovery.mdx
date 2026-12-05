@@ -1,0 +1,99 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "14.4 用 SQLite 恢复任务与控制运行"
+description: "用 openNodeSqliteStorage() 把对话与任务状态机落盘到 SQLite，掌握只读检查、requestId 幂等去重、resume() 重启续跑，以及忙碌对话的 reject / steer / abort 与非破坏性 reset。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiDurableRecoveryDemo from "../../components/PiDurableRecoveryDemo.tsx";
+
+第 8–9 章的 `pi-coding-agent` 用 JSONL 文件保存会话，但它只能记录**已经完成**的消息：如果进程在模型生成或工具执行中途退出，或者用户刚发出去一条排队消息还没来得及处理，重启之后这些运行态就全部消失了。
+
+`pi-durable` 把对话、提交凭证（`Submission`）、任务检查点（`Task`）与排队队列（`pi.inbox`）全部写入同一个持久化后端（例如 Node 内置 SQLite）。进程随时关闭或重启，都能无缝接着跑，同时支持对正在运行中的对话做精细控制。
+
+## 关闭、只读检查与重启续跑流程
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 38
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Run1["Run #1：提交带 requestId 的输入 -> 写入 SQLite"] --> Close["请求未完成时进程关闭"]
+    Close --> Disk["SQLite 保留 pending 任务与 placed 提交"]
+    Disk --> Reader["以 readOnly: true 重开 -> inspect() 只读检查"]
+    Disk --> Run2["Run #2：重开同一 SQLite"]
+    Run2 --> Dedup["重复提交同一 requestId -> 返回原 SubmissionId"]
+    Dedup --> Resume["harness.resume() -> 自动续跑直到 done"]
+```
+
+点击下方按钮，预览 SQLite 中途关闭续跑以及忙碌对话的 `reject` / `steer` / `abort` / `reset` 控制过程：
+
+<PiDurableRecoveryDemo client:load />
+
+## 1. 用 `openNodeSqliteStorage()` 落盘并实现重启续跑
+
+从 `@earendil-works/pi-durable/storage/sqlite/node` 引入 `openNodeSqliteStorage(dbPath)` 即可直接使用 Node 内置 SQLite（无需原生编译依赖）：
+
+```ts
+const storage = await openNodeSqliteStorage(dbPath);
+const harness = await Harness.open(storage, { models, registry }, ctx);
+const root = await harness.root(ctx);
+
+// 相同 requestId 在重启前后重复提交，都会返回同一条 Submission，不会重复提问
+const submission = await root.submit(
+	{ type: "input", content: firstPrompt, requestId: "weekend-trip-1" },
+	ctx,
+);
+harness.resume();
+const settled = await submission.wait(ctx);
+console.log(settled.status);
+```
+
+这里有三个关键设计：
+
+- **`readOnly: true` 旁路观测**：管理台或日志查看器可以用 `{ readOnly: true }` 打开同一个 SQLite 文件调用 `inspect()` 或 `watch()`。只读 Harness 绝不会触发恢复调度，也不会写入任何数据（误调写操作会抛出 `ReadOnlySession`）。
+- **`requestId` 幂等去重**：客户端或网关在超时重连后可能重发同一条用户消息。带上对话内唯一的 `requestId` 后，Storage 会直接返回已有的 `Submission`，彻底杜绝“重启一次重复问两遍”。
+- **`harness.resume()` 恢复调度**：重新打开 SQLite 后，之前被中断的任务处于 `pending` 状态；调用 `harness.resume()`（或任意会推进工作的 `submit()` / `wait()`）即可启动调度器继续推进未完成任务。
+
+> [!TIP]
+> 在本节运行 `pnpm dev` 时，SQLite 数据库会保留在 `examples/hello-pi-durable/output/session.sqlite`（已加入 `.gitignore`）。跑完后可以直接用 `sqlite3` 或可视化工具打开，查看 `conversations`、`entries`、`tasks`、`submissions`、`documents` 几张真实表里的落盘记录。
+
+## 2. 控制忙碌中的对话：`reject`、`steer`、`abort` 与 `reset`
+
+当一条对话正在执行 Run（`pi.live.run` 存在）时，它处于忙碌状态。此时新进来的提交可以通过 `whenBusy` 精确控制行为：
+
+- **默认（follow-up）**：进入 `pi.inbox` 排队，等当前 Run 彻底结束后再开启下一轮；
+- **`whenBusy: "reject"`**：不排队，立刻抛出 `ConversationBusy` 错误，适合“只允许空闲时触发”的自动化入口；
+- **`whenBusy: "steer"`**：作为引导消息进入 `pi.inbox`，在当前工具回合边界（或当前回答结束边界）优先注入，引导模型调整方向；
+- **`submission.abort(ctx)`**：在排队提交尚未被放入转录本前将其撤回，返回 `"aborted"`，后续 `wait()` 会结算为 `{ status: "unanswered", reason: "aborted" }`。
+
+当需要切换话题或开启新阶段时，调用 **`root.reset(handoff, ctx)`** 会追加一条 `pi.reset` 条目（带 `head: "self"`）。此后 `root.context(ctx)` 只从这条 `pi.reset` 开始构建模型上下文，但 `root.entries()` 里仍完整保留之前的全部不可变历史，做到**非破坏性重置**。
+
+> [!PRACTICE]
+> 检出本节题目分支并完成 `examples/hello-pi-durable/recovery/recovery.ts` 中的 `runBusyControlExercise()`：
+>
+> ```bash
+> git checkout 14.4-learn
+> pnpm dev
+> ```
+>
+> 此时 `pnpm dev` 会先完整跑通 SQLite 重启恢复示范并把数据库留在 `examples/hello-pi-durable/output/session.sqlite`，随后在 `runBusyControlExercise()` 处抛出 TODO 堆栈。接下来：
+>
+> 1. 在 `examples/hello-pi-durable/recovery/recovery.ts` 中引入 `ConversationBusy` 与 `MemoryStorage`，补全 `runBusyControlExercise()`：制造忙碌状态后依次验证 `whenBusy: "reject"` 捕获 `ConversationBusy`、`whenBusy: "steer"` 引导、对另一条排队提交调用 `abort()` 撤回，最后调用 `root.reset("新阶段交接：去程已定高铁，接下来只规划返程安排。", ctx)` 并校验 `root.context()` 与 `root.entries()`。
+> 2. 在 `examples/hello-pi-durable/recovery/recovery.test.ts` 中把 `it.skip` 改为 `it`。
+> 3. 运行验证命令（也可执行 `pnpm dev --live` 用真实模型验证 SQLite 跨重启上下文延续）：
+>
+> ```bash
+> pnpm dev
+> pnpm test:run -- examples/hello-pi-durable/recovery/recovery.test.ts
+> pnpm check
+> ```
+
+<LessonSolution slug="14.4-pi-durable-recovery" tag="14.4-solution" />
