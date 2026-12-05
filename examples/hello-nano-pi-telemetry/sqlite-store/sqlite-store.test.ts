@@ -45,7 +45,7 @@ describe("nano-chord/telemetry-sqlite 持久化遥测与只读查询", () => {
 		expect(memory.getSpans().map((s) => s.name)).toEqual(["root", "child"]);
 	});
 
-	it.skip("对照验收：复刻 12.3 SQLite 落盘、游标翻页、错误过滤与 10 秒指标桶聚合", async () => {
+	it("对照验收：复刻 12.3 SQLite 落盘、游标翻页、错误过滤与 10 秒指标桶聚合", async () => {
 		const result = await runSqliteTelemetryDemo();
 
 		expect(result.pagedDistinct).toBe(true);
@@ -61,7 +61,7 @@ describe("nano-chord/telemetry-sqlite 持久化遥测与只读查询", () => {
 		});
 	});
 
-	it.skip("对照验收：复刻 12.3 离线诊断、maxQueuedSpans 背压丢弃计数与 close() 后拒绝查询", async () => {
+	it("对照验收：复刻 12.3 离线诊断、maxQueuedSpans 背压丢弃计数与 close() 后拒绝查询", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "nano-telemetry-diag-test-"));
 		const dbPath = join(dir, "diag.db");
 		try {

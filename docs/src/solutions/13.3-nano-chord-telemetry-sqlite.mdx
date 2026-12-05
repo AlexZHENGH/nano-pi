@@ -1,0 +1,14 @@
+## 解答思路
+
+1. **`recordMetricBucket()` 与 `flushBuffers()`（10 秒聚合 + 背压 + 批量事务落盘）**：
+   - `recordMetricBucket()` 以 `Math.floor(nowMs / 10_000) * 10_000` 划分 10 秒窗口，使用规范化 JSON 键原地累加 `count`、`sum`、`min`、`max`，达到 `maxBuckets` 时返回 `false` 触发背压计数；
+   - `flushBuffers()` 仅在 `includePartialIntervals` 为真（即 `close()`）时刷出当前未满 10 秒的桶，否则只刷已走完的桶，并在单笔 `runSqliteTransaction()` 中执行 Span 插入、指标 `ON CONFLICT DO UPDATE` 聚合合并与 `retentionMs` 过期清理。
+2. **`querySqliteTraces()` 与 `querySqliteMetrics()`（过滤与游标分页）**：
+   - `querySqliteTraces()` 按 `trace_id` 组装 `StoredTrace[]` 后应用 `name`、`errors: true`、`attributes` 与时间范围过滤，按最早 Span 倒序排列并用 Base64URL 偏移游标切片；
+   - `querySqliteMetrics()` 按名称与区间条件查询 `telemetry_metrics`，反序列化 `attributes_json` 后按维度属性筛选。
+3. **`openTelemetryStore()`（SQLite 只读并发打开）**：
+   - 调用 `openNodeSqliteDatabase(path, { readOnly: true })` 打开只读连接，查询 `sqlite_master` 确认 `telemetry_spans` 与 `telemetry_metrics` 均存在，并在 `close()` 后拒绝任何后续查询。
+
+## 关键实现
+
+在 `packages/nano-chord/src/telemetry-sqlite.ts` 与 `packages/nano-chord/src/telemetry-sqlite-node.ts` 中完成上述 5 个函数（通过上方“解答代码”按钮可查看 `13.3-learn..13.3-solution` 的完整逐行差异）。

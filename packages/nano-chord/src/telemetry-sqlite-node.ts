@@ -19,15 +19,42 @@ export type SqliteTelemetryStore = TelemetryStore & {
  * 3. 返回实现 `findTraces`、`getTrace`、`findMetrics` 与 `close()` 的只读句柄；
  *    `close()` 调用后再执行任何查询均抛出 `ChordError("closed", ...)`。
  */
-export async function openTelemetryStore(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	path: string,
-): Promise<SqliteTelemetryStore> {
-	// TODO: 以只读模式打开 SQLite、校验遥测表存在、包装只读查询并在 close() 后拒绝后续读取。
-	void ChordError;
-	void openNodeSqliteDatabase;
-	void querySqliteMetrics;
-	void querySqliteTrace;
-	void querySqliteTraces;
-	throw new Error("尚未实现 openTelemetryStore()");
+export async function openTelemetryStore(path: string): Promise<SqliteTelemetryStore> {
+	const db = await openNodeSqliteDatabase(path, { readOnly: true });
+	const tables = db
+		.prepare(
+			"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('telemetry_spans', 'telemetry_metrics')",
+		)
+		.all();
+	if (tables.length < 2) {
+		db.close();
+		throw new ChordError("not_found", `文件不包含完整的遥测表结构：${path}`);
+	}
+
+	let closed = false;
+	const assertOpen = (): void => {
+		if (closed) {
+			throw new ChordError("closed", "只读遥测存储已关闭，无法继续查询");
+		}
+	};
+
+	return {
+		async findTraces(query) {
+			assertOpen();
+			return querySqliteTraces(db, query);
+		},
+		async getTrace(traceId) {
+			assertOpen();
+			return querySqliteTrace(db, traceId);
+		},
+		async findMetrics(query) {
+			assertOpen();
+			return querySqliteMetrics(db, query);
+		},
+		async close() {
+			if (closed) return;
+			closed = true;
+			db.close();
+		},
+	};
 }
