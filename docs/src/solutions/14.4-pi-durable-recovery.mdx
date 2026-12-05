@@ -1,0 +1,32 @@
+本节解答在 `examples/hello-pi-durable/recovery/recovery.ts` 中完成了 `runBusyControlExercise()`，并在 `examples/hello-pi-durable/recovery/recovery.test.ts` 中启用了对应的验收测试。
+
+## 关键实现
+
+1. **受控忙碌态**：用自定义 `FauxResponseStep` 挂起第 1 轮回复，让 `root` 在 `releaseFirst()` 调用前持续保持忙碌。
+2. **三项忙碌控制**：
+   - `whenBusy: "reject"` 立即拒绝并抛出 `ConversationBusy`；
+   - `whenBusy: "steer"` 进入 `pi.inbox` 等待边界注入，推动下一轮回答切到高铁方案；
+   - 对排队中的 `withdrawnSub` 调用 `await withdrawnSub.abort(ctx)`，在被放入转录本前直接撤回（返回 `"aborted"`）。
+3. **非破坏性 `reset()`**：
+
+```ts
+await root.reset("新阶段交接：去程已定高铁，接下来只规划返程安排。", ctx);
+const activeContext = await root.context(ctx);
+const fullHistory = await root.entries(
+	{ order: "ascending" },
+	50,
+	undefined,
+	ctx,
+);
+console.log(activeContext.head?.kind, fullHistory.items.length);
+```
+
+`root.context()` 的 `head.kind` 变为 `"pi.reset"` 且 `entries.length` 归为 `1`（仅新起点），而 `root.entries()` 仍完整保留全部 5 条不可变历史记录。
+
+## 验证命令
+
+```bash
+pnpm dev
+pnpm test:run -- examples/hello-pi-durable/recovery/recovery.test.ts
+pnpm check
+```

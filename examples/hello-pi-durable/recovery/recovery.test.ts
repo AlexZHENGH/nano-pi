@@ -22,7 +22,7 @@ describe("pi-durable SQLite 持久化恢复与忙碌控制", () => {
 		}
 	});
 
-	it.skip("忙碌期间正确执行 reject / steer / abort 撤回，且 reset() 切出新上下文同时保留完整历史", async () => {
+	it("忙碌期间正确执行 reject / steer / abort 撤回，且 reset() 切出新上下文同时保留完整历史", async () => {
 		const result = await runBusyControlExercise();
 
 		expect(result.rejectedBusy).toBe(true);
