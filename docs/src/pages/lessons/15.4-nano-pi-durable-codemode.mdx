@@ -1,0 +1,71 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "15.4 接入 pi-codemode 沙箱扩展"
+description: "理解现代化持久化 Harness 为何需要代码执行沙箱，将 @earendil-works/pi-codemode 接入 Registry 与 Session 提交线，实现嵌套工具守卫与持久化 store。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import NanoPiDurableCodemodeDemo from "../../components/NanoPiDurableCodemodeDemo.tsx";
+
+在 `15.3` 中，我们用标准 `CodingTools` 跑通了经典的“模型生成 → 工具调用 → 回传结果”循环。但一旦进入真实的代码库巡检、日志分析或批量重构，传统逐轮工具调用很快会撞上两堵墙：
+
+1. **上下文膨胀**：如果模型要检查 20 个源码文件里有没有 `TODO:`，传统模式下 20 份完整文件内容全部会作为 `ToolResultEntry` 塞进对话上下文，哪怕其中 18 个文件根本没有 `TODO:`；
+2. **多轮往返延迟**：每读一批文件就要等一次完整的 LLM 推理往返，链路长、费用高、速度慢。
+
+Pi 团队为此设计了独立的 **`@earendil-works/pi-codemode`**（零 Pi 依赖），并把它封装成 `pi-durable` 的标准沙箱扩展。它的核心思路非常现代：**与其让模型把 JSON 工具调用当“汇编指令”一条条发，不如让模型写一小段异步 JavaScript，在零权限的 QuickJS WASM 沙箱里一次性循环编排 `tools.*`，只把筛选后的 `text()` 输出与 `return` 值送回 LLM 上下文**。
+
+先看下面这个批量巡检与定点修复的演示：
+
+<NanoPiDurableCodemodeDemo client:load />
+
+## 为什么 `pi-codemode` 是现代持久化 Harness 的关键拼图
+
+把 `@earendil-works/pi-codemode` 接进 `nano-pi-durable` 后，可以看到现代 Harness 的四层协同是如何严丝合缝咬合在一起的：
+
+```mermaid
+flowchart TD
+  LLM["模型生成 JS 脚本"] -->|"调用 codemode 工具"| ToolTask["ToolTask (pi.tool)"]
+  ToolTask -->|"读取初始状态"| StoreDoc["CodemodeStoreDoc (Session 提交线)"]
+  ToolTask -->|"启动 Worker Thread"| Sandbox["CodemodeSandbox (QuickJS WASM)"]
+  Sandbox -->|"tools.read / tools.edit"| Bridge["bridgeToolsForCodemode(api)"]
+  Bridge -->|"api.executeTool() 派生子任务"| NestedTask["嵌套 ToolTask (ownership: task)"]
+  NestedTask -->|"参数校验 + beforeTool"| Guard["Registry 安全守卫链"]
+  Guard -->|放行| CodingTool["CodingTools 真实工具"]
+  Guard -->|拒绝| Err["抛出错误给脚本 try/catch"]
+  Sandbox -->|"ok: true + storeWrites"| Commit["原子写入 CodemodeStoreDoc"]
+```
+
+1. **零权限能力隔离**：`CodemodeSandbox` 在独立 Worker Thread 中运行编译成 WebAssembly 的 QuickJS 引擎，脚本内部既没有 `node:fs` 也没有 `process` 或 `fetch`；它唯一能做的事就是调用宿主显式注入的 `tools.<name>(args)`，并受 `timeoutMs` 与 `AbortSignal` 约束。
+2. **用 TypeScript 声明替代冗长 JSON Schema**：`pi-codemode` 提供的 `renderDeclarations()` 会把 `Registry` 里的工具自动渲染成紧凑的 `.d.ts` 函数签名，由 `section("codemode", ...)` 注入系统提示词。模型直接按熟悉的 TS 类型写 `await tools.read({ path })`，比阅读大段 JSON Schema 准确得多。
+3. **嵌套持久化子任务与统一守卫面（绝不绕过调度器与 `beforeTool`）**：沙箱里的每一次 `tools.<name>(args)` 嵌套调用都会回到宿主的 `bridgeToolsForCodemode(api)`，由 `api.executeTool(name, args, { signal })` 向 `Scheduler` 派生一个 `ownership: { kind: "task", taskId }` 归属于当前 `codemode` 父任务的持久化子 `ToolTask`（返回 `NestedToolExecutionResult`，不向对话提交线写入顶层 `ToolResultEntry`）。这既保证了子调用完整穿过参数校验与 `beforeTool` 守卫链（即使脚本里写 `await tools.read({ path: ".env" })` 依然会被 `workspace-guard` 拦下并抛错），又让外层 `codemode` 任务取消时自动级联取消所有嵌套子工具任务。
+4. **与持久化提交线的事务协同**：脚本里调用 `store(key, value)` 写入的变更不会中途散落落盘，而是由沙箱收集为 `result.storeWrites`（`{ set, delete }`）。**只有当脚本 `result.ok === true` 时**，宿主才通过 `ctx.session.commit()` 将其原子合并进 `CodemodeStoreDoc`（配置了 `history: "rewindable"` 与 `fork: "asOf"`）。如果脚本中途抛错，`storeWrites` 直接丢弃；如果对话从某个提交点分叉，子对话自动继承那一刻的 `store` 快照。
+
+## 把沙箱桥接到 `Registry` 与 `Session`
+
+`packages/nano-pi-durable/src/codemode/codemode.ts` 已经实现好 `CodemodeStoreDoc`、TS 声明注入、`CodemodeSandbox` 生命周期管理与输出格式化。本课把最关键的两段桥接逻辑留在了 `packages/nano-pi-durable/src/codemode/bridge.ts`：
+
+- **`bridgeToolsForCodemode(api)`**：从 `api.registry.tools()` 过滤掉 `codemode` 自身（防止递归自调用），把其余已注册工具包装成 `CodemodeTool[]`，在嵌套 `execute(rawArgs, { signal })` 中调用 `api.executeTool(tool.name, normalizedArgs, { signal })` 派生归属于父任务的嵌套子 `ToolTask`（遇 `isError: true` 时抛错）。
+- **`applyCodemodeStoreWrites(current, writes)`**：在不修改原对象的前提下，先按 `writes.delete` 删除键，再按 `writes.set` 写入新值，返回供 `tx.setDoc(CodemodeStoreDoc, next, conversationId)` 落盘的新快照。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/15.4 15.4-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-durable/codemode/codemode.test.ts` 中把两条 `it.skip` 改为 `it`，运行 `pnpm test:run` 观察它们因缺少沙箱桥接与状态合并而失败。
+>
+> 补全 `packages/nano-pi-durable/src/codemode/bridge.ts` 中的两个函数：
+>
+> 1. `bridgeToolsForCodemode(api)`：排除 `codemode` 自身，将工具包装为 `CodemodeTool[]`，并在嵌套调用中通过 `api.executeTool(tool.name, normalizedArgs, { signal })` 派生子 `ToolTask`（遇 `isError: true` 时抛出含原因的 `Error`，否则返回 `output`）；
+> 2. `applyCodemodeStoreWrites(current, writes)`：不可变拷贝 `current`，依次应用 `writes.delete` 与 `writes.set` 后返回新对象。
+>
+> 完成后删除两处 TODO 与对应的 `biome-ignore` 注释，运行测试与本地示例观察 QuickJS 沙箱的批量扫描、`.env` 拦截、`CodemodeStoreDoc` 持久化与 `src/config.ts` 的真实 diff：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="15.4-nano-pi-durable-codemode" tag="15.4-solution" />
