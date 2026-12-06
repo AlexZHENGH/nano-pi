@@ -1,0 +1,59 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "15.6 实现 SQLite 存储与遥测集成"
+description: "基于 nano-chord/sqlite/node 实现单文件 SQLite 持久化存储与崩溃恢复，并接入 nano-pi-telemetry 完成 content-free 全链路追踪。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import NanoPiDurableSqliteTelemetryDemo from "../../components/NanoPiDurableSqliteTelemetryDemo.tsx";
+
+这是全书的收官课。前面五课我们都在 `MemoryStorage` 上验证了提交线、任务状态机、`Harness`、`CodingTools`、`pi-codemode` 沙箱以及双窗口流式合并；现在我们把最后两块生产拼图接进来：
+
+1. **单文件 SQLite 持久化后端**（复用第 11 章实现的 `nano-chord/sqlite/node`）：让所有提交真正落到磁盘文件 `examples/hello-nano-pi-durable/output/session.sqlite`，支持进程中途崩溃后重开 `resume()` 续跑，也支持 `{ readOnly: true }` 无锁只读检视现场；
+2. **内容无关的全链路遥测**（复用第 13 章实现的 `nano-pi-telemetry` 与 `renderTrace()`）：在 `GenerationTask` 与 `ToolTask` 上打下结构化 Span，既能看清每一次生成与工具调用的耗时和状态，又严格保证用户 prompt 与模型回复正文绝不泄露到遥测属性中。
+
+<NanoPiDurableSqliteTelemetryDemo client:load />
+
+## 五张规范化 SQLite 表与 `BEGIN IMMEDIATE` 原子提交
+
+`packages/nano-pi-durable/src/storage/sqlite.ts` 直接复用 `nano-chord/sqlite/node` 的 `openNodeSqliteDatabase()`（自动开启 WAL 模式与 5 秒 `busy_timeout`），并将 `CommitBatch` 映射到五张清晰的数据表：
+
+| 表名 | 职责 | 关键字段 |
+| --- | --- | --- |
+| `meta` | 保存全局单调提交号 | `key = 'commit'`, `value` |
+| `conversations` | 对话元数据与分叉血缘 | `id`, `parent_id`, `fork_commit`, `created_at_commit` |
+| `entries` | 不可变追加的对话条目 | `seq`, `id`, `conversation_id`, `type`, `data_json`, `commit_num` |
+| `doc_revisions` | 文档版本与 `nano-chord/delta` 补丁 | `doc_name`, `scope_key`, `history`, `commit_num`, `value_json`, `ops_json` |
+| `tasks` | 持久化任务状态机记录 | `id`, `kind`, `status`, `phase`, `wait_json`, `ownership_json` |
+
+执行 `applyCommit(batch)` 时，必须先校验 `readOnly === false`，再用 `BEGIN IMMEDIATE` 开启独占写事务：先校验 `batch.commit === currentCommit + 1`，再依次写入 5 张表并推进 `meta.commit`，最后 `COMMIT`；任何一步抛错都在 `catch` 中 `ROLLBACK`，确保磁盘永远不会留下半截提交。
+
+## 为什么遥测要坚持 content-free
+
+在 `packages/nano-pi-durable/src/harness/telemetry.ts` 中，`traceDurableOperation()` 将异步操作包装进 `telemetry.startSpan({ name, attributes })`。与第 12–14 章一致，我们严格遵守 **content-free** 原则：
+
+- 只在属性中记录结构化元数据：`durable.conversation_id`、`durable.task_id`、`durable.provider`、`durable.model_id`、`durable.stop_reason`、`durable.tool_name`、`durable.tool_is_error`；
+- 绝不把用户输入、思考过程、回复正文或源码文件内容写入 Span 属性——内容审计交给持久化的 SQLite `entries` 表，性能与故障定位交给遥测 Span，各司其职。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/15.6 15.6-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-durable/sqlite-telemetry/sqlite-telemetry.test.ts` 中把两条 `it.skip` 改为 `it`，运行 `pnpm test:run` 观察它们因未实现 SQLite 加载/落盘与遥测包装而失败。
+>
+> 补全以下两处实现：
+>
+> 1. `packages/nano-pi-durable/src/storage/sqlite.ts` 中 `NodeSqliteStorage` 的 `load()`（从 5 张表还原 `StorageSnapshot`）与 `applyCommit()`（校验只读模式，在 `BEGIN IMMEDIATE ... COMMIT` 事务内原子写入并支持失败 `ROLLBACK`）；
+> 2. `packages/nano-pi-durable/src/harness/telemetry.ts` 中的 `traceDurableOperation()`（未传入 `telemetry` 时直通执行；传入时通过 `telemetry.startSpan()` 包装执行，并设置 `ok` / `error` 状态）。
+>
+> 完成后删除 TODO 与对应的 `biome-ignore` 注释，运行测试与本地示例；跑完后可以直接打开终端里打印的 `examples/hello-nano-pi-durable/output/session.sqlite` 检视 5 张表的真实数据：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="15.6-nano-pi-durable-sqlite-telemetry" tag="15.6-solution" />
