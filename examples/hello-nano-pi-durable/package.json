@@ -7,7 +7,8 @@
 		"dev:scheduler": "node scheduler/cli.ts",
 		"dev:harness": "node harness/cli.ts",
 		"dev:codemode": "node codemode/cli.ts",
-		"dev": "pnpm run dev:codemode"
+		"dev:live-stream": "node live-stream/cli.ts",
+		"dev": "pnpm run dev:live-stream"
 	},
 	"dependencies": {
 		"nano-chord": "workspace:*",

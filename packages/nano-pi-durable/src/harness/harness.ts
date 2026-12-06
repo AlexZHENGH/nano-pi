@@ -32,6 +32,7 @@ import type {
 	Transaction,
 } from "../types.ts";
 import { AgentDoc, type AgentState } from "./agent.ts";
+import { type LiveListener, LiveStreamHub, type LiveStreamOptions } from "./live.ts";
 import { buildSystemPrompt, createRegistry, runRegisteredTool } from "./registry.ts";
 import { Scheduler } from "./scheduler.ts";
 import { decideSubmissionAdmission } from "./submissions.ts";
@@ -73,6 +74,8 @@ const SubmissionStateDoc = defineDoc<ConversationSubmissionState>("pi.submission
 export type HarnessOpenOptions = {
 	readonly models: Models;
 	readonly registry?: Registry;
+	/** 实时流式推送与延迟落盘配置；传入后启用 `pi.live` 延迟落盘合并器。 */
+	readonly live?: LiveStreamOptions;
 	/** 可选的流式事件观察回调，便于 CLI 实时渲染 `[Thinking]` 与 `[Assistant]` 输出。 */
 	readonly onStreamEvent?: (conversationId: ConversationId, event: AssistantMessageEvent) => void;
 };
@@ -265,6 +268,7 @@ export class Harness {
 	readonly scheduler: Scheduler;
 	readonly registry: Registry;
 	private readonly models: Models;
+	private readonly liveHub?: LiveStreamHub;
 	private readonly onStreamEvent?: (
 		conversationId: ConversationId,
 		event: AssistantMessageEvent,
@@ -278,6 +282,7 @@ export class Harness {
 		this.scheduler = new Scheduler(session);
 		this.models = options.models;
 		this.registry = options.registry ?? createRegistry();
+		this.liveHub = options.live ? new LiveStreamHub(session, options.live) : undefined;
 		this.onStreamEvent = options.onStreamEvent;
 
 		// 1. 内置模型生成任务：流式调用 nano-pi-ai 并把完整 AssistantEntry 原子落盘。
@@ -304,8 +309,33 @@ export class Harness {
 						signal: runtime.signal,
 					});
 
-					for await (const event of stream) {
-						this.onStreamEvent?.(conversationId, event);
+					let liveThinking = "";
+					let liveText = "";
+					try {
+						for await (const event of stream) {
+							this.onStreamEvent?.(conversationId, event);
+							if (this.liveHub) {
+								if (event.type === "thinking_delta") {
+									liveThinking += event.delta;
+									this.liveHub.push(conversationId, {
+										active: true,
+										thinking: liveThinking,
+										text: liveText,
+									});
+								} else if (event.type === "text_delta") {
+									liveText += event.delta;
+									this.liveHub.push(conversationId, {
+										active: true,
+										thinking: liveThinking,
+										text: liveText,
+									});
+								}
+							}
+						}
+					} finally {
+						if (this.liveHub) {
+							await this.liveHub.finish(conversationId);
+						}
 					}
 
 					const finalMessage = await stream.result();
@@ -633,6 +663,14 @@ export class Harness {
 			);
 		}, ctx);
 		return this.wrapConversation(id);
+	}
+
+	/** 订阅指定对话的 `pi.live` 高频内存实时帧（需在 `Harness.open()` 时传入 `live` 选项）。 */
+	watchLive(conversationId: ConversationId, listener: LiveListener): () => void {
+		if (!this.liveHub) {
+			throw new Error("未启用实时流式选项，请在 Harness.open() 中传入 live 配置。");
+		}
+		return this.liveHub.watch(conversationId, listener);
 	}
 
 	/** 关闭调度器与底层持久化存储。 */

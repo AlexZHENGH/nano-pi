@@ -40,6 +40,18 @@ export {
 	type SubmitInput,
 } from "./harness/harness.ts";
 export {
+	LiveDoc,
+	type LiveFrame,
+	type LiveListener,
+	type LiveState,
+	LiveStreamHub,
+	type LiveStreamOptions,
+} from "./harness/live.ts";
+export {
+	DeferredCoalescer,
+	type DeferredCoalescerOptions,
+} from "./harness/live-coalescer.ts";
+export {
 	BUILTIN_TASKS,
 	buildSystemPrompt,
 	createRegistry,
@@ -57,6 +69,11 @@ export {
 	type ToolTaskInput,
 	type ToolTaskResult,
 } from "./harness/tool.ts";
+export {
+	ConversationTranscript,
+	type TranscriptOptions,
+} from "./harness/transcript.ts";
+export { reconcileTranscriptGap } from "./harness/transcript-gap.ts";
 export type {
 	AnyTask,
 	AnyToolRegistration,
