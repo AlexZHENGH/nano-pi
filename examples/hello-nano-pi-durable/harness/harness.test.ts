@@ -10,7 +10,7 @@ import { expect, it } from "vitest";
 import { createScriptedModels } from "../shared/models.ts";
 import { runHarnessCodingDemo } from "./harness.ts";
 
-it.skip("CodingTools 真实修改工作区文件并产出 diff，beforeTool 守卫拦截 .env 读取", async () => {
+it("CodingTools 真实修改工作区文件并产出 diff，beforeTool 守卫拦截 .env 读取", async () => {
 	const result = await runHarnessCodingDemo({ chunkDelayMs: 1 });
 
 	expect(result.thinkingSeen).toBe(true);
@@ -26,7 +26,7 @@ it.skip("CodingTools 真实修改工作区文件并产出 diff，beforeTool 守�
 	expect(result.finalAnswer).toContain("8080");
 });
 
-it.skip("支持 requestId 幂等去重、whenBusy reject/steer 与 abort 中断", async () => {
+it("支持 requestId 幂等去重、whenBusy reject/steer 与 abort 中断", async () => {
 	const ctx = BACKGROUND_CONTEXT;
 	const bundle = createScriptedModels(
 		[
@@ -112,7 +112,7 @@ it.skip("支持 requestId 幂等去重、whenBusy reject/steer 与 abort 中断"
 	await harness2.close(ctx);
 });
 
-it.skip("reset(handoff) 非破坏性重置上下文，历史条目仍完整保留在提交线中", async () => {
+it("reset(handoff) 非破坏性重置上下文，历史条目仍完整保留在提交线中", async () => {
 	const ctx = BACKGROUND_CONTEXT;
 	let observedMessageCount = 0;
 	let observedHandoff = "";

@@ -1,0 +1,11 @@
+import { Code } from "astro:components";
+import submissionsSource from "../../../packages/nano-pi-durable/src/harness/submissions.ts?raw";
+import toolSource from "../../../packages/nano-pi-durable/src/harness/tool.ts?raw";
+
+`runBeforeToolHooks()` 按注册顺序串行执行 `ToolTask` 挂接的守卫钩子，遇到首个拒绝决策立即短路返回；`decideSubmissionAdmission()` 则严格按“`requestId` 幂等复用 → 对话空闲启动 → 忙碌时按 `whenBusy` 分发或抛出 `ConversationBusy`”的优先级求值。
+
+<Code code={toolSource} lang="ts" />
+
+<Code code={submissionsSource} lang="ts" />
+
+启用 `examples/hello-nano-pi-durable/harness/harness.test.ts` 中的三条测试后运行 `pnpm test:run` 与 `pnpm dev`，即可观察 `CodingTools` 真实修改工作区文件、`.env` 安全守卫拦截、并发控制与非破坏性 `reset(handoff)` 的完整效果。

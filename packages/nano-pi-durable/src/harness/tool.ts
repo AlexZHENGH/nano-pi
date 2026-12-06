@@ -50,12 +50,15 @@ export const ToolTask = defineTask<ToolTaskInput, null, ToolTaskResult, ToolHook
  * - 全部钩子均返回 `{ allow: true }`（或钩子列表为空）时，返回 `{ allow: true }`。
  */
 export async function runBeforeToolHooks(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	hooks: readonly BeforeToolHook[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	call: ToolCallInvocation,
 ): Promise<BeforeToolDecision> {
 	// 逐个执行 beforeTool 钩子，遇拒绝立即短路返回。
-	// TODO: 实现 beforeTool 守卫链的串行求值与短路拦截
-	throw new Error("请先实现 runBeforeToolHooks() 中的工具守卫拦截链。");
+	for (const hook of hooks) {
+		const decision = await hook(call);
+		if (!decision.allow) {
+			return decision;
+		}
+	}
+	return { allow: true };
 }

@@ -1,4 +1,3 @@
-// biome-ignore lint/correctness/noUnusedImports: 完成 TODO 后删除这一行
 import { ConversationBusy } from "../errors.ts";
 import type { ConversationId } from "../types.ts";
 import type { SubmissionAdmissionDecision, WhenBusyPolicy } from "./types.ts";
@@ -15,16 +14,27 @@ import type { SubmissionAdmissionDecision, WhenBusyPolicy } from "./types.ts";
  *    - `whenBusy === "queue"`：返回 `{ kind: "queue" }`。
  */
 export function decideSubmissionAdmission(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	conversationId: ConversationId,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	existingSubmissionId: string | undefined,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	activeSubmissionId: string | undefined,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	whenBusy: WhenBusyPolicy,
 ): SubmissionAdmissionDecision {
-	// 先做 requestId 幂等判断，再在对话忙碌时按 whenBusy 策略分发或拒绝。
-	// TODO: 实现提交入口的 requestId 幂等去重与 whenBusy 分发策略
-	throw new Error("请先实现 decideSubmissionAdmission() 中的幂等与并发控制策略。");
+	// 1. 优先按 requestId 幂等复用已有提交，避免网络重试触发并发冲突。
+	if (existingSubmissionId !== undefined) {
+		return { kind: "reuse", submissionId: existingSubmissionId };
+	}
+
+	// 2. 当前对话空闲时直接启动新回合。
+	if (activeSubmissionId === undefined) {
+		return { kind: "start" };
+	}
+
+	// 3. 当前对话忙碌时按 whenBusy 策略拒绝、转向或排队。
+	if (whenBusy === "reject") {
+		throw new ConversationBusy(conversationId);
+	}
+	if (whenBusy === "steer") {
+		return { kind: "steer", targetSubmissionId: activeSubmissionId };
+	}
+	return { kind: "queue" };
 }
