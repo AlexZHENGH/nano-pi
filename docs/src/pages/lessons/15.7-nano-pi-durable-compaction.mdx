@@ -1,0 +1,109 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "15.7 持久化上下文压缩"
+description: "在 nano-pi-durable 中实现三阶段持久化 CompactionTask、保护工具配对的切点选择、并发落盘的过时判定（stale）、上下文溢出自动重试与 beforeCompact 扩展钩子。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import NanoPiDurableCompactionDemo from "../../components/NanoPiDurableCompactionDemo.tsx";
+
+在 `15.1`–`15.6` 中，我们已经搭建好了 `nano-pi-durable` 的单调提交线、任务状态机调度器、对话执行总控、Codemode 沙箱、双窗口延迟落盘与 SQLite 遥测。但要让这套持久化运行时真正具备长会话生存能力、在核心功能上对齐并超越第 9 章（`9.3`）的同步会话压缩，还差最后一块拼图：**持久化上下文压缩（`CompactionTask`）**。
+
+这一节会把前面所有核心原语串在一起：
+
+1. **不可变条目与视图截断**：新增 `CompactionEntry`（`pi.compaction`），只追加不删改，`buildCompactedView()` 沿着 `firstKeptEntryId` 指针重建模型可见上下文；
+2. **三阶段“副作用三明治”**：内置 `CompactionTask` 拆成 `select`（事务）→ `summarize`（事务外调钩子/摘要模型）→ `place`（事务内校验过时并落盘）；
+3. **三级触发与溢出兜底**：在 `TurnTask` 中集成后台非阻塞压缩、阻塞阈值压缩与 `prompt is too long` 溢出自动重试；
+4. **扩展可编程**：为 `CompactionTask` 暴露 `beforeCompact` 钩子，允许业务扩展通过 `hook(CompactionTask, { beforeCompact })` 自定义摘要或拒绝压缩。
+
+## 三阶段状态机与并发冲突消解
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 36
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Select["1. select 阶段（事务内）：调用 selectCompactionCut() 选定安全切点"] --> HasCut{"存在可摘要条目?"}
+    HasCut -- 否 --> Skip["complete(status: 'skipped')"]
+    HasCut -- 是 --> Hook["2. summarize 阶段（事务外）：先跑 beforeCompact 钩子"]
+    Hook --> HookRes{"钩子接管或拒绝?"}
+    HookRes -- decline --> Skip
+    HookRes -- summary --> Place
+    HookRes -- 放行 --> Model["流式调用摘要模型生成结构化摘要"]
+    Model --> Place["3. place 阶段（事务内）：调用 isCompactionPlacementStale()"]
+    Place --> Stale{"期间发生 reset 或更靠后的压缩?"}
+    Stale -- 是 --> StaleEnd["complete(status: 'stale')（不污染新历史）"]
+    Stale -- 否 --> Commit["原子写入 pi.compaction 并 complete(status: 'placed')"]
+```
+
+点击下方按钮，预览 `CompactionTask` 的三阶段流转、工具配对保护以及 `stale` / `overflow` 处理过程：
+
+<NanoPiDurableCompactionDemo client:load />
+
+## 1. 切点选择与工具配对完整性（`selectCompactionCut`）
+
+在 `packages/nano-pi-durable/src/harness/compaction.ts` 中，`buildCompactedView()` 已经帮我们过滤出了当前活跃窗口内的 `keptEntries`。接下来 `selectCompactionCut(entries, keepRecentTokens)` 需要从尾部向前挑选保留窗口，但有一个容易踩坑的边界条件：
+
+如果模型刚发起一轮工具调用，对话末尾的条目序列可能是：
+
+```text
+e1: UserEntry
+e2: AssistantEntry
+e3: UserEntry
+e4: AssistantEntry（含 toolCalls）
+e5: ToolResultEntry（对应 e4 的 toolCall）
+e6: AssistantEntry（基于工具结果的最终回答）
+```
+
+如果只按 token 数硬切在 `e5` 上，`e4` 会被摘要掉，而 `e5`（孤立的 `toolResult`）会留在模型上下文里——绝大多数模型 API 都会直接拒绝没有前置 `toolCall` 的 `toolResult` 消息。因此切点选择必须遵守**工具配对完整性**：
+
+- 从尾部向前累加 `estimateEntryTokens(entry)`，直到累计 token `>= keepRecentTokens` 得到候选 `cutIndex`（至少保留最后 1 条）；
+- 如果 `keptEntries[cutIndex]` 是 `ToolResultEntry`，说明落在了工具调用对中间，必须把 `cutIndex` 向前推进，越过所有连续的 `ToolResultEntry` 及其紧邻的前置 `AssistantEntry`；
+- 如果最终 `cutIndex <= 0`，说明没有可压缩的更早条目，返回 `undefined`。
+
+## 2. 并发落盘的过时判定（`isCompactionPlacementStale`）
+
+因为 `summarize` 阶段在事务外执行、可能耗时数秒，当 `CompactionTask` 回到 `place` 阶段准备落盘时，提交线上可能已经发生了新变化：
+
+- **正常新对话追加**：前台多聊了一两轮——只要早期的 `firstKeptEntryId` 仍在活跃历史中，摘要依然有效，返回 `false` 允许落盘；
+- **期间发生了 `ResetEntry`**：用户已经开启了全新上下文，旧摘要绝不能再写进去，返回 `true`；
+- **期间已有更靠后的 `CompactionEntry` 抢先落盘**：比较已有压缩的 `firstKeptEntryId` 在 `entries` 中的下标；若它的保留起点 `>=` 本次的 `firstKeptEntryId` 下标，说明更新的压缩已经覆盖了更长的历史，本次落盘应判定为 `stale`（返回 `true`）。
+
+## 3. `Harness` 集成：三级水位线与溢出重试
+
+在 `packages/nano-pi-durable/src/harness/harness.ts` 中，`CompactionTask`（`"pi.compaction"`）与 `TurnTask` 的配合非常清晰：
+
+- **后台水位线**：在 `TurnTask.generate` 进入前，若活跃 token 严格大于 `contextWindow - reserveTokens - backgroundTokens` 且当前没有运行中的压缩任务，在事务内派生一个归属 `conversation` 的 `CompactionTask(reason: "background")`，**不等待它**，立刻继续正常生成；
+- **阻塞水位线**：若严格大于 `contextWindow - reserveTokens`，则派生 `CompactionTask(reason: "threshold")` 并提交 `wait: { kind: "allSettled", taskIds: [compTask.id] }`，等摘要落盘后再请求模型；
+- **溢出压缩与重新生成**：上下文溢出绝不能原样重发同一份超长请求；在 `TurnTask.afterGenerate` 收到 `isContextOverflowError(errMsg)` 且本轮尚未处理过溢出时，自动拉起 `CompactionTask(reason: "overflow")`，等摘要落盘缩小上下文后再重新发起一次生成。注意两处教学精简差异：第一，课程版在模型返回 `stopReason === "error"` 时直接令生成任务失败、不向 `entries` 落盘错误助手条目（官方会先追加错误 `AssistantEntry` 再决定压缩或退避）；第二，课程版不实现 429/5xx 等瞬时错误的供应商侧退避重试（此类错误直接让本轮提交失败），仅以单次 `overflowRetried` 开关聚焦溢出恢复，而官方还会对可恢复错误叠加 `settings.retry` 指数退避；
+- **主动触发与自定义钩子**：通过 `conversation.compact(instructions)` 手动派生压缩任务，通过扩展的 `hook(CompactionTask, { beforeCompact })` 在调用摘要模型前接管或拒绝压缩。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/15.7 15.7-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-durable/compaction/compaction.test.ts` 中把 4 条 `it.skip` 改为 `it`，运行 `pnpm test:run` 观察它们因未实现切点选择与过时判定而失败。
+>
+> 打开 `packages/nano-pi-durable/src/harness/compaction.ts`，补全以下两处 `TODO` 并删除对应的临时 `biome-ignore` 注释：
+>
+> 1. `selectCompactionCut(entries, keepRecentTokens)`：从 `buildCompactedView(entries).keptEntries` 尾部向前累加估算 token，确保在切点落到 `ToolResultEntry` 时向前保护完整的工具调用配对；
+> 2. `isCompactionPlacementStale(entries, expectedTailEntryId, firstKeptEntryId)`：检查 `expectedTailEntryId` 之后是否出现 `ResetEntry` 或保留起点下标 `>=` 本次 `firstKeptEntryId` 下标的更新 `CompactionEntry`。
+>
+> 完成后运行检查、测试与本地示例（可选配置根目录 `.env` 后运行 `pnpm dev -- --live` 体验真实模型上的持久化手动压缩）：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="15.7-nano-pi-durable-compaction" tag="15.7-solution" />

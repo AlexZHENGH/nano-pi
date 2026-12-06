@@ -1,6 +1,7 @@
 import type { Tool } from "nano-pi-ai";
 import { compile, type Schema, type Validator } from "nano-pi-schema";
 import { errorMessage } from "../errors.ts";
+import { CompactionTask } from "./compaction.ts";
 import { GenerationTask } from "./generation.ts";
 import { runBeforeToolHooks, ToolTask } from "./tool.ts";
 import type {
@@ -21,7 +22,7 @@ const SECTION_KEY = /^[a-z][a-z0-9_-]*$/;
 const INSTRUCTIONS_KEY = "instructions";
 
 /** 所有注册表默认内置的核心任务定义。 */
-export const BUILTIN_TASKS: readonly AnyTask[] = [GenerationTask, ToolTask];
+export const BUILTIN_TASKS: readonly AnyTask[] = [GenerationTask, ToolTask, CompactionTask];
 
 /**
  * 不可变的已发布注册表状态快照（实现结构与官方 `pi-durable` 一致）。

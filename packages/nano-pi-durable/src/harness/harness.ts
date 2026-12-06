@@ -13,6 +13,9 @@ import { defineDoc } from "../documents.ts";
 import {
 	AssistantEntry,
 	type AssistantEntryData,
+	CompactionEntry,
+	type CompactionEntryData,
+	type CompactionReason,
 	type PersistedToolCall,
 	ResetEntry,
 	type ResetEntryData,
@@ -33,9 +36,20 @@ import type {
 	Transaction,
 } from "../types.ts";
 import { AgentDoc, type AgentState } from "./agent.ts";
+import {
+	buildCompactedView,
+	type CompactionSettings,
+	type CompactionTaskOutput,
+	estimateActiveContextTokens,
+	isCompactionPlacementStale,
+	isContextOverflowError,
+	runBeforeCompactHooks,
+	selectCompactionCut,
+} from "./compaction.ts";
 import { type LiveListener, LiveStreamHub, type LiveStreamOptions } from "./live.ts";
 import { buildSystemPrompt, createRegistry, runRegisteredTool } from "./registry.ts";
 import { Scheduler } from "./scheduler.ts";
+import { isTerminalTaskStatus } from "./scheduler-rules.ts";
 import { decideSubmissionAdmission } from "./submissions.ts";
 import { traceDurableOperation } from "./telemetry.ts";
 import type { NestedToolExecutionResult, Registry, WhenBusyPolicy } from "./types.ts";
@@ -80,6 +94,8 @@ export type HarnessOpenOptions = {
 	readonly live?: LiveStreamOptions;
 	/** 可选的遥测上下文（来自 `nano-pi-telemetry`），用于记录 content-free 全链路追踪。 */
 	readonly telemetry?: TelemetryContext;
+	/** 可选的持久化上下文压缩配置（三级阈值与保留窗口）。 */
+	readonly compaction?: CompactionSettings;
 	/** 可选的流式事件观察回调，便于 CLI 实时渲染 `[Thinking]` 与 `[Assistant]` 输出。 */
 	readonly onStreamEvent?: (conversationId: ConversationId, event: AssistantMessageEvent) => void;
 };
@@ -122,10 +138,22 @@ export type SubmissionHandle = {
 	abort(ctx?: ChordContext): Promise<void>;
 };
 
+/** 对话当前模型可见上下文的只读快照。 */
+export type ConversationContextSnapshot = {
+	/** 若上下文以压缩摘要开头，则指向最新的 `CompactionEntry`。 */
+	readonly head?: EntryRecord<CompactionEntryData>;
+	/** 传给模型推理的完整消息列表（含摘要与保留窗口）。 */
+	readonly messages: readonly LlmMessage[];
+};
+
 /** 面向单场对话的 `Harness` 句柄。 */
 export type HarnessConversation = {
 	readonly id: ConversationId;
 	submit(input: SubmitInput, ctx?: ChordContext): Promise<SubmissionHandle>;
+	/** 主动触发一次持久化上下文压缩任务，返回可等待的 `TaskId`。 */
+	compact(instructions?: string, ctx?: ChordContext): Promise<TaskId>;
+	/** 读取当前模型可见的上下文快照（自动按最新重置或压缩摘要截断）。 */
+	context(ctx?: ChordContext): Promise<ConversationContextSnapshot>;
 	reset(handoff: string, ctx?: ChordContext): Promise<EntryRecord<ResetEntryData>>;
 	fork(options?: ForkConversationOptions, ctx?: ChordContext): Promise<HarnessConversation>;
 	entries(ctx?: ChordContext): Promise<EntryRecord[]>;
@@ -170,42 +198,76 @@ type TurnTaskState = {
 	readonly generationTaskId?: TaskId;
 	readonly toolTaskIds: readonly TaskId[];
 	readonly lastAnswerEntryId?: EntryId;
+	readonly compactionTaskId?: TaskId;
+	readonly blockingCompacted?: boolean;
+	readonly overflowRetried?: boolean;
 };
 
 type TurnTaskOutput = {
 	readonly answerEntryId?: EntryId;
 };
 
-/** 从对话条目历史中截取最近一次 `ResetEntry` 之后的消息，组装成 `nano-pi-ai` 的 `Context`。 */
+type CompactionTaskInput = {
+	readonly conversationId: ConversationId;
+	readonly reason: CompactionReason;
+	readonly instructions?: string;
+	readonly keepRecentTokens?: number;
+};
+
+type CompactionTaskState = {
+	readonly firstKeptEntryId?: EntryId;
+	readonly tailEntryId?: EntryId;
+	readonly summarizedCount: number;
+	readonly summary?: string;
+};
+
+/** 将待摘要的持久条目序列化为供摘要模型阅读的纯文本记录。 */
+function formatEntriesForSummary(entries: readonly EntryRecord[]): string {
+	const lines: string[] = [];
+	for (const entry of entries) {
+		if (entry.type === UserEntry.type) {
+			lines.push(`[User] ${(entry.data as UserEntryData).content}`);
+		} else if (entry.type === AssistantEntry.type) {
+			const data = entry.data as AssistantEntryData;
+			if (data.content) {
+				lines.push(`[Assistant] ${data.content}`);
+			}
+			for (const call of data.toolCalls ?? []) {
+				lines.push(`[ToolCall ${call.name}] ${JSON.stringify(call.arguments)}`);
+			}
+		} else if (entry.type === ToolResultEntry.type) {
+			const data = entry.data as ToolResultEntryData;
+			lines.push(`[ToolResult ${data.toolName}] ${data.content}`);
+		}
+	}
+	return lines.join("\n");
+}
+
+/** 从对话条目历史中按最近一次 `ResetEntry` 或 `CompactionEntry` 截断，组装成 `nano-pi-ai` 的 `Context`。 */
 function buildLlmContext(
 	entries: readonly EntryRecord[],
 	agent: AgentState,
 	registry: Registry,
 	conversationId: ConversationId,
 ): LlmContext {
-	let startIndex = 0;
-	let handoff: string | undefined;
-	for (let i = entries.length - 1; i >= 0; i -= 1) {
-		const entry = entries[i];
-		if (entry?.type === ResetEntry.type) {
-			startIndex = i + 1;
-			handoff = (entry.data as ResetEntryData).handoff;
-			break;
-		}
-	}
-
+	const view = buildCompactedView(entries);
 	const messages: LlmMessage[] = [];
-	if (handoff) {
+
+	if (view.head) {
 		messages.push({
 			role: "user",
-			content: `[上下文交接摘要]\n${handoff}`,
+			content: `[历史对话压缩摘要 (${view.head.data.reason})]\n${view.head.data.summary}`,
+			timestamp: view.head.commit,
+		});
+	} else if (view.handoff) {
+		messages.push({
+			role: "user",
+			content: `[上下文交接摘要]\n${view.handoff}`,
 			timestamp: Date.now(),
 		});
 	}
 
-	for (let i = startIndex; i < entries.length; i += 1) {
-		const entry = entries[i];
-		if (!entry) continue;
+	for (const entry of view.keptEntries) {
 		if (entry.type === UserEntry.type) {
 			const data = entry.data as UserEntryData;
 			messages.push({ role: "user", content: data.content, timestamp: entry.commit });
@@ -274,12 +336,14 @@ export class Harness {
 	private readonly models: Models;
 	private readonly liveHub?: LiveStreamHub;
 	private readonly telemetry?: TelemetryContext;
+	private readonly compaction?: CompactionSettings;
 	private readonly onStreamEvent?: (
 		conversationId: ConversationId,
 		event: AssistantMessageEvent,
 	) => void;
 	private readonly generationTaskDef;
 	private readonly toolTaskDef;
+	private readonly compactionTaskDef;
 	private readonly turnTaskDef;
 
 	private constructor(session: Session, options: HarnessOpenOptions) {
@@ -289,6 +353,7 @@ export class Harness {
 		this.registry = options.registry ?? createRegistry();
 		this.liveHub = options.live ? new LiveStreamHub(session, options.live) : undefined;
 		this.telemetry = options.telemetry;
+		this.compaction = options.compaction;
 		this.onStreamEvent = options.onStreamEvent;
 
 		// 1. 内置模型生成任务：流式调用 nano-pi-ai 并把完整 AssistantEntry 原子落盘。
@@ -540,19 +605,297 @@ export class Harness {
 			},
 		});
 
-		// 3. 内置对话回合任务：循环调度 GenerationTask 与 ToolTask，并在回合节点消化 steer / queue。
+		// 3. 内置持久化上下文压缩任务：严格遵循“选切点(事务) -> 生成摘要(事务外) -> 校验过时并落盘(事务)”的副作用三明治。
+		this.compactionTaskDef = defineTask<
+			CompactionTaskInput,
+			CompactionTaskState,
+			CompactionTaskOutput
+		>("pi.compaction", {
+			initialPhase: "select",
+			initialState: () => ({ summarizedCount: 0 }),
+			phases: {
+				select: async (task, runtime) => {
+					const keepRecentTokens =
+						task.input.keepRecentTokens ?? this.compaction?.keepRecentTokens ?? 400;
+					const cut = await runtime.commit((tx) => {
+						const entries = tx.entries(task.input.conversationId);
+						return selectCompactionCut(entries, keepRecentTokens);
+					});
+
+					if (!cut) {
+						return {
+							kind: "complete",
+							output: {
+								status: "skipped",
+								reason: task.input.reason,
+								summarizedCount: 0,
+							},
+						};
+					}
+
+					return {
+						kind: "next",
+						phase: "summarize",
+						state: {
+							firstKeptEntryId: cut.firstKeptEntryId,
+							tailEntryId: cut.tailEntryId,
+							summarizedCount: cut.entriesToSummarize.length,
+						},
+					};
+				},
+
+				summarize: async (task, runtime) => {
+					const { conversationId, reason, instructions } = task.input;
+					const { firstKeptEntryId } = task.state;
+					if (!firstKeptEntryId) {
+						return {
+							kind: "complete",
+							output: { status: "skipped", reason, summarizedCount: 0 },
+						};
+					}
+
+					const { agent, entriesToSummarize } = await runtime.commit((tx) => {
+						const allEntries = tx.entries(conversationId);
+						const view = buildCompactedView(allEntries);
+						const keptIdx = view.keptEntries.findIndex((e) => e.id === firstKeptEntryId);
+						return {
+							agent: tx.doc(AgentDoc, conversationId),
+							entriesToSummarize: keptIdx > 0 ? view.keptEntries.slice(0, keptIdx) : [],
+						};
+					});
+
+					if (entriesToSummarize.length === 0) {
+						return {
+							kind: "complete",
+							output: { status: "skipped", reason, summarizedCount: 0 },
+						};
+					}
+
+					// 先执行扩展通过 hook(CompactionTask, { beforeCompact }) 注册的钩子，允许业务直接接管摘要或拒绝压缩。
+					const hookDecision = await runBeforeCompactHooks(this.registry.snapshot(), {
+						conversationId,
+						reason,
+						entriesToSummarize,
+						firstKeptEntryId,
+						...(instructions !== undefined ? { instructions } : {}),
+					});
+
+					if (hookDecision?.kind === "decline") {
+						return {
+							kind: "complete",
+							output: { status: "skipped", reason, summarizedCount: 0 },
+						};
+					}
+
+					let summaryText: string;
+					if (hookDecision?.kind === "summary") {
+						summaryText = hookDecision.summary;
+					} else {
+						const model = this.models.getModel(agent.provider, agent.modelId);
+						if (!model) {
+							return {
+								kind: "fail",
+								error: `未找到摘要模型 "${agent.provider}/${agent.modelId}"。`,
+							};
+						}
+						const transcriptText = formatEntriesForSummary(entriesToSummarize);
+						const promptParts = [
+							"请将以下较早的对话历史压缩为简洁、结构化的上下文摘要，保留关键目标、结论与约束。",
+						];
+						if (instructions) {
+							promptParts.push(`额外保留要求：${instructions}`);
+						}
+						promptParts.push(`\n待压缩对话记录：\n${transcriptText}`);
+
+						const runSummary = async () => {
+							const stream = this.models.stream(
+								model,
+								{
+									systemPrompt:
+										"You are a conversation summarization assistant. Produce a concise structured summary.",
+									messages: [
+										{
+											role: "user",
+											content: promptParts.join("\n"),
+											timestamp: Date.now(),
+										},
+									],
+								},
+								{ signal: runtime.signal },
+							);
+							for await (const _event of stream) {
+								// 摘要生成在后台静默消费事件流，不干扰前台对话的流式输出。
+							}
+							return await stream.result();
+						};
+
+						const finalMsg = this.telemetry
+							? await traceDurableOperation(
+									this.telemetry,
+									"durable.compaction",
+									{
+										"durable.conversation_id": conversationId,
+										"durable.task_id": runtime.taskId,
+										"durable.compaction_reason": reason,
+									},
+									() => runSummary(),
+								)
+							: await runSummary();
+
+						if (finalMsg.stopReason === "error") {
+							return {
+								kind: "fail",
+								error: finalMsg.errorMessage ?? "上下文压缩摘要生成失败。",
+							};
+						}
+
+						summaryText = finalMsg.content
+							.filter((b): b is { type: "text"; text: string } => b.type === "text")
+							.map((b) => b.text)
+							.join("\n")
+							.trim();
+					}
+
+					return {
+						kind: "next",
+						phase: "place",
+						state: {
+							...task.state,
+							summary: summaryText,
+						},
+					};
+				},
+
+				place: async (task, runtime) => {
+					const { conversationId, reason, instructions } = task.input;
+					const { firstKeptEntryId, tailEntryId, summarizedCount, summary } = task.state;
+					if (!firstKeptEntryId || !tailEntryId || !summary) {
+						return {
+							kind: "complete",
+							output: { status: "skipped", reason, summarizedCount: 0 },
+						};
+					}
+
+					// 落盘事务内重新读取最新条目并执行过时检查，避免旧摘要覆盖重置或更新的压缩。
+					const placed = await runtime.commit((tx) => {
+						const latestEntries = tx.entries(conversationId);
+						if (isCompactionPlacementStale(latestEntries, tailEntryId, firstKeptEntryId)) {
+							return { stale: true as const };
+						}
+						const entry = tx.appendEntry(CompactionEntry, conversationId, {
+							summary,
+							firstKeptEntryId,
+							reason,
+							summarizedCount,
+							...(instructions !== undefined ? { instructions } : {}),
+						});
+						return { stale: false as const, entryId: entry.id };
+					});
+
+					if (placed.stale) {
+						return {
+							kind: "complete",
+							output: {
+								status: "stale",
+								reason,
+								summarizedCount: 0,
+							},
+						};
+					}
+
+					return {
+						kind: "complete",
+						output: {
+							status: "placed",
+							reason,
+							summarizedCount,
+							entryId: placed.entryId,
+						},
+					};
+				},
+			},
+		});
+
+		// 4. 内置对话回合任务：循环调度 GenerationTask 与 ToolTask，集成三级压缩触发、溢出重试与 steer / queue。
 		this.turnTaskDef = defineTask<TurnTaskInput, TurnTaskState, TurnTaskOutput>("pi.turn", {
 			initialPhase: "generate",
 			initialState: () => ({ round: 0, toolTaskIds: [] }),
 			phases: {
 				generate: async (task, runtime) => {
+					const conversationId = task.input.conversationId;
+					const settings = this.compaction;
+
+					// 在生成前检查上下文水位线：区分阻塞阈值与后台非阻塞阈值。
+					if (settings && settings.enabled !== false) {
+						const action = await runtime.commit((tx) => {
+							const entries = tx.entries(conversationId);
+							const contextWindow = settings.contextWindow ?? 128_000;
+							// 窗口上限无效或预留空间已占满整个窗口时，跳过自动阈值压缩（与官方 contextWindow <= 0 语义对齐）。
+							if (contextWindow <= 0 || settings.reserveTokens >= contextWindow) {
+								return { kind: "proceed" as const };
+							}
+							const tokens = estimateActiveContextTokens(entries);
+							const blockThreshold = contextWindow - settings.reserveTokens;
+							const bgThreshold = blockThreshold - Math.max(0, settings.backgroundTokens);
+
+							// 超过硬阈值（与官方一致采用严格大于）且本轮尚未做过阻塞压缩：派生压缩任务并等待落盘。
+							if (tokens > blockThreshold && !task.state.blockingCompacted) {
+								const compTask = tx.spawnTask(
+									this.compactionTaskDef,
+									{ conversationId, reason: "threshold" },
+									{
+										ownership: { kind: "task", taskId: runtime.taskId },
+										conversationId,
+									},
+								);
+								return { kind: "block" as const, compactionTaskId: compTask.id };
+							}
+
+							// 超过后台水位线且当前无运行中的压缩任务：后台异步派生，不阻塞本轮生成。
+							if (settings.backgroundTokens > 0 && tokens > bgThreshold) {
+								const hasRunningCompaction = tx
+									.tasks()
+									.some(
+										(t) =>
+											t.conversationId === conversationId &&
+											t.kind === this.compactionTaskDef.kind &&
+											!isTerminalTaskStatus(t.status),
+									);
+								if (!hasRunningCompaction) {
+									tx.spawnTask(
+										this.compactionTaskDef,
+										{ conversationId, reason: "background" },
+										{
+											ownership: { kind: "conversation", conversationId },
+											conversationId,
+										},
+									);
+								}
+							}
+							return { kind: "proceed" as const };
+						});
+
+						if (action.kind === "block") {
+							return {
+								kind: "wait",
+								phase: "afterBlockingCompaction",
+								wait: { kind: "allSettled", taskIds: [action.compactionTaskId] },
+								state: {
+									...task.state,
+									compactionTaskId: action.compactionTaskId,
+									blockingCompacted: true,
+								},
+							};
+						}
+					}
+
 					const genTask = await runtime.commit((tx) =>
 						tx.spawnTask(
 							this.generationTaskDef,
-							{ conversationId: task.input.conversationId },
+							{ conversationId },
 							{
 								ownership: { kind: "task", taskId: runtime.taskId },
-								conversationId: task.input.conversationId,
+								conversationId,
 							},
 						),
 					);
@@ -565,6 +908,27 @@ export class Harness {
 							round: task.state.round + 1,
 							generationTaskId: genTask.id,
 							toolTaskIds: [],
+							blockingCompacted: false,
+						},
+					};
+				},
+
+				afterBlockingCompaction: async (task) => {
+					return {
+						kind: "next",
+						phase: "generate",
+						state: task.state,
+					};
+				},
+
+				afterOverflowCompaction: async (task) => {
+					return {
+						kind: "next",
+						phase: "generate",
+						state: {
+							...task.state,
+							blockingCompacted: true,
+							overflowRetried: true,
 						},
 					};
 				},
@@ -577,6 +941,38 @@ export class Harness {
 					const [outcome] = await runtime.outcomes([genId]);
 					if (!outcome || outcome.status !== "completed") {
 						const errMsg = outcome?.status === "failed" ? outcome.error : "模型生成已取消。";
+
+						// 上下文溢出绝不原样重发：若本轮尚未做过溢出压缩，拉起 overflow 压缩并在落盘后重新发起一次生成。
+						if (
+							outcome?.status === "failed" &&
+							this.compaction?.enabled !== false &&
+							isContextOverflowError(errMsg) &&
+							!task.state.overflowRetried
+						) {
+							const compTask = await runtime.commit((tx) =>
+								tx.spawnTask(
+									this.compactionTaskDef,
+									{
+										conversationId: task.input.conversationId,
+										reason: "overflow",
+									},
+									{
+										ownership: { kind: "task", taskId: runtime.taskId },
+										conversationId: task.input.conversationId,
+									},
+								),
+							);
+							return {
+								kind: "wait",
+								phase: "afterOverflowCompaction",
+								wait: { kind: "allSettled", taskIds: [compTask.id] },
+								state: {
+									...task.state,
+									compactionTaskId: compTask.id,
+								},
+							};
+						}
+
 						await this.finalizeSubmission(
 							runtime,
 							task.input.conversationId,
@@ -673,6 +1069,7 @@ export class Harness {
 		this.scheduler
 			.register(this.generationTaskDef)
 			.register(this.toolTaskDef)
+			.register(this.compactionTaskDef)
 			.register(this.turnTaskDef);
 	}
 
@@ -717,6 +1114,11 @@ export class Harness {
 			throw new Error("未启用实时流式选项，请在 Harness.open() 中传入 live 配置。");
 		}
 		return this.liveHub.watch(conversationId, listener);
+	}
+
+	/** 等待指定持久化任务进入终态并返回任务记录。 */
+	waitForTask(taskId: TaskId, ctx: ChordContext = BACKGROUND_CONTEXT) {
+		return this.scheduler.waitForTask(taskId, ctx);
 	}
 
 	/** 关闭调度器与底层持久化存储。 */
@@ -834,6 +1236,39 @@ export class Harness {
 					created.reused,
 					created.steered,
 				);
+			},
+
+			compact: async (instructions?: string, ctx: ChordContext = BACKGROUND_CONTEXT) => {
+				const task = await this.session.commit(
+					(tx) =>
+						tx.spawnTask(
+							this.compactionTaskDef,
+							{
+								conversationId,
+								reason: "manual",
+								...(instructions !== undefined ? { instructions } : {}),
+							},
+							{
+								ownership: { kind: "conversation", conversationId },
+								conversationId,
+							},
+						),
+					ctx,
+				);
+				return task.id;
+			},
+
+			context: async (ctx: ChordContext = BACKGROUND_CONTEXT) => {
+				return await this.session.commit((tx) => {
+					const entries = tx.entries(conversationId);
+					const agent = tx.doc(AgentDoc, conversationId);
+					const view = buildCompactedView(entries);
+					const llm = buildLlmContext(entries, agent, this.registry, conversationId);
+					return {
+						...(view.head !== undefined ? { head: view.head } : {}),
+						messages: llm.messages,
+					};
+				}, ctx);
 			},
 
 			reset: async (handoff: string, ctx: ChordContext = BACKGROUND_CONTEXT) => {
