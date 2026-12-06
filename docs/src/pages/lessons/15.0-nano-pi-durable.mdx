@@ -1,0 +1,95 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "15. 实现 nano-pi-durable"
+description: "基于前面章节实现的 nano-pi-ai、nano-pi-schema、nano-chord 与 nano-pi-telemetry，按官方 pi-durable 的目录与类型架构从零实现持久化 Agent 运行时 nano-pi-durable。"
+---
+
+第 14 章我们通过官方 `@earendil-works/pi-durable` 体验了持久化 Agent 运行时的完整编程模型：单调提交线、对话分叉、实时流式与延迟落盘、声明式扩展与任务钩子、SQLite 崩溃恢复，以及后台上下文压缩。
+
+作为全书的收官章，我们在 `packages/nano-pi-durable` 中基于前面章节实现的四个课程包，**按与官方 `@earendil-works/pi-durable` 同构的目录分层、类型体系与声明式 API**从零实现 `nano-pi-durable`，并接入唯一的外部能力依赖 `@earendil-works/pi-codemode` 作为 QuickJS WASM 沙箱扩展：
+
+- **`nano-pi-ai`**：提供多协议流式模型调用（含 `ThinkingContent` 思考块、`TextContent` 文本块与 `ToolCall` 工具调用事件）；
+- **`nano-pi-schema`**：提供工具参数的 JSON Schema 校验，以及标志性的 `Static<T>` 静态类型推导，让 `defineTool()` 自动推导 `execute(args)` 的参数类型；
+- **`nano-chord`**：复用 `nano-chord/context`（显式取消上下文）、`nano-chord/delta`（不可变 JSON 差分 `diffValues` / `applyImmutable`）与 `nano-chord/sqlite/node`（Node 内置 `node:sqlite` 同步驱动）；
+- **`nano-pi-telemetry`**：复用 `InMemoryTelemetryContext`、`span()` 埋点原语与 `renderTrace()` 终端渲染；
+- **`@earendil-works/pi-codemode`**：独立的 QuickJS WASM 沙箱包（无 Pi 依赖），让模型通过一段脚本批量编排嵌套工具调用，只将最终输出与返回值送回上下文。
+
+## 模块架构与官方源码映射
+
+`packages/nano-pi-durable/src` 的目录与文件划分直接对齐官方 `packages/durable/src`，学完本章后可以直接按图索骥阅读官方源码：
+
+- **顶层原语**：`types.ts`、`errors.ts`、`entries.ts`、`documents.ts`、`tasks.ts`；
+- **`storage/`**：`memory.ts`（内存存储）、`sqlite.ts`（`node:sqlite` 持久化存储）；
+- **`session/`**：`session.ts`（单调提交线与事务）、`lineage.ts`（分叉血缘与文档历史回溯）；
+- **`harness/`**：`types.ts`、`define.ts`（`defineTool` / `defineExtension` / `section` / `hook`）、`registry.ts`（`createRegistry` 与不可变快照）、`scheduler.ts`（任务调度器与级联取消）、`agent.ts`（`AgentDoc`）、`generation.ts`（`GenerationTask`）、`tool.ts`（`ToolTask`）、`submissions.ts`（提交准入策略）、`harness.ts`（核心编排）、`live.ts`（`LiveDoc` 与延迟落盘合并器）、`transcript.ts`（`ConversationTranscript`）、`telemetry.ts`（遥测追踪）、`compaction.ts`（`CompactionTask` 与压缩规则）；
+- **`tools/`**：`read.ts`、`write.ts`、`edit.ts`、`bash.ts`、`path-utils.ts`、`index.ts`（各工具独立文件，均用 `defineTool` + `Static<T>` 定义）；
+- **`codemode/`**：`bridge.ts`、`codemode.ts`（QuickJS WASM 沙箱扩展）。
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 40
+    padding: 10
+    wrappingWidth: 280
+---
+flowchart TD
+    subgraph NanoDurable["packages/nano-pi-durable/src"]
+        Tools["tools/* (read/write/edit/bash)"]
+        Codemode["codemode/*"]
+        Harness["harness/* (define/registry/scheduler/tasks/live/transcript/compaction/telemetry)"]
+        Primitives["entries.ts / documents.ts / tasks.ts / errors.ts"]
+        Session["session/* (session/lineage)"]
+        Storage["storage/* (memory/sqlite)"]
+
+        Tools --> Harness
+        Codemode --> Harness
+        Codemode --> Session
+        Harness --> Primitives
+        Harness --> Session
+        Session --> Primitives
+        Session --> Storage
+    end
+
+    subgraph Deps["依赖包"]
+        AI["nano-pi-ai"]
+        Schema["nano-pi-schema"]
+        Chord["nano-chord"]
+        Tel["nano-pi-telemetry"]
+        PiCodemode["@earendil-works/pi-codemode"]
+    end
+
+    Harness -->|stream / ThinkingContent / ToolCall| AI
+    Tools -->|obj / str / Static| Schema
+    Harness -->|Schema 校验| Schema
+    Session -->|context / delta| Chord
+    Storage -->|sqlite/node| Chord
+    Harness -->|TelemetryContext / span| Tel
+    Codemode -->|CodemodeSandbox| PiCodemode
+```
+
+## 与官方 `@earendil-works/pi-durable` 的边界取舍
+
+为了让每一层的源码都清晰可读、直指设计本质，`nano-pi-durable` 保留官方包的核心不变量、文件分层、类型推导与主要公开 API（`defineEntry`、`defineDoc`、`defineTask`、`defineTool`、`defineExtension`、`section`、`hook`、`createRegistry`、`GenerationTask`、`ToolTask`、`CompactionTask`、`Harness.open`、`MemoryStorage`、`openNodeSqliteStorage`、`ConversationTranscript`、标准编码工具与 `Codemode` 沙箱扩展），同时有意精简以下边缘能力：
+
+- **存储后端与跨端环境**：省略 `IndexedDBStorage`、浏览器端适配与抽象 `ExecutionEnv`，编码工具直接使用 Node 文件系统与子进程，存储聚焦 `MemoryStorage` 与 `openNodeSqliteStorage`；
+- **重型附件、检索与高级任务控制**：省略 `images/` 多模态图片处理、`tool-search/` 全文检索、工具 `park/resume` 挂起协议、`wrapTool`/`wrapSection`、`defineDocFamily` 与供应商侧 429/5xx 指数退避重试；
+- **单机进程内运行**：聚焦单进程持久化与崩溃重开，不做分布式锁与跨进程多写协调。
+
+> [!NOTE]
+> 为什么 `defineDoc` 要复用 `nano-chord/delta`，却不直接包装 `nano-chord` 的 `defineDocument`？
+>
+> 因为 `nano-pi-durable` 的核心不变量是**单一提交线原子性**：一条 `Entry`、一次 `Task` 状态迁移与一份 `Document` 修改必须在同一个 `commit` 编号下原子生效，且文档要支持会话/对话/任务三级作用域与 `fork: "asOf"` 历史回溯。因此复用 `nano-chord/delta` 的差分与不可变应用算法，但把文档存储和版本索引直接纳入 `Session` 的提交线。
+
+## 本章路线
+
+- `15.1` 持久化内核：实现顶层原语（`entries.ts`、`documents.ts`、`errors.ts`）、`MemoryStorage`、`Session` 单调提交线、对话 `fork` 血缘继承与基于 `nano-chord/delta` 的版本化 `Document`（`defineDoc` + `rewindable` / `asOf`）。
+- `15.2` 任务状态机调度器：实现 `tasks.ts`（`defineTask` 含钩子类型参数）、`harness/scheduler.ts`（`TaskRuntime`、等待条件求值与唤醒、`ownership` 级联取消、`watchTaskGraph` 与恢复循环）。
+- `15.3` 对话执行、声明式扩展与编码工具：实现 `harness/define.ts`（`defineTool` + `Static<T>` 自动参数推导、`defineExtension`、`section`、`hook` + `HooksOf<K>`）、`harness/registry.ts`（`createRegistry` 与 `install()`）、`GenerationTask` / `ToolTask`、`Harness` 运行控制（`requestId` 幂等、`whenBusy`、`steer`、`abort`、`reset`），以及独立成文件的标准编码工具（`tools/read.ts`、`write.ts`、`edit.ts`、`bash.ts`）。
+- `15.4` 接入 `pi-codemode` 沙箱扩展：用 `defineExtension` + `defineTool` 将 `@earendil-works/pi-codemode` 封装为 `createCodemodeExtension()`，把嵌套工具调用桥接到 `ToolTask` 的 `beforeTool` 守卫，并把沙箱 `store` / `load` 持久化到 `defineDoc`。
+- `15.5` 实时流式与延迟落盘：在 `harness/live.ts` 与 `harness/transcript.ts` 中实现 `deferred` 提交合并器（`partialIntervalMs` 推内存 + `persistWithinMs` 合并刷盘 + 终态强制落盘）、`LiveDoc`（`pi.live`）与 `ConversationTranscript`（`earlier` / `loadEarlier` / `resume` / `gap` / `fillGap`）。
+- `15.6` SQLite 存储与遥测集成：在 `storage/sqlite.ts` 中基于 `nano-chord/sqlite/node` 实现 `openNodeSqliteStorage`（含 `readOnly` 只读检查与崩溃重开恢复），并在 `harness/telemetry.ts` 中接入 `nano-pi-telemetry` 全链路追踪与 `renderTrace` 可视化。
+- `15.7` 持久化上下文压缩：在 `harness/compaction.ts` 中实现 `CompactionEntry` 与 `buildCompactedView` 视图截断、保护工具配对的切点选择、并发落盘的过时判定（`stale`）、三阶段 `CompactionTask`、三级阈值与溢出恢复以及 `hook(CompactionTask, { beforeCompact })` 扩展钩子。
