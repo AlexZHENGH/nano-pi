@@ -1,0 +1,71 @@
+## 1. 保护工具配对的切点选择（`selectCompactionCut`）
+
+先通过 `buildCompactedView(entries)` 获取当前活跃窗口内的 `keptEntries`，从尾部向前累加估算 token 直到满足 `keepRecentTokens`，并在切点落到 `ToolResultEntry` 时持续前移，确保 `AssistantEntry(toolCalls)` 与其对应的 `ToolResultEntry` 保持完整成对：
+
+```ts
+export function selectCompactionCut(
+	entries: readonly EntryRecord[],
+	keepRecentTokens: number,
+): CompactionCut | undefined {
+	const kept = buildCompactedView(entries).keptEntries;
+	if (kept.length < 2) return undefined;
+
+	let accTokens = 0;
+	let cutIndex = kept.length - 1;
+	for (let i = kept.length - 1; i >= 0; i -= 1) {
+		const entry = kept[i];
+		if (!entry) continue;
+		accTokens += estimateEntryTokens(entry);
+		cutIndex = i;
+		if (accTokens >= keepRecentTokens) break;
+	}
+
+	while (cutIndex > 0 && kept[cutIndex]?.type === ToolResultEntry.type) {
+		cutIndex -= 1;
+	}
+	if (cutIndex <= 0) return undefined;
+
+	const firstKept = kept[cutIndex];
+	const tail = kept[kept.length - 1];
+	if (!firstKept || !tail) return undefined;
+
+	return {
+		entriesToSummarize: kept.slice(0, cutIndex),
+		firstKeptEntryId: firstKept.id,
+		tailEntryId: tail.id,
+	};
+}
+```
+
+## 2. 落盘前的并发过时检查（`isCompactionPlacementStale`）
+
+在 `CompactionTask` 的 `place` 事务中扫描 `expectedTailEntryId` 之后的新增条目：一旦遇到 `ResetEntry`，或遇到保留起点下标 `>=` 本次 `firstKeptEntryId` 下标的 `CompactionEntry`，即判定本次摘要已过时（`true`），放弃落盘并返回 `status: "stale"`：
+
+```ts
+export function isCompactionPlacementStale(
+	entries: readonly EntryRecord[],
+	expectedTailEntryId: EntryId,
+	firstKeptEntryId: EntryId,
+): boolean {
+	const targetKeepIdx = entries.findIndex((e) => e.id === firstKeptEntryId);
+	if (targetKeepIdx < 0) return true;
+
+	const tailIdx = entries.findIndex((e) => e.id === expectedTailEntryId);
+	const scanStart = tailIdx >= 0 ? tailIdx + 1 : 0;
+
+	for (let i = scanStart; i < entries.length; i += 1) {
+		const entry = entries[i];
+		if (!entry) continue;
+		if (entry.type === ResetEntry.type) return true;
+		if (entry.type === CompactionEntry.type) {
+			const data = entry.data as CompactionEntryData;
+			const otherKeepIdx = entries.findIndex(
+				(item) => item.id === data.firstKeptEntryId,
+			);
+			if (otherKeepIdx >= targetKeepIdx) return true;
+		}
+	}
+
+	return false;
+}
+```

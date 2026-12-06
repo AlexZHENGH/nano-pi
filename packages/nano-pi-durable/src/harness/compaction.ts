@@ -270,14 +270,49 @@ export function isContextOverflowError(errorMessage: string | undefined): boolea
  * 6. 否则返回 `{ entriesToSummarize, firstKeptEntryId, tailEntryId }`。
  */
 export function selectCompactionCut(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	entries: readonly EntryRecord[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	keepRecentTokens: number,
 ): CompactionCut | undefined {
-	// 从 `buildCompactedView(entries).keptEntries` 的尾部向前累加 token 找切点，并保护 toolCall / toolResult 配对不被撕裂。
-	// TODO: 实现 selectCompactionCut()，返回 CompactionCut 或 undefined。
-	return undefined;
+	const view = buildCompactedView(entries);
+	const kept = view.keptEntries;
+	if (kept.length < 2) {
+		return undefined;
+	}
+
+	// 从尾部向前累加估算 token，确保至少保留最后 1 条原始条目。
+	let accTokens = 0;
+	let cutIndex = kept.length - 1;
+	for (let i = kept.length - 1; i >= 0; i -= 1) {
+		const entry = kept[i];
+		if (!entry) continue;
+		accTokens += estimateEntryTokens(entry);
+		cutIndex = i;
+		if (accTokens >= keepRecentTokens) {
+			break;
+		}
+	}
+
+	// 工具配对保护：若切点落在 ToolResultEntry 上，持续前移越过所有连续工具结果，
+	// 使 cutIndex 稳稳落在对应的前置 AssistantEntry(toolCalls) 上，保留完整配对。
+	while (cutIndex > 0 && kept[cutIndex]?.type === ToolResultEntry.type) {
+		cutIndex -= 1;
+	}
+
+	if (cutIndex <= 0) {
+		return undefined;
+	}
+
+	const firstKept = kept[cutIndex];
+	const tail = kept[kept.length - 1];
+	if (!firstKept || !tail) {
+		return undefined;
+	}
+
+	return {
+		entriesToSummarize: kept.slice(0, cutIndex),
+		firstKeptEntryId: firstKept.id,
+		tailEntryId: tail.id,
+	};
 }
 
 /**
@@ -294,14 +329,33 @@ export function selectCompactionCut(
  * 3. 其余情况返回 `false`，允许本次摘要安全落盘。
  */
 export function isCompactionPlacementStale(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	entries: readonly EntryRecord[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	expectedTailEntryId: EntryId,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	firstKeptEntryId: EntryId,
 ): boolean {
-	// 检查 expectedTailEntryId 之后是否发生了 ResetEntry 或切点更靠后的 CompactionEntry。
-	// TODO: 实现 isCompactionPlacementStale()，判断摘要落盘是否过时。
+	const targetKeepIdx = entries.findIndex((entry) => entry.id === firstKeptEntryId);
+	if (targetKeepIdx < 0) {
+		return true;
+	}
+
+	const tailIdx = entries.findIndex((entry) => entry.id === expectedTailEntryId);
+	const scanStart = tailIdx >= 0 ? tailIdx + 1 : 0;
+
+	for (let i = scanStart; i < entries.length; i += 1) {
+		const entry = entries[i];
+		if (!entry) continue;
+
+		if (entry.type === ResetEntry.type) {
+			return true;
+		}
+		if (entry.type === CompactionEntry.type) {
+			const data = entry.data as CompactionEntryData;
+			const otherKeepIdx = entries.findIndex((item) => item.id === data.firstKeptEntryId);
+			if (otherKeepIdx >= targetKeepIdx) {
+				return true;
+			}
+		}
+	}
+
 	return false;
 }

@@ -51,7 +51,7 @@ describe("15.7 nano-pi-durable 持久化上下文压缩", () => {
 		expect(estimateActiveContextTokens(entries)).toBeGreaterThan(0);
 	});
 
-	it.skip("selectCompactionCut 正确选择切点且不撕裂 toolCall 与 toolResult 配对", () => {
+	it("selectCompactionCut 正确选择切点且不撕裂 toolCall 与 toolResult 配对", () => {
 		const entries: EntryRecord[] = [
 			makeEntry("e1", 1, UserEntry.type, {
 				content: "早期需求说明 ".repeat(20),
@@ -88,7 +88,7 @@ describe("15.7 nano-pi-durable 持久化上下文压缩", () => {
 		expect(cut?.tailEntryId).toBe("e6");
 	});
 
-	it.skip("isCompactionPlacementStale 在发生 reset 或更靠后的压缩落盘时判定为 stale", () => {
+	it("isCompactionPlacementStale 在发生 reset 或更靠后的压缩落盘时判定为 stale", () => {
 		const base: EntryRecord[] = [
 			makeEntry("e1", 1, UserEntry.type, { content: "q1" }),
 			makeEntry("e2", 2, AssistantEntry.type, { content: "a1" }),
@@ -125,7 +125,7 @@ describe("15.7 nano-pi-durable 持久化上下文压缩", () => {
 		);
 	});
 
-	it.skip("端到端跑通后台阈值压缩、手动 compact() 与上下文溢出自动重试", async () => {
+	it("端到端跑通后台阈值压缩、手动 compact() 与上下文溢出自动重试", async () => {
 		const result = await runNanoCompactionDemo();
 		expect(result.mode).toBe("scripted");
 		expect(result.backgroundCompacted).toBe(true);
@@ -137,7 +137,7 @@ describe("15.7 nano-pi-durable 持久化上下文压缩", () => {
 		);
 	});
 
-	it.skip("beforeCompact 扩展钩子可以接管摘要生成并跳过摘要模型调用", async () => {
+	it("beforeCompact 扩展钩子可以接管摘要生成并跳过摘要模型调用", async () => {
 		let summaryModelCalls = 0;
 		const { models, modelRef } = createCompactionTestModels({
 			onCall: (context) => {
