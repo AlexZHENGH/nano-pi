@@ -19,19 +19,12 @@ export type DeferredCoalescerOptions<T> = {
  * - 生成结束或出错时调用 `flush()`，清理全部定时器，把尚未推送和尚未落盘的最新值强制刷出。
  */
 export class DeferredCoalescer<T> {
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private readonly options: DeferredCoalescerOptions<T>;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private latest: T | undefined;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private dirtyLive = false;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private dirtyPersist = false;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private liveTimer: ReturnType<typeof setTimeout> | undefined;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private persistTimer: ReturnType<typeof setTimeout> | undefined;
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: 完成 TODO 后删除这一行
 	private persistChain: Promise<void> = Promise.resolve();
 
 	constructor(options: DeferredCoalescerOptions<T>) {
@@ -48,11 +41,32 @@ export class DeferredCoalescer<T> {
 	 * 3. 若 `persistTimer` 尚未启动且 `Number.isFinite(persistWithinMs)`，启动一个 `persistWithinMs` 的定时器，
 	 *    到期时清空 `persistTimer`、若 `dirtyPersist` 为真则清除标记并把 `onPersist(latest)` 串行追加到 `persistChain`。
 	 */
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	push(value: T): void {
 		// 更新 latest 与脏标记，并按需调度 liveTimer（内存节流）与 persistTimer（合并落盘）。
-		// TODO: 实现双窗口节流推内存与定期合并刷盘
-		throw new Error("请先实现 DeferredCoalescer.push() 中的双窗口节流与合并刷盘。");
+		this.latest = value;
+		this.dirtyLive = true;
+		this.dirtyPersist = true;
+
+		if (!this.liveTimer) {
+			this.liveTimer = setTimeout(() => {
+				this.liveTimer = undefined;
+				if (this.dirtyLive && this.latest !== undefined) {
+					this.dirtyLive = false;
+					this.options.onEmitLive(this.latest);
+				}
+			}, this.options.partialIntervalMs);
+		}
+
+		if (!this.persistTimer && Number.isFinite(this.options.persistWithinMs)) {
+			this.persistTimer = setTimeout(() => {
+				this.persistTimer = undefined;
+				if (this.dirtyPersist && this.latest !== undefined) {
+					this.dirtyPersist = false;
+					const snapshot = this.latest;
+					this.persistChain = this.persistChain.then(() => this.options.onPersist(snapshot));
+				}
+			}, this.options.persistWithinMs);
+		}
 	}
 
 	/**
@@ -65,10 +79,33 @@ export class DeferredCoalescer<T> {
 	 * 4. 若 `dirtyPersist` 且 `latest !== undefined`，清除标记并将 `onPersist(latest)` 串行追加到 `persistChain`；
 	 * 5. 等待 `persistChain` 全部落盘完成后返回。
 	 */
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	async flush(finalValue?: T): Promise<void> {
 		// 清理定时器，强制推送最后一帧并等待所有挂起落盘完成。
-		// TODO: 实现终态强制 flush 与定时器清理
-		throw new Error("请先实现 DeferredCoalescer.flush() 中的终态强制落盘。");
+		if (finalValue !== undefined) {
+			this.latest = finalValue;
+			this.dirtyLive = true;
+			this.dirtyPersist = true;
+		}
+
+		if (this.liveTimer) {
+			clearTimeout(this.liveTimer);
+			this.liveTimer = undefined;
+		}
+		if (this.persistTimer) {
+			clearTimeout(this.persistTimer);
+			this.persistTimer = undefined;
+		}
+
+		if (this.dirtyLive && this.latest !== undefined) {
+			this.dirtyLive = false;
+			this.options.onEmitLive(this.latest);
+		}
+		if (this.dirtyPersist && this.latest !== undefined) {
+			this.dirtyPersist = false;
+			const snapshot = this.latest;
+			this.persistChain = this.persistChain.then(() => this.options.onPersist(snapshot));
+		}
+
+		await this.persistChain;
 	}
 }

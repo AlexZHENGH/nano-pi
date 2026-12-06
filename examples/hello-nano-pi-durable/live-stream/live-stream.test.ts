@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { runLiveStreamDemo } from "./live-stream.ts";
 
-it.skip("双窗口合并器实现高频内存流式推送与定期合并落盘（0 < storedPartialCommits < liveFrames）", async () => {
+it("双窗口合并器实现高频内存流式推送与定期合并落盘（0 < storedPartialCommits < liveFrames）", async () => {
 	const result = await runLiveStreamDemo({ chunkDelayMs: 18 });
 
 	expect(result.finalThinking.length).toBeGreaterThan(0);
@@ -11,7 +11,7 @@ it.skip("双窗口合并器实现高频内存流式推送与定期合并落盘�
 	expect(result.sampleAppendOps.some((op) => op[0] === "a")).toBe(true);
 });
 
-it.skip("ConversationTranscript 支持向上翻页、断线溢出标记 gap 与 fillGap 无损补洞", async () => {
+it("ConversationTranscript 支持向上翻页、断线溢出标记 gap 与 fillGap 无损补洞", async () => {
 	const result = await runLiveStreamDemo({ chunkDelayMs: 8 });
 	const t = result.transcriptSummary;
 
