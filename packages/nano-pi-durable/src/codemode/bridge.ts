@@ -16,13 +16,31 @@ export type CodemodeStoreData = { [key: string]: JsonValue };
  *    - 若 `result.isError` 为 `true`，抛出 `new Error(result.output)`，让沙箱内脚本可通过 `try/catch` 感知，且绝对无法绕过安全边界；
  *    - 否则返回 `result.output`。
  */
-export function bridgeToolsForCodemode(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	api: ToolExecutionApi,
-): CodemodeTool[] {
+export function bridgeToolsForCodemode(api: ToolExecutionApi): CodemodeTool[] {
 	// 把除 codemode 外的工具包装为 CodemodeTool，并通过 api.executeTool() 派生嵌套子 ToolTask。
-	// TODO: 实现 Codemode 嵌套工具调用的安全桥接
-	throw new Error("请先实现 bridgeToolsForCodemode() 中的沙箱工具桥接。");
+	const bridged: CodemodeTool[] = [];
+	for (const { tool } of api.registry.tools()) {
+		if (tool.name === "codemode") {
+			continue;
+		}
+		bridged.push({
+			name: tool.name,
+			description: tool.description,
+			inputSchema: tool.parameters as unknown as { [key: string]: unknown },
+			async execute(rawArgs, { signal }) {
+				const normalizedArgs =
+					rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+						? (rawArgs as Record<string, unknown>)
+						: {};
+				const result = await api.executeTool(tool.name, normalizedArgs, { signal });
+				if (result.isError) {
+					throw new Error(result.output);
+				}
+				return result.output;
+			},
+		});
+	}
+	return bridged;
 }
 
 /**
@@ -35,12 +53,16 @@ export function bridgeToolsForCodemode(
  * 4. 返回合并后的新 `CodemodeStoreData`。
  */
 export function applyCodemodeStoreWrites(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	current: CodemodeStoreData,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	writes: CodemodeStoreWrites,
 ): CodemodeStoreData {
 	// 不可变应用 writes.delete 与 writes.set，产出新的 CodemodeStoreDoc 快照。
-	// TODO: 实现 Codemode storeWrites 的不可变状态合并
-	throw new Error("请先实现 applyCodemodeStoreWrites() 中的持久化状态合并。");
+	const next: CodemodeStoreData = { ...current };
+	for (const key of writes.delete) {
+		delete next[key];
+	}
+	for (const [key, value] of Object.entries(writes.set)) {
+		next[key] = structuredClone(value) as JsonValue;
+	}
+	return next;
 }
