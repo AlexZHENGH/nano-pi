@@ -13,15 +13,23 @@ export function isTerminalTaskStatus(status: TaskStatus): boolean {
  * - `"allSettled"`：当且仅当 `wait.taskIds` 中每个任务都存在且已处于终态（`completed` / `failed` / `cancelled`）时返回 `true`；
  * - `"anySettled"`：只要 `wait.taskIds` 中任意一个任务存在且已处于终态即返回 `true`。
  */
-export function isWaitSatisfied(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	wait: TaskWait,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
-	tasks: ReadonlyMap<TaskId, TaskRecord>,
-): boolean {
+export function isWaitSatisfied(wait: TaskWait, tasks: ReadonlyMap<TaskId, TaskRecord>): boolean {
+	if (wait.taskIds.length === 0) {
+		return true;
+	}
+
 	// 按 wait.kind 分别检查 allSettled 与 anySettled 条件，注意空数组直接视为已满足。
-	// TODO: 实现 allSettled / anySettled 等待条件求值
-	throw new Error("请先实现 isWaitSatisfied() 中的等待条件求值。");
+	if (wait.kind === "allSettled") {
+		return wait.taskIds.every((id) => {
+			const record = tasks.get(id);
+			return record !== undefined && isTerminalTaskStatus(record.status);
+		});
+	}
+
+	return wait.taskIds.some((id) => {
+		const record = tasks.get(id);
+		return record !== undefined && isTerminalTaskStatus(record.status);
+	});
 }
 
 /**
@@ -33,12 +41,37 @@ export function isWaitSatisfied(
  * - 只返回仍处于非终态（`runnable` / `running` / `waiting`）的后代任务 ID（不包含 `ownerTaskId` 本身）。
  */
 export function collectCascadeCancellations(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	ownerTaskId: TaskId,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	tasks: ReadonlyMap<TaskId, TaskRecord>,
 ): TaskId[] {
-	// 从 ownerTaskId 出发广度或深度优先遍历所有 ownership.kind === "task" 的归属后代，过滤出未终结任务。
-	// TODO: 实现多层级 ownership 级联取消收集
-	throw new Error("请先实现 collectCascadeCancellations() 中的归属级联取消收集。");
+	// 先建立 ownerId -> 直接子任务列表索引，再从 ownerTaskId 广度优先遍历整棵归属子树。
+	const childrenByOwner = new Map<TaskId, TaskRecord[]>();
+	for (const task of tasks.values()) {
+		if (task.ownership.kind === "task") {
+			const list = childrenByOwner.get(task.ownership.taskId) ?? [];
+			list.push(task);
+			childrenByOwner.set(task.ownership.taskId, list);
+		}
+	}
+
+	const result: TaskId[] = [];
+	const visited = new Set<TaskId>([ownerTaskId]);
+	const queue: TaskId[] = [ownerTaskId];
+
+	while (queue.length > 0) {
+		const currentOwner = queue.shift();
+		if (!currentOwner) continue;
+		const children = childrenByOwner.get(currentOwner) ?? [];
+		for (const child of children) {
+			if (visited.has(child.id)) continue;
+			visited.add(child.id);
+			if (!isTerminalTaskStatus(child.status)) {
+				result.push(child.id);
+			}
+			// 即使中间层已经终结，仍继续检查其下是否遗留未终结的孙任务。
+			queue.push(child.id);
+		}
+	}
+
+	return result;
 }

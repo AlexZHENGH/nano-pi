@@ -7,7 +7,7 @@ import {
 	runSchedulerDemo,
 } from "./scheduler.ts";
 
-it.skip("allSettled 并发执行子任务并在全部终结后自动唤醒父任务聚合结果", async () => {
+it("allSettled 并发执行子任务并在全部终结后自动唤醒父任务聚合结果", async () => {
 	const result = await runSchedulerDemo();
 
 	expect(result.report.release).toBe("v0.15.2");
@@ -17,7 +17,7 @@ it.skip("allSettled 并发执行子任务并在全部终结后自动唤醒父任
 	expect(result.graphSnapshots.length).toBeGreaterThanOrEqual(2);
 });
 
-it.skip("anySettled 胜出与主动 cancel() 都会沿 ownership 级联取消未终结后代任务", async () => {
+it("anySettled 胜出与主动 cancel() 都会沿 ownership 级联取消未终结后代任务", async () => {
 	const result = await runSchedulerDemo();
 	expect(result.raceWinner).toBe("mirror-fast");
 	expect(result.raceChildStatuses["mirror-fast"]).toBe("completed");
@@ -121,7 +121,7 @@ it.skip("anySettled 胜出与主动 cancel() 都会沿 ownership 级联取消未
 	await session.close(ctx);
 });
 
-it.skip("中途关闭后重开同一存储并调用 resume() 可从断点续跑直至完成", async () => {
+it("中途关闭后重开同一存储并调用 resume() 可从断点续跑直至完成", async () => {
 	const ctx = BACKGROUND_CONTEXT;
 	const storage = new MemoryStorage();
 
