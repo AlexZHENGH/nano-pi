@@ -64,3 +64,22 @@ export const ToolResultEntry = defineEntry<ToolResultEntryData>("pi.tool-result"
 
 /** 内置非破坏性上下文重置条目定义。 */
 export const ResetEntry = defineEntry<ResetEntryData>("pi.reset");
+
+/** 触发上下文压缩的四类原因。 */
+export type CompactionReason = "background" | "threshold" | "overflow" | "manual";
+
+/**
+ * 持久化上下文压缩条目的数据结构：
+ * - `summary`：压缩生成的阶段性摘要文本；
+ * - `firstKeptEntryId`：摘要之后第一条继续保留的原文条目 ID（相当于官方 `head` 锚点）；
+ * - `reason`：触发此次压缩的原因。
+ */
+export type CompactionEntryData = {
+	readonly summary: string;
+	readonly firstKeptEntryId: string;
+	readonly reason: CompactionReason;
+	readonly summarizedCount: number;
+};
+
+/** 内置持久化上下文压缩条目定义（`pi.compaction`）。 */
+export const CompactionEntry = defineEntry<CompactionEntryData>("pi.compaction");

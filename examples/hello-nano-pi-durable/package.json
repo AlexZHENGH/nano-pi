@@ -9,7 +9,8 @@
 		"dev:codemode": "node codemode/cli.ts",
 		"dev:live-stream": "node live-stream/cli.ts",
 		"dev:sqlite-telemetry": "node sqlite-telemetry/cli.ts",
-		"dev": "pnpm run dev:sqlite-telemetry"
+		"dev:compaction": "node compaction/cli.ts",
+		"dev": "pnpm run dev:compaction"
 	},
 	"dependencies": {
 		"nano-chord": "workspace:*",

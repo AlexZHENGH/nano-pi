@@ -12,6 +12,9 @@ export { type DefineDocOptions, defineDoc, docStorageKey } from "./documents.ts"
 export {
 	AssistantEntry,
 	type AssistantEntryData,
+	CompactionEntry,
+	type CompactionEntryData,
+	type CompactionReason,
 	defineEntry,
 	type PersistedToolCall,
 	ResetEntry,
@@ -23,6 +26,25 @@ export {
 } from "./entries.ts";
 export { ConversationBusy, errorMessage, ReadOnlySession } from "./errors.ts";
 export { AgentDoc, type AgentState } from "./harness/agent.ts";
+export {
+	type BeforeCompactContext,
+	type BeforeCompactDecision,
+	type BeforeCompactHook,
+	buildCompactedView,
+	type CompactedContextView,
+	type CompactionCut,
+	type CompactionHooks,
+	type CompactionInput,
+	type CompactionSettings,
+	CompactionTask,
+	type CompactionTaskOutput,
+	estimateActiveContextTokens,
+	estimateEntryTokens,
+	isCompactionPlacementStale,
+	isContextOverflowError,
+	runBeforeCompactHooks,
+	selectCompactionCut,
+} from "./harness/compaction.ts";
 export { defineExtension, defineTool, hook, section } from "./harness/define.ts";
 export {
 	type GenerationInput,
@@ -30,6 +52,7 @@ export {
 	GenerationTask,
 } from "./harness/generation.ts";
 export {
+	type ConversationContextSnapshot,
 	Harness,
 	type HarnessConversation,
 	type HarnessOpenOptions,
