@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import type { CodemodeStoreWrites, CodemodeTool } from "@earendil-works/pi-codemode";
 import type { JsonValue } from "nano-chord/delta";
+import { executeRegisteredTool } from "../harness/registry.ts";
 import type { RegistrySnapshot } from "../harness/types.ts";
 import type { Session } from "../session/session.ts";
 import type { ConversationId } from "../types.ts";
@@ -19,16 +21,50 @@ export type CodemodeStoreData = { [key: string]: JsonValue };
  *    - 否则返回 `result.output`。
  */
 export function bridgeToolsForCodemode(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	snapshot: RegistrySnapshot,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	session: Session,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	conversationId: ConversationId,
 ): CodemodeTool[] {
 	// 把除 codemode 外的工具包装为 CodemodeTool，并在嵌套调用时强制走参数校验与 ToolTask 的 beforeTool 守卫链。
-	// TODO: 实现 Codemode 嵌套工具调用的安全桥接
-	throw new Error("请先实现 bridgeToolsForCodemode() 中的沙箱工具桥接。");
+	const bridged: CodemodeTool[] = [];
+	for (const { tool } of snapshot.tools()) {
+		if (tool.name === "codemode") {
+			continue;
+		}
+		bridged.push({
+			name: tool.name,
+			description: tool.description,
+			inputSchema: tool.parameters as unknown as { [key: string]: unknown },
+			async execute(rawArgs, { signal }) {
+				const normalizedArgs =
+					rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+						? (rawArgs as Record<string, unknown>)
+						: {};
+				const toolCallId = `codemode-${randomUUID()}`;
+				const result = await executeRegisteredTool(
+					snapshot,
+					{
+						toolCallId,
+						toolName: tool.name,
+						arguments: normalizedArgs,
+						conversationId,
+					},
+					{
+						conversationId,
+						callId: toolCallId,
+						session,
+						registry: snapshot,
+						signal,
+					},
+				);
+				if (result.isError) {
+					throw new Error(result.output);
+				}
+				return result.output;
+			},
+		});
+	}
+	return bridged;
 }
 
 /**
@@ -41,12 +77,16 @@ export function bridgeToolsForCodemode(
  * 4. 返回合并后的新 `CodemodeStoreData`。
  */
 export function applyCodemodeStoreWrites(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	current: CodemodeStoreData,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	writes: CodemodeStoreWrites,
 ): CodemodeStoreData {
 	// 不可变应用 writes.delete 与 writes.set，产出新的 CodemodeStoreDoc 快照。
-	// TODO: 实现 Codemode storeWrites 的不可变状态合并
-	throw new Error("请先实现 applyCodemodeStoreWrites() 中的持久化状态合并。");
+	const next: CodemodeStoreData = { ...current };
+	for (const key of writes.delete) {
+		delete next[key];
+	}
+	for (const [key, value] of Object.entries(writes.set)) {
+		next[key] = structuredClone(value) as JsonValue;
+	}
+	return next;
 }

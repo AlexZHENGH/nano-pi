@@ -10,7 +10,7 @@ import { expect, it } from "vitest";
 import { createScriptedModels } from "../shared/models.ts";
 import { runCodemodeAuditDemo } from "./codemode.ts";
 
-it.skip("codemode 单次脚本批量扫描源码、受 beforeTool 守卫约束，并跨轮 load 持久化状态修复文件", async () => {
+it("codemode 单次脚本批量扫描源码、受 beforeTool 守卫约束，并跨轮 load 持久化状态修复文件", async () => {
 	const result = await runCodemodeAuditDemo({ chunkDelayMs: 1 });
 
 	expect(result.executions).toHaveLength(2);
@@ -43,7 +43,7 @@ it.skip("codemode 单次脚本批量扫描源码、受 beforeTool 守卫约束�
 	expect(result.configDiff).toContain("+   port: 8080,");
 });
 
-it.skip("codemode 脚本抛错时不污染 CodemodeStoreDoc，且对话分叉按 fork: asOf 继承 store", async () => {
+it("codemode 脚本抛错时不污染 CodemodeStoreDoc，且对话分叉按 fork: asOf 继承 store", async () => {
 	const ctx = BACKGROUND_CONTEXT;
 	const bundle = createScriptedModels(
 		[

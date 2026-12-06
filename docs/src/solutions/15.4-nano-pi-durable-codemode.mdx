@@ -1,0 +1,8 @@
+import { Code } from "astro:components";
+import bridgeSource from "../../../packages/nano-pi-durable/src/codemode/bridge.ts?raw";
+
+`bridgeToolsForCodemode()` 过滤掉 `codemode` 自身，并将嵌套调用统一委托给 `executeRegisteredTool()`（串联 `nano-pi-schema` 参数校验、`ToolTask` 挂接的 `beforeTool` 守卫链与工具执行，拦截或报错时抛回给沙箱脚本）；`applyCodemodeStoreWrites()` 在浅拷贝的新对象上依次应用 `delete` 与 `set`，保证提交线文档不可变更新。
+
+<Code code={bridgeSource} lang="ts" />
+
+启用 `examples/hello-nano-pi-durable/codemode/codemode.test.ts` 中的两条测试后运行 `pnpm test:run` 与 `pnpm dev`，即可观察 QuickJS 沙箱批量巡检、`.env` 安全守卫拦截、跨轮 `store`/`load` 持久化以及出错回滚的完整效果。
