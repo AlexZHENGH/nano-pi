@@ -4,7 +4,8 @@
 	"type": "module",
 	"scripts": {
 		"dev:kernel": "node kernel/cli.ts",
-		"dev": "pnpm run dev:kernel"
+		"dev:scheduler": "node scheduler/cli.ts",
+		"dev": "pnpm run dev:scheduler"
 	},
 	"dependencies": {
 		"nano-chord": "workspace:*",

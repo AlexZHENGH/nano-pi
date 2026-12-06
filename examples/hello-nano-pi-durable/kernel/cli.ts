@@ -19,7 +19,10 @@ for (const pub of result.publications) {
 			const preview = text.length > 16 ? `${text.slice(0, 16)}…` : text;
 			return `entry(${change.entry.type}:"${preview}")`;
 		}
-		return `doc(${change.docName}@${change.scopeKey} ops=${JSON.stringify(change.ops)})`;
+		if (change.kind === "doc") {
+			return `doc(${change.docName}@${change.scopeKey} ops=${JSON.stringify(change.ops)})`;
+		}
+		return `task(${change.task.kind}:${change.task.status}@${change.task.phase})`;
 	});
 	console.log(`  commit #${pub.commit}: ${summary.join(", ")}`);
 }

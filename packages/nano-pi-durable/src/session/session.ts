@@ -20,7 +20,12 @@ import type {
 	EntryRecord,
 	ForkConversationOptions,
 	ReadEntriesOptions,
+	SpawnTaskOptions,
 	Storage,
+	TaskDefinition,
+	TaskId,
+	TaskRecord,
+	TaskRecordPatch,
 	Transaction,
 } from "../types.ts";
 import { resolveConversationEntries, resolveDocValueAsOf } from "./lineage.ts";
@@ -51,6 +56,7 @@ export class Session {
 	private readonly entriesById = new Map<EntryId, EntryRecord>();
 	private readonly entriesByConversation = new Map<ConversationId, EntryRecord[]>();
 	private readonly docRevisions = new Map<string, DocRevision[]>();
+	private readonly tasksById = new Map<TaskId, TaskRecord>();
 	private readonly listeners = new Set<CommitListener>();
 	private queue: Promise<unknown> = Promise.resolve();
 	private closed = false;
@@ -78,6 +84,9 @@ export class Session {
 		}
 		for (const [key, revisions] of Object.entries(snapshot.docRevisions)) {
 			session.docRevisions.set(key, [...revisions]);
+		}
+		for (const task of snapshot.tasks) {
+			session.tasksById.set(task.id, task);
 		}
 
 		return session;
@@ -137,10 +146,12 @@ export class Session {
 		for (const [key, list] of this.docRevisions.entries()) {
 			stagedDocRevisions.set(key, [...list]);
 		}
+		const stagedTasks = new Map<TaskId, TaskRecord>(this.tasksById);
 
 		const createdConversations: ConversationRecord[] = [];
 		const appendedEntries: EntryRecord[] = [];
 		const docWrites: DocWrite[] = [];
+		const mutatedTasks = new Map<TaskId, TaskRecord>();
 		const changes: CommitChange[] = [];
 
 		const tx: Transaction = {
@@ -345,22 +356,104 @@ export class Session {
 				const nextValue = updater(structuredClone(current));
 				return tx.setDoc(def, nextValue, scopeKey);
 			},
+
+			spawnTask<TInput, TState, TOutput>(
+				def: TaskDefinition<TInput, TState, TOutput>,
+				input: TInput,
+				options?: SpawnTaskOptions,
+			): TaskRecord<TInput, TState, TOutput> {
+				const id = options?.id ?? `task_${randomUUID().slice(0, 8)}`;
+				if (stagedTasks.has(id)) {
+					throw new Error(`任务 "${id}" 已存在。`);
+				}
+				const ownership = options?.ownership ?? { kind: "root" };
+				const clonedInput = structuredClone(input);
+				const record: TaskRecord<TInput, TState, TOutput> = {
+					id,
+					kind: def.kind,
+					status: "runnable",
+					phase: def.initialPhase,
+					input: clonedInput,
+					state: structuredClone(def.initialState(clonedInput)),
+					ownership: structuredClone(ownership),
+					...(options?.conversationId !== undefined
+						? { conversationId: options.conversationId }
+						: {}),
+					createdAtCommit: nextCommit,
+					updatedAtCommit: nextCommit,
+				};
+				stagedTasks.set(id, record);
+				mutatedTasks.set(id, record);
+				changes.push({ kind: "task", task: structuredClone(record) });
+				return structuredClone(record);
+			},
+
+			task(id: TaskId): TaskRecord | undefined {
+				const record = stagedTasks.get(id);
+				return record ? structuredClone(record) : undefined;
+			},
+
+			tasks(): TaskRecord[] {
+				return [...stagedTasks.values()].map((record) => structuredClone(record));
+			},
+
+			updateTask(id: TaskId, patch: TaskRecordPatch): TaskRecord {
+				const existing = stagedTasks.get(id);
+				if (!existing) {
+					throw new Error(`无法更新任务：任务 "${id}" 不存在。`);
+				}
+				const nextWait = patch.wait === null ? undefined : (patch.wait ?? existing.wait);
+				const updated: TaskRecord = {
+					id: existing.id,
+					kind: existing.kind,
+					status: patch.status ?? existing.status,
+					phase: patch.phase ?? existing.phase,
+					input: existing.input,
+					state: patch.state !== undefined ? structuredClone(patch.state) : existing.state,
+					...(patch.output !== undefined
+						? { output: structuredClone(patch.output) }
+						: existing.output !== undefined
+							? { output: existing.output }
+							: {}),
+					...(patch.error !== undefined
+						? { error: patch.error }
+						: existing.error !== undefined
+							? { error: existing.error }
+							: {}),
+					...(nextWait !== undefined ? { wait: structuredClone(nextWait) } : {}),
+					ownership: existing.ownership,
+					...(existing.conversationId !== undefined
+						? { conversationId: existing.conversationId }
+						: {}),
+					createdAtCommit: existing.createdAtCommit,
+					updatedAtCommit: nextCommit,
+				};
+				stagedTasks.set(id, updated);
+				mutatedTasks.set(id, updated);
+				changes.push({ kind: "task", task: structuredClone(updated) });
+				return structuredClone(updated);
+			},
 		};
 
 		const result = fn(tx);
 
 		// 纯读事务不推进提交号，不触发存储落盘，也不发布事件。
 		const hasWrites =
-			createdConversations.length > 0 || appendedEntries.length > 0 || docWrites.length > 0;
+			createdConversations.length > 0 ||
+			appendedEntries.length > 0 ||
+			docWrites.length > 0 ||
+			mutatedTasks.size > 0;
 		if (!hasWrites) {
 			return result;
 		}
 
+		const writtenTasks = [...mutatedTasks.values()];
 		const batch: CommitBatch = {
 			commit: nextCommit,
 			conversations: createdConversations,
 			entries: appendedEntries,
 			docWrites,
+			tasks: writtenTasks,
 		};
 
 		// 先原子写入存储，成功后才把草稿区切换为正式内存状态并通知订阅者。
@@ -385,6 +478,9 @@ export class Session {
 				list.push(write.revision);
 				this.docRevisions.set(storageKey, list);
 			}
+		}
+		for (const task of writtenTasks) {
+			this.tasksById.set(task.id, task);
 		}
 		this.currentCommit = nextCommit;
 

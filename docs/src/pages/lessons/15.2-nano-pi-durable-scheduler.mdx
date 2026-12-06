@@ -1,0 +1,84 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "15.2 实现任务状态机调度器"
+description: "将 Task 提升为 Session 一等持久化实体，实现阶段状态机调度器、allSettled/anySettled 唤醒、ownership 级联取消、watchTaskGraph 与崩溃恢复循环。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import NanoPiDurableSchedulerDemo from "../../components/NanoPiDurableSchedulerDemo.tsx";
+
+在 `15.1` 搭好单调提交线之后，我们就可以把耗时操作（调用模型、执行工具、并发巡检）建模成**可中断、可挂起、可恢复的持久化状态机**。为什么不直接用 JavaScript 的 `Promise.all()` 或 `Promise.race()`？因为内存里的 Promise 链一旦遇到进程退出就会彻底蒸发；而把每个任务的 `status`、`phase`、`state` 和 `wait` 条件作为一等实体写入 `Session` 后，哪怕进程在中途断开，重新打开存储执行 `resume()` 也能从最近一个持久化检查点继续推进。
+
+这一课我们用“工程交付前巡检任务图”（并发派发 `format`、`typecheck`、`unit-test` 并聚合报告）以及“镜像竞速”（`anySettled` 胜出后自动取消慢镜像）来验证任务状态机调度器：
+
+<NanoPiDurableSchedulerDemo client:load />
+
+## 为什么把 `Task` 提升为 `Session` 的一等公民
+
+我们在 `types.ts`、`memory.ts` 与 `session.ts` 中为 `Storage` 和 `Transaction` 增加了专门的 `tasks` 槽位（`tx.spawnTask()`、`tx.task()`、`tx.tasks()`、`tx.updateTask()`），而不是把任务塞进普通 `Document` 中：
+
+- **单事务原子耦合**：父任务可以在同一次 `runtime.commit()` 中同时派生 3 个子任务并写入业务文档，要么全部落盘，要么全部回滚；
+- **调度查询与 SQLite 可观测性**：`Scheduler` 每次提交后只需扫描 `tx.tasks()` 即可发现就绪任务或待唤醒任务；到 `15.6` 接入 SQLite 时，还能直接映射成独立的 `tasks` 数据表。
+
+> [!NOTE]
+> **为什么 Pi 团队没有把 `Task` 放进 `chord`，而是放在 `pi-durable` 这一层实现？**
+>
+> 第 10–11 章看到的 Chord `defineJob()` 是绑定在对象宿主生命周期上的**内存态后台协程**，进程重启后只负责重新拉起函数，不持久化 `phase`、`wait` 条件或 `output`。Pi 团队在设计 `pi-durable` 时，将持久化 `Task` 放在 `pi-durable` 层（本课的 `nano-pi-durable` 沿用同一分层）主要基于三点考量：
+>
+> 1. **与对话条目、文档共享同一提交线**：例如“写入工具结果条目 + 标记工具任务完成 + 唤醒父任务”必须在同一个原子 `commit` 内生效，不能裂成 `chord` 与 `pi-durable` 两笔事务；
+> 2. **不强依赖 Chord `Host`**：`pi-durable` 只复用 `chord` 的无宿主原语（`context` / `delta` / `sqlite`），因此可以独立运行在 CLI 或 Serverless 环境中，而不必先启动一整套 Chord 对象宿主；
+> 3. **职责边界清晰**：`chord` 负责应用级进程拓扑、多端同步与长驻 `Job`，`pi-durable` 负责单场 Agent 会话内部可崩溃恢复的确定性任务图。
+
+## 显式阶段状态机与崩溃恢复不变量
+
+一个任务从诞生到终结经历六种状态：
+
+```mermaid
+flowchart TD
+  Runnable["runnable (就绪)"] -->|Scheduler 认领| Running["running (执行当前 phase)"]
+  Running -->|next| Runnable
+  Running -->|wait 且条件未满足| Waiting["waiting (挂起等待子任务)"]
+  Waiting -->|子任务终结且条件满足| Runnable
+  Running -->|进程崩溃重开 resume| Runnable
+  Running -->|complete| Completed["completed (终态)"]
+  Running -->|fail / 未捕获异常| Failed["failed (终态)"]
+  Runnable -->|cancel / 父任务终结| Cancelled["cancelled (终态)"]
+  Running -->|cancel / 父任务终结| Cancelled
+  Waiting -->|cancel / 父任务终结| Cancelled
+```
+
+`Scheduler` 围绕这条状态机维持三条关键不变量：
+
+1. **事务外执行 I/O，事务内提交迁移**：阶段函数 `run(task, runtime)` 在事务外执行异步操作，只能通过 `runtime.commit()` 写入副作用，并在返回 `PhaseTransition`（`next` / `wait` / `complete` / `fail`）后由调度器在单次原子提交内更新任务记录。
+2. **挂起前先检查就绪态**：当阶段返回 `kind: "wait"` 时，如果子任务在父任务提交 `wait` 之前就已经全部终结，`Scheduler` 会立刻识别 `isWaitSatisfied() === true` 并让父任务直接保持 `runnable` 进入下一阶段，彻底杜绝“错过唤醒事件导致永久挂起”的竞态。
+3. **重开即恢复（`resume()`）**：如果进程在某个阶段执行中途退出，该任务在存储中会停留在 `running`。重新打开同一份存储并调用 `scheduler.resume()` 时，调度器会先把所有 `running` 任务原子重置为 `runnable`，再扫描唤醒已满足条件的 `waiting` 任务，随后拉起并发执行。
+
+## 等待条件与 `ownership` 级联取消
+
+在 `packages/nano-pi-durable/src/harness/scheduler.ts` 中，调度主循环、并发认领、`watchTaskGraph()` 与 `resume()` 已经搭好；决定任务图正确性的两个核心规则函数抽离在 `packages/nano-pi-durable/src/harness/scheduler-rules.ts` 中：
+
+- **`isWaitSatisfied(wait, tasks)`**：决定一个 `waiting` 任务何时被唤醒。`allSettled` 要求列表里所有子任务都存在且进入终态（`completed` / `failed` / `cancelled`）；`anySettled` 只要其中任意一个进入终态即满足；若 `taskIds` 为空数组，两者都直接返回 `true`。
+- **`collectCascadeCancellations(ownerTaskId, tasks)`**：当父任务进入任意终态（主动 `cancel()`、正常 `complete` 如 `anySettled` 竞速胜出，或 `fail`）时，沿 `ownership: { kind: "task", taskId }` 递归遍历多层级归属树，收集所有仍处于非终态（`runnable` / `running` / `waiting`）的后代任务 ID，交由调度器在同一事务中全部置为 `cancelled`，并向正在执行中的任务发送 `AbortSignal`。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/15.2 15.2-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-durable/scheduler/scheduler.test.ts` 中把三条 `it.skip` 改为 `it`，运行 `pnpm test:run` 观察它们因缺少等待判定与级联取消逻辑而失败。
+>
+> 补全 `packages/nano-pi-durable/src/harness/scheduler-rules.ts` 中的两个函数：
+>
+> 1. `isWaitSatisfied(wait, tasks)`：处理空 `taskIds`、`allSettled` 与 `anySettled` 判定；
+> 2. `collectCascadeCancellations(ownerTaskId, tasks)`：沿 `ownership.kind === "task"` 递归遍历整棵归属子树（带环路保护），收集所有非终态后代任务 ID（不含 `ownerTaskId` 自身）。
+>
+> 完成后删除两处 TODO 与对应的 `biome-ignore` 注释，运行测试与本地示例观察 `watchTaskGraph` 的实时任务树迁移与竞速级联取消：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="15.2-nano-pi-durable-scheduler" tag="15.2-solution" />

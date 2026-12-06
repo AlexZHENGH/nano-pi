@@ -15,6 +15,140 @@ export type ConversationId = string;
 /** 对话条目的唯一标识。 */
 export type EntryId = string;
 
+/** 持久化任务的唯一标识。 */
+export type TaskId = string;
+
+/**
+ * 持久化任务的生命周期状态。
+ *
+ * - `"runnable"`：就绪，等待调度器认领执行当前 `phase`；
+ * - `"running"`：正在执行当前 `phase`（进程崩溃重开时会重置回 `"runnable"` 重试）；
+ * - `"waiting"`：挂起等待 `wait` 条件满足，满足后原子切回 `"runnable"`；
+ * - `"completed"` / `"failed"` / `"cancelled"`：三类终态，终结后不再迁移。
+ */
+export type TaskStatus = "runnable" | "running" | "waiting" | "completed" | "failed" | "cancelled";
+
+/**
+ * 任务的归属关系（用于构筑任务树与级联取消）。
+ *
+ * - `"root"`：独立根任务；
+ * - `"task"`：归属某个父任务，父任务进入终态（完成/失败/取消）时，未终结的子任务自动级联取消；
+ * - `"conversation"`：归属某个对话。
+ */
+export type TaskOwnership =
+	| { readonly kind: "root" }
+	| { readonly kind: "task"; readonly taskId: TaskId }
+	| { readonly kind: "conversation"; readonly conversationId: ConversationId };
+
+/**
+ * 任务挂起等待子任务终结的条件。
+ *
+ * - `"allSettled"`：所有 `taskIds` 均进入终态（`completed` / `failed` / `cancelled`）时唤醒；
+ * - `"anySettled"`：任意一个 `taskId` 进入终态时唤醒（列表为空时不等待，直接满足）。
+ */
+export type TaskWait = {
+	readonly kind: "allSettled" | "anySettled";
+	readonly taskIds: readonly TaskId[];
+};
+
+/**
+ * 写入存储的单条持久化任务记录。
+ */
+export type TaskRecord<TInput = unknown, TState = unknown, TOutput = unknown> = {
+	readonly id: TaskId;
+	readonly kind: string;
+	readonly status: TaskStatus;
+	readonly phase: string;
+	readonly input: TInput;
+	readonly state: TState;
+	readonly output?: TOutput;
+	readonly error?: string;
+	readonly wait?: TaskWait;
+	readonly ownership: TaskOwnership;
+	readonly conversationId?: ConversationId;
+	readonly createdAtCommit: Commit;
+	readonly updatedAtCommit: Commit;
+};
+
+/** 终态任务的规范化结果，供父任务通过 `runtime.outcomes()` 聚合读取。 */
+export type TaskOutcome<TOutput = unknown> =
+	| { readonly taskId: TaskId; readonly status: "completed"; readonly output: TOutput }
+	| { readonly taskId: TaskId; readonly status: "failed"; readonly error: string }
+	| { readonly taskId: TaskId; readonly status: "cancelled" };
+
+/** 阶段函数执行完毕后返回的显式状态迁移指令（辨别联合）。 */
+export type PhaseTransition<TState = unknown, TOutput = unknown> =
+	| { readonly kind: "next"; readonly phase: string; readonly state?: TState }
+	| {
+			readonly kind: "wait";
+			readonly phase: string;
+			readonly wait: TaskWait;
+			readonly state?: TState;
+	  }
+	| { readonly kind: "complete"; readonly output: TOutput }
+	| { readonly kind: "fail"; readonly error: string };
+
+/** 传入阶段函数的任务运行时句柄：隔离事务写入与外部异步 I/O。 */
+export type TaskRuntime = {
+	readonly taskId: TaskId;
+	readonly signal: AbortSignal;
+	/** 发起一次原子事务提交（可用于派生子任务、写条目或更新文档）。 */
+	commit<T>(fn: (tx: Transaction) => T): Promise<T>;
+	/** 读取指定子任务列表的终态结果。 */
+	outcomes(taskIds: readonly TaskId[]): Promise<readonly TaskOutcome[]>;
+};
+
+/**
+ * 类型化的持久化任务定义，通过 `defineTask()` 创建。
+ *
+ * 第四个泛型参数 `THooks` 在类型层声明该任务向扩展暴露的钩子签名，
+ * 供 `hook(Task, handlers)` 与 `HooksOf<K>` 自动推导。
+ */
+export type TaskDefinition<
+	TInput = unknown,
+	TState = unknown,
+	TOutput = unknown,
+	THooks extends object = object,
+> = {
+	readonly kind: string;
+	readonly initialPhase: string;
+	readonly initialState: (input: TInput) => TState;
+	readonly phases: Readonly<
+		Record<
+			string,
+			(
+				task: TaskRecord<TInput, TState, TOutput>,
+				runtime: TaskRuntime,
+			) => Promise<PhaseTransition<TState, TOutput>> | PhaseTransition<TState, TOutput>
+		>
+	>;
+	/** 仅用于编译期承载钩子映射类型 `THooks` 的幽灵标记，运行时恒为 `undefined`。 */
+	readonly __hooks?: THooks;
+};
+
+/** 派生新任务时的可选配置。 */
+export type SpawnTaskOptions = {
+	readonly id?: TaskId;
+	readonly ownership?: TaskOwnership;
+	readonly conversationId?: ConversationId;
+};
+
+/** 在事务中更新任务记录字段时的补丁类型。 */
+export type TaskRecordPatch = {
+	readonly status?: TaskStatus;
+	readonly phase?: string;
+	readonly state?: unknown;
+	readonly output?: unknown;
+	readonly error?: string;
+	readonly wait?: TaskWait | null;
+};
+
+/** `watchTaskGraph()` 推送的任务树节点。 */
+export type TaskGraphNode = {
+	readonly task: TaskRecord;
+	readonly children: readonly TaskGraphNode[];
+};
+
 /**
  * 持久化对话的元数据记录。
  *
@@ -149,6 +283,10 @@ export type CommitChange =
 			readonly scopeKey: string;
 			readonly ops: readonly Op[];
 			readonly value: JsonValue;
+	  }
+	| {
+			readonly kind: "task";
+			readonly task: TaskRecord;
 	  };
 
 /**
@@ -167,6 +305,7 @@ export type CommitBatch = {
 	readonly conversations: readonly ConversationRecord[];
 	readonly entries: readonly EntryRecord[];
 	readonly docWrites: readonly DocWrite[];
+	readonly tasks: readonly TaskRecord[];
 };
 
 /**
@@ -179,6 +318,7 @@ export type StorageSnapshot = {
 	readonly conversations: readonly ConversationRecord[];
 	readonly entries: readonly EntryRecord[];
 	readonly docRevisions: Readonly<Record<string, readonly DocRevision[]>>;
+	readonly tasks: readonly TaskRecord[];
 };
 
 /**
@@ -261,6 +401,18 @@ export type Transaction = {
 		updater: (current: TValue) => TValue,
 		scopeKey?: string,
 	): DocWriteResult<TValue>;
+	/** 在当前事务中派生一条新的持久化任务，初始状态为 `"runnable"`。 */
+	spawnTask<TInput, TState, TOutput>(
+		def: TaskDefinition<TInput, TState, TOutput>,
+		input: TInput,
+		options?: SpawnTaskOptions,
+	): TaskRecord<TInput, TState, TOutput>;
+	/** 按 ID 读取单条任务记录。 */
+	task(id: TaskId): TaskRecord | undefined;
+	/** 读取当前会话中的全部任务记录。 */
+	tasks(): TaskRecord[];
+	/** 在当前事务中原子更新指定任务的状态、阶段、等待条件或输出。 */
+	updateTask(id: TaskId, patch: TaskRecordPatch): TaskRecord;
 };
 
 /** 订阅每次写提交落盘通知的监听器函数。 */
