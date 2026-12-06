@@ -11,12 +11,26 @@ import type { EntryRecord } from "../types.ts";
  * 4. 返回新的有序 `EntryRecord[]`（不原地修改入参数组）。
  */
 export function reconcileTranscriptGap(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	currentEntries: readonly EntryRecord[],
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	authoritativeEntries: readonly EntryRecord[],
 ): EntryRecord[] {
 	// 以 entry.id 去重合并历史分页与权威区间，并按 commit 升序稳定排序。
-	// TODO: 实现断线重连后的转录本无损补洞合并
-	throw new Error("请先实现 reconcileTranscriptGap() 中的转录本补洞合并。");
+	const byId = new Map<string, { readonly entry: EntryRecord; readonly order: number }>();
+	let order = 0;
+
+	for (const entry of currentEntries) {
+		byId.set(entry.id, { entry, order });
+		order += 1;
+	}
+	for (const entry of authoritativeEntries) {
+		const existing = byId.get(entry.id);
+		byId.set(entry.id, { entry, order: existing ? existing.order : order });
+		if (!existing) {
+			order += 1;
+		}
+	}
+
+	return [...byId.values()]
+		.sort((a, b) => a.entry.commit - b.entry.commit || a.order - b.order)
+		.map((item) => item.entry);
 }

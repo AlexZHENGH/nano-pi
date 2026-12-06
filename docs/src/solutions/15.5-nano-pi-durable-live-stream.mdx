@@ -1,0 +1,13 @@
+import { Code } from "astro:components";
+import coalescerSource from "../../../packages/nano-pi-durable/src/harness/live-coalescer.ts?raw";
+import gapSource from "../../../packages/nano-pi-durable/src/harness/transcript-gap.ts?raw";
+
+`DeferredCoalescer` 用两个独立的脏标记与定时器将“内存 UI 刷新”与“持久化落盘”彻底解耦，并把所有落盘回调串在 `persistChain` 上，保证 `flush()` 能够可靠等待最后一次写入完成后再退出：
+
+<Code code={coalescerSource} lang="ts" />
+
+`reconcileTranscriptGap()` 以 `entry.id` 去重（同 ID 以权威版本覆盖），并按 `(entry.commit, 原始顺序)` 稳定排序，确保客户端已经向上翻页的历史记录与断线期间新增的条目无缝对齐：
+
+<Code code={gapSource} lang="ts" />
+
+启用 `examples/hello-nano-pi-durable/live-stream/live-stream.test.ts` 中的两条测试后运行 `pnpm test:run` 与 `pnpm dev`，即可看到流式 `[Thinking]`、`0 < storedPartialCommits < liveFrames` 的落盘对比、`["a", ...]` 差分样本与 `fillGap()` 补洞验证。
