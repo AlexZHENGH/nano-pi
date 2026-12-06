@@ -1,0 +1,138 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "14.6 后台上下文压缩与溢出恢复"
+description: "用 @earendil-works/pi-durable 的 CompactionTask 在后台非阻塞地压缩长对话上下文，在忙碌期安全执行手动 compact()，并处理上下文溢出自动重试与 beforeCompact 钩子。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import PiDurableCompactionDemo from "../../components/PiDurableCompactionDemo.tsx";
+
+在第 9 章（`9.3`）里，我们在 `SessionManager` 中实现了同步阻塞式的会话压缩：当上下文快满时，暂停对话、调一次模型生成摘要、写入一条压缩记录，然后再继续。但在 `pi-durable` 这样面向长生命周期、多客户端协作的持久化运行时里，同步阻塞压缩会带来三个新问题：
+
+1. **体验卡顿**：总结上万 token 可能需要数秒甚至十几秒，直接卡住用户的下一轮交互；
+2. **并发冲突**：用户可能在模型还在回答时手动发起压缩，或者多路触发了重复压缩，摘要写回时切点可能已经过时；
+3. **崩溃丢进度**：压缩本身是一次耗时的模型调用，进程在中途重启后需要知道是否要继续或重试。
+
+`@earendil-works/pi-durable` 的解法是**把压缩本身建成内置的持久化任务（`CompactionTask`）**，通过单调提交线与 `pi.compaction` 条目（含 `head` 指针）协作完成非阻塞压缩。
+
+## 三级触发与回合边界落盘
+
+```mermaid
+---
+config:
+  themeVariables:
+    fontSize: 18px
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 36
+    padding: 10
+    wrappingWidth: 260
+---
+flowchart TD
+    Check["每轮生成前估算上下文 Token"] --> Bg{"超过 contextWindow - reserveTokens - backgroundTokens?"}
+    Bg -- 否 --> Gen["正常执行 GenerationTask"]
+    Bg -- 是 --> Block{"超过 contextWindow - reserveTokens?"}
+    Block -- 否 --> Async["后台启动 CompactionTask（不阻塞当前回合）"]
+    Async --> Gen
+    Block -- 是 --> Wait["阻塞等待 CompactionTask 落盘"]
+    Wait --> Gen
+    Gen --> Overflow{"供应商报错 prompt is too long?"}
+    Overflow -- 否 --> Done["回答落盘；待落盘摘要在 turn boundary 生效"]
+    Overflow -- 是 --> Retry["拉起 overflow CompactionTask 并自动重试一次"]
+```
+
+点击下方按钮，预览后台阈值自动压缩、忙碌期手动 `compact()` 在回合边界落盘，以及上下文溢出自动恢复的完整流程：
+
+<PiDurableCompactionDemo client:load />
+
+## 1. 后台阈值自动压缩（`settings.compaction`）
+
+在 `examples/hello-pi-durable/compaction/compaction.ts` 中，我们为 `Harness.open()` 传入压缩策略：
+
+```ts
+const harness = await Harness.open(
+	new MemoryStorage(),
+	{
+		models,
+		registry: createRegistry(),
+		settings: {
+			compaction: {
+				enabled: true,
+				reserveTokens: 1000,
+				keepRecentTokens: 400,
+				backgroundTokens: 800,
+			},
+		},
+	},
+	context,
+);
+await harness.root(context, {
+	agent: { model: { provider: "faux", modelId: "tiny-3k" } },
+});
+```
+
+三个阈值共同划出一条平滑的压缩水位线（以 3000 token 的小窗口模型为例）：
+
+- **后台水位线（`3000 - 1000 - 800 = 1200`）**：跨过这条线后，Harness 在后台拉起一个 `CompactionTask`，当前这轮对话照常推进、不被阻塞；运行中的压缩任务会同步记录在 `LiveDoc`（`docs["pi.live"].compactions`）中；
+- **阻塞水位线（`3000 - 1000 = 2000`）**：如果对话增长过快，在后台压缩完成前就触及硬上限，下一次生成会暂停等待压缩落盘；
+- **保留尾部（`keepRecentTokens = 400`）**：摘要覆盖较早的历史，最近约 400 token 的原始对话逐字保留。
+
+压缩完成后，Harness 会追加一条 `CompactionEntry`（`pi.compaction`），其 `head` 指向第一条保留的原始条目。**底层 `conversation.entries()` 依然保存完整的原始历史**，而 `conversation.context()` 则自动从这条摘要开始拼装给模型的消息列表。
+
+## 2. 忙碌期手动 `compact()` 与过时保护（`stale`）
+
+除了自动阈值，业务代码也可以随时调用 `root.compact(instructions, context)` 主动发起压缩：
+
+```ts
+const manualTaskId = await root.compact("保留住宿与美食清单", context);
+const { state } = await harness.waitForTask(manualTaskId, context);
+const placementId =
+	state.outcome.status === "completed"
+		? state.outcome.result.submissionId
+		: undefined;
+if (placementId !== undefined) {
+	const placement = await harness.submission(placementId, context);
+	const settled = await placement?.wait(context);
+	console.log(settled?.status); // "done"，或过时时为 "unanswered"
+}
+```
+
+如果此时对话正好在生成回答，压缩任务不会强行打断当前回合：
+
+1. `CompactionTask` 在后台生成摘要后，通过提交线提交一条落盘请求（`submissionId`）；
+2. 当前台还在忙碌时，这条落盘请求处于 `queued` 状态，停留在收件箱中；
+3. 当前回答落盘、到达下一个 **turn boundary（回合边界）** 时，摘要自动落盘并结算为 `done`；
+4. 如果在摘要生成期间对话被 `reset()`，或已有切点更靠后的压缩先落盘，这条较旧的摘要会自动结算为 `unanswered`（`reason: "stale"`），避免旧摘要覆盖新历史。
+
+> [!NOTE]
+> `pi-durable` 还支持按模型维度微调阈值（`settings.compaction.modelOverrides["provider/modelId"]`），以及通过 `conversation.configure({ compaction: ... })` 为单条对话覆盖策略，从而让同一个 Harness 同时服务 32k 小模型与 1M 长上下文模型。
+
+## 3. 溢出自动重试与 `beforeCompact` 扩展钩子
+
+除了阈值触发，还有两种高频工程场景：
+
+- **上下文溢出兜底（`overflow`）**：即便关闭了后台压缩或 token 估算存在偏差，只要模型供应商返回“上下文过长”错误（例如 `prompt is too long`），`GenerationTask` 都会自动拉起一次 `reason: "overflow"` 的压缩任务，落盘后自动重试本次生成；
+- **扩展自定义摘要（`beforeCompact`）**：通过 `defineExtension` + `hook(CompactionTask, { beforeCompact })`，业务扩展可以在调摘要模型之前介入——既可以直接返回 `{ kind: "summary", summary: "..." }` 用规则/模板接管摘要生成，也可以返回 `{ kind: "decline" }` 拒绝本次压缩。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/14.6 14.6-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-pi-durable/compaction/compaction.test.ts` 中把两条 `it.skip` 改为 `it`，运行 `pnpm test:run` 观察它们因未实现溢出恢复与自定义压缩钩子而失败。
+>
+> 补全 `examples/hello-pi-durable/compaction/compaction.ts` 中的两处实现：
+>
+> 1. `runOverflowRecoveryDemo()`：关闭后台压缩（`backgroundTokens: 0`），构造会返回 `"prompt is too long"` 的溢出场景，验证 Harness 自动压缩后重新发起生成并产生 `reason: "overflow"` 的 `CompactionEntry`；
+> 2. `createCustomCompactionExtension(customSummary)`：使用 `defineExtension` 与 `hook(CompactionTask, { beforeCompact })` 返回 `{ kind: "summary", summary: customSummary }`，并删除对应的临时 `biome-ignore` 注释。
+>
+> 完成后运行检查、测试与本地示例（可选配置根目录 `.env` 后运行 `pnpm dev -- --live` 体验真实模型手动 `compact()`）：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="14.6-pi-durable-compaction" tag="14.6-solution" />
