@@ -30,7 +30,7 @@ describe("14.6 pi-durable 上下文压缩与溢出恢复", () => {
 		);
 	});
 
-	it.skip("上下文溢出时自动触发 overflow 压缩并重试完成回答", async () => {
+	it("上下文溢出时自动触发 overflow 压缩并重试完成回答", async () => {
 		const result = await runOverflowRecoveryDemo();
 		expect(result.answerStatus).toBe("done");
 		expect(result.headReason).toBe("overflow");
@@ -38,7 +38,7 @@ describe("14.6 pi-durable 上下文压缩与溢出恢复", () => {
 		expect(result.storedEntries).toBeGreaterThan(result.contextMessages);
 	});
 
-	it.skip("beforeCompact 扩展钩子可以接管摘要生成并写入自定义摘要", async () => {
+	it("beforeCompact 扩展钩子可以接管摘要生成并写入自定义摘要", async () => {
 		const context = BACKGROUND_CONTEXT;
 		const faux = fauxProvider({
 			models: [{ id: "tiny-hook", contextWindow: 3000, maxTokens: 1000 }],
@@ -104,9 +104,16 @@ describe("14.6 pi-durable 上下文压缩与溢出恢复", () => {
 			expect(CompactionEntry.is(view.head)).toBe(true);
 			const summaryMsg = view.messages.find((msg) => msg.role === "user");
 			const summaryText =
-				summaryMsg && typeof summaryMsg.content === "string"
-					? summaryMsg.content
-					: "";
+				summaryMsg === undefined
+					? ""
+					: typeof summaryMsg.content === "string"
+						? summaryMsg.content
+						: summaryMsg.content
+								.filter(
+									(b): b is { type: "text"; text: string } => b.type === "text",
+								)
+								.map((b) => b.text)
+								.join("");
 			expect(summaryText).toContain("已由业务扩展直接生成");
 		} finally {
 			await harness.close(context);

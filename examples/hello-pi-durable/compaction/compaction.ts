@@ -308,9 +308,101 @@ export async function runCompactionDemo(
  * 4. 观察第二轮提交最终结算为 `"done"`，且 `view.head` 是 `reason: "overflow"` 的 `CompactionEntry`。
  */
 export async function runOverflowRecoveryDemo(): Promise<OverflowRecoveryResult> {
-	// 按上述提示构造 3000 token 的离线模型、关闭后台压缩并触发一次上下文溢出，验证自动压缩重试后返回结果。
-	// TODO: 实现上下文溢出自动压缩与重试验证，返回 OverflowRecoveryResult。
-	throw new Error("尚未实现 runOverflowRecoveryDemo()");
+	const context = BACKGROUND_CONTEXT;
+	let overflowOnce = false;
+	let summaryCount = 0;
+
+	// 构造会在收到第二次提问时模拟上下文溢出的离线响应函数，并处理摘要请求。
+	async function respond(
+		transcript: TranscriptContext,
+	): Promise<AssistantMessage> {
+		const first = transcript.messages[0];
+		if (
+			first?.role === "system" &&
+			typeof first.content === "string" &&
+			first.content.includes("summarization")
+		) {
+			summaryCount += 1;
+			return fauxAssistantMessage(
+				`## 溢出压缩摘要\n保留前置旅行偏好与已定事项（摘要 #${summaryCount}）。`,
+			);
+		}
+		if (overflowOnce) {
+			overflowOnce = false;
+			return fauxAssistantMessage("", {
+				stopReason: "error",
+				errorMessage: "prompt is too long",
+			});
+		}
+		const question = transcript.messages.findLast(
+			(message) => message.role === "user",
+		);
+		return fauxAssistantMessage(
+			`针对“${extractMessageText(question)}”的回复：${"详细行程建议 ".repeat(120)}`,
+		);
+	}
+
+	const faux = fauxProvider({
+		models: [{ id: "tiny-overflow", contextWindow: 3000, maxTokens: 1000 }],
+	});
+	faux.setResponses(Array.from({ length: 20 }, () => respond));
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	// 关闭后台压缩（backgroundTokens: 0），确保下面的压缩纯粹由上下文溢出触发。
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{
+			models,
+			registry: createRegistry(),
+			settings: {
+				compaction: {
+					enabled: true,
+					reserveTokens: 500,
+					keepRecentTokens: 100,
+					backgroundTokens: 0,
+				},
+			},
+		},
+		context,
+	);
+
+	try {
+		const root = await harness.root(context, {
+			agent: { model: { provider: "faux", modelId: "tiny-overflow" } },
+		});
+
+		// 先积累一轮历史对话，使压缩有可摘要的早期内容。
+		const first = await root.submit(
+			{ type: "input", content: "先帮我列出厦门必去景点" },
+			context,
+		);
+		await first.wait(context);
+
+		// 开启一次上下文溢出错误，验证 Harness 自动压缩并重试一次完成回答。
+		overflowOnce = true;
+		const second = await root.submit(
+			{ type: "input", content: "帮我整理一份打包清单" },
+			context,
+		);
+		const settled = await second.wait(context);
+		const view = await root.context(context);
+		const stored = (await root.entries({}, 1000, undefined, context)).items
+			.length;
+		const headReason = CompactionEntry.is(view.head)
+			? view.head.data.reason
+			: undefined;
+
+		return {
+			answerStatus: settled.status,
+			...(headReason !== undefined ? { headReason } : {}),
+			contextMessages: view.messages.length,
+			storedEntries: stored,
+			summaryCount,
+		};
+	} finally {
+		await harness.close(context);
+	}
 }
 
 /**
@@ -318,15 +410,20 @@ export async function runOverflowRecoveryDemo(): Promise<OverflowRecoveryResult>
  *
  * 提示：
  * 1. 使用 `defineExtension({ name: "custom-compaction", hooks: [hook(CompactionTask, { beforeCompact: ... })] })`；
- * 2. 在 `beforeCompact` 回调中返回 `{ summary: customSummary }` 接管模型总结（不消耗模型请求）。
+ * 2. 在 `beforeCompact` 回调中返回 `{ kind: "summary", summary: customSummary }` 接管模型总结（不消耗模型请求）。
  */
 export function createCustomCompactionExtension(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	customSummary: string,
 ): Extension {
 	// 使用 `defineExtension` 与 `hook(CompactionTask, { beforeCompact })` 返回接管摘要生成的扩展。
-	// TODO: 实现自定义压缩钩子扩展。
-	throw new Error("尚未实现 createCustomCompactionExtension()");
+	return defineExtension({
+		name: "custom-compaction",
+		hooks: [
+			hook(CompactionTask, {
+				beforeCompact: () => ({ kind: "summary", summary: customSummary }),
+			}),
+		],
+	});
 }
 
 // 导出内部依赖以确保练习者在补全 TODO 时可直接复用这些符号。
