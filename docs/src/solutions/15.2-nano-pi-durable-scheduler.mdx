@@ -1,0 +1,8 @@
+import { Code } from "astro:components";
+import rulesSource from "../../../packages/nano-pi-durable/src/harness/scheduler-rules.ts?raw";
+
+`isWaitSatisfied()` 先处理空数组边界，再按 `allSettled`（`every`）与 `anySettled`（`some`）检查目标任务是否全部或至少一个进入终态；`collectCascadeCancellations()` 先构建 `ownerTaskId → children` 邻接表，再用带 `visited` 集合的广度优先遍历沿 `ownership.kind === "task"` 收集所有尚未终结的后代任务 ID。
+
+<Code code={rulesSource} lang="ts" />
+
+启用 `examples/hello-nano-pi-durable/scheduler/scheduler.test.ts` 中的三条测试后运行 `pnpm test:run` 与 `pnpm dev`，即可观察巡检任务图的实时迁移、`mirror-slow` 的级联取消，以及重开存储后的 `resume()` 断点续跑。
