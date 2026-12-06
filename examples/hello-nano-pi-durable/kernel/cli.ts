@@ -27,6 +27,10 @@ for (const pub of result.publications) {
 			console.log(`  [doc]   ${change.docName} @ ${change.scopeKey}`);
 			console.log(`          ops:   ${JSON.stringify(change.ops)}`);
 			console.log(`          value: ${JSON.stringify(change.value)}`);
+		} else {
+			console.log(
+				`  [task]  ${change.task.kind} (${change.task.status} @ ${change.task.phase})`,
+			);
 		}
 	}
 }

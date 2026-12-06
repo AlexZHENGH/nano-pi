@@ -8,6 +8,8 @@ import type {
 	EntryRecord,
 	Storage,
 	StorageSnapshot,
+	TaskId,
+	TaskRecord,
 } from "../types.ts";
 
 /**
@@ -21,6 +23,7 @@ export class MemoryStorage implements Storage {
 	private readonly conversations: ConversationRecord[] = [];
 	private readonly entries: EntryRecord[] = [];
 	private readonly docRevisions = new Map<string, DocRevision[]>();
+	private readonly tasks = new Map<TaskId, TaskRecord>();
 
 	async load(ctx: ChordContext): Promise<StorageSnapshot> {
 		ctx.abortSignal?.throwIfAborted();
@@ -34,6 +37,7 @@ export class MemoryStorage implements Storage {
 			conversations: structuredClone(this.conversations),
 			entries: structuredClone(this.entries),
 			docRevisions: docRecord,
+			tasks: structuredClone([...this.tasks.values()]),
 		};
 	}
 
@@ -65,6 +69,10 @@ export class MemoryStorage implements Storage {
 				list.push(revision);
 				this.docRevisions.set(key, list);
 			}
+		}
+
+		for (const task of batch.tasks) {
+			this.tasks.set(task.id, structuredClone(task));
 		}
 
 		this.currentCommit = batch.commit;

@@ -20,7 +20,12 @@ import type {
 	EntryRecord,
 	ForkConversationOptions,
 	ReadEntriesOptions,
+	SpawnTaskOptions,
 	Storage,
+	TaskDefinition,
+	TaskId,
+	TaskRecord,
+	TaskRecordPatch,
 	Transaction,
 } from "../types.ts";
 import { resolveConversationEntries, resolveDocValueAsOf } from "./lineage.ts";
@@ -53,6 +58,7 @@ export class Session {
 	private readonly entriesById = new Map<EntryId, EntryRecord>();
 	private readonly entriesByConversation = new Map<ConversationId, EntryRecord[]>();
 	private readonly docRevisions = new Map<string, DocRevision[]>();
+	private readonly tasksById = new Map<TaskId, TaskRecord>();
 	private readonly listeners = new Set<CommitListener>();
 	private queue: Promise<unknown> = Promise.resolve();
 	private closed = false;
@@ -84,6 +90,10 @@ export class Session {
 		// 3. 拷贝各文档桶的修订序列，供后续只读查询与历史回溯。
 		for (const [key, revisions] of Object.entries(snapshot.docRevisions)) {
 			session.docRevisions.set(key, [...revisions]);
+		}
+		// 4. 重建持久化任务表索引。
+		for (const task of snapshot.tasks) {
+			session.tasksById.set(task.id, task);
 		}
 
 		return session;
@@ -162,11 +172,13 @@ export class Session {
 		for (const [key, list] of this.docRevisions.entries()) {
 			stagedDocRevisions.set(key, [...list]);
 		}
+		const stagedTasks = new Map<TaskId, TaskRecord>(this.tasksById);
 
 		// 本次事务待落盘的增量集合与对外广播变更列表；touchedDocs 记录经 tx.doc() 取出、可能被原地修改的草稿。
 		const createdConversations: ConversationRecord[] = [];
 		const appendedEntries: EntryRecord[] = [];
 		const docWrites: DocWrite[] = [];
+		const mutatedTasks = new Map<TaskId, TaskRecord>();
 		const changes: CommitChange[] = [];
 		const touchedDocs = new Map<
 			string,
@@ -452,6 +464,87 @@ export class Session {
 					value: structuredClone(nextSnapshot),
 				};
 			},
+			spawnTask<TInput, TState, TOutput>(
+				def: TaskDefinition<TInput, TState, TOutput>,
+				input: TInput,
+				options?: SpawnTaskOptions,
+			): TaskRecord<TInput, TState, TOutput> {
+				// 校验任务 ID 唯一性，以 initialPhase / initialState 初始化为 runnable 状态并记入草稿区与变更集。
+				const id = options?.id ?? `task_${randomUUID().slice(0, 8)}`;
+				if (stagedTasks.has(id)) {
+					throw new Error(`任务 "${id}" 已存在。`);
+				}
+				const ownership = options?.ownership ?? { kind: "root" };
+				const clonedInput = structuredClone(input);
+				const record: TaskRecord<TInput, TState, TOutput> = {
+					id,
+					kind: def.kind,
+					status: "runnable",
+					phase: def.initialPhase,
+					input: clonedInput,
+					state: structuredClone(def.initialState(clonedInput)),
+					ownership: structuredClone(ownership),
+					...(options?.conversationId !== undefined
+						? { conversationId: options.conversationId }
+						: {}),
+					createdAtCommit: nextCommit,
+					updatedAtCommit: nextCommit,
+				};
+				stagedTasks.set(id, record);
+				mutatedTasks.set(id, record);
+				changes.push({ kind: "task", task: structuredClone(record) });
+				return structuredClone(record);
+			},
+
+			task(id: TaskId): TaskRecord | undefined {
+				// 从草稿区按 ID 读取任务记录（含本事务刚派生或更新的任务）。
+				const record = stagedTasks.get(id);
+				return record ? structuredClone(record) : undefined;
+			},
+
+			tasks(): TaskRecord[] {
+				// 返回草稿区全部任务快照的深拷贝，供调度器扫描就绪或待唤醒任务。
+				return [...stagedTasks.values()].map((record) => structuredClone(record));
+			},
+
+			updateTask(id: TaskId, patch: TaskRecordPatch): TaskRecord {
+				const existing = stagedTasks.get(id);
+				if (!existing) {
+					throw new Error(`无法更新任务：任务 "${id}" 不存在。`);
+				}
+				// patch.wait === null 表示显式清除等待条件，undefined 表示保持原值。
+				const nextWait = patch.wait === null ? undefined : (patch.wait ?? existing.wait);
+				// 将增量补丁合并到既有任务记录上并刷新 updatedAtCommit，再同步写入草稿区与待落盘任务集。
+				const updated: TaskRecord = {
+					id: existing.id,
+					kind: existing.kind,
+					status: patch.status ?? existing.status,
+					phase: patch.phase ?? existing.phase,
+					input: existing.input,
+					state: patch.state !== undefined ? structuredClone(patch.state) : existing.state,
+					...(patch.output !== undefined
+						? { output: structuredClone(patch.output) }
+						: existing.output !== undefined
+							? { output: existing.output }
+							: {}),
+					...(patch.error !== undefined
+						? { error: patch.error }
+						: existing.error !== undefined
+							? { error: existing.error }
+							: {}),
+					...(nextWait !== undefined ? { wait: structuredClone(nextWait) } : {}),
+					ownership: existing.ownership,
+					...(existing.conversationId !== undefined
+						? { conversationId: existing.conversationId }
+						: {}),
+					createdAtCommit: existing.createdAtCommit,
+					updatedAtCommit: nextCommit,
+				};
+				stagedTasks.set(id, updated);
+				mutatedTasks.set(id, updated);
+				changes.push({ kind: "task", task: structuredClone(updated) });
+				return structuredClone(updated);
+			},
 		};
 
 		// 4. 同步执行业务回调；若中途抛错会直接在此中断，跳过后续收割、落盘、正式索引切换与广播，
@@ -465,17 +558,22 @@ export class Session {
 
 		// 5. 纯读事务短路：没有任何写入时不推进提交号、不调用存储落盘，也不发布通知。
 		const hasWrites =
-			createdConversations.length > 0 || appendedEntries.length > 0 || docWrites.length > 0;
+			createdConversations.length > 0 ||
+			appendedEntries.length > 0 ||
+			docWrites.length > 0 ||
+			mutatedTasks.size > 0;
 		if (!hasWrites) {
 			return result;
 		}
 
 		// 6. 打包 CommitBatch 并先原子落盘；只有 storage.applyCommit() 成功后才切换正式内存索引。
+		const writtenTasks = [...mutatedTasks.values()];
 		const batch: CommitBatch = {
 			commit: nextCommit,
 			conversations: createdConversations,
 			entries: appendedEntries,
 			docWrites,
+			tasks: writtenTasks,
 		};
 
 		await this.storage.applyCommit(batch, ctx);
@@ -501,6 +599,9 @@ export class Session {
 				list.push(write.revision);
 				this.docRevisions.set(storageKey, list);
 			}
+		}
+		for (const task of writtenTasks) {
+			this.tasksById.set(task.id, task);
 		}
 		this.currentCommit = nextCommit;
 
