@@ -3,20 +3,94 @@ export {
 	AssistantEntry,
 	type AssistantEntryData,
 	defineEntry,
+	type PersistedToolCall,
+	ResetEntry,
+	type ResetEntryData,
+	ToolResultEntry,
+	type ToolResultEntryData,
 	UserEntry,
 	type UserEntryData,
 } from "./entries.ts";
 export { ConversationBusy, errorMessage, ReadOnlySession } from "./errors.ts";
+export { AgentDoc, type AgentState } from "./harness/agent.ts";
+export { defineExtension, defineTool, hook, section } from "./harness/define.ts";
+export {
+	type GenerationInput,
+	type GenerationResult,
+	GenerationTask,
+} from "./harness/generation.ts";
+export {
+	Harness,
+	type HarnessConversation,
+	type HarnessOpenOptions,
+	type RootConversationOptions,
+	type SettledSubmission,
+	type SubmissionHandle,
+	type SubmissionRecord,
+	type SubmitInput,
+} from "./harness/harness.ts";
+export {
+	BUILTIN_TASKS,
+	buildSystemPrompt,
+	createRegistry,
+	executeRegisteredTool,
+} from "./harness/registry.ts";
 export { Scheduler } from "./harness/scheduler.ts";
 export {
 	collectCascadeCancellations,
 	isTerminalTaskStatus,
 	isWaitSatisfied,
 } from "./harness/scheduler-rules.ts";
+export { decideSubmissionAdmission } from "./harness/submissions.ts";
+export {
+	runBeforeToolHooks,
+	ToolTask,
+	type ToolTaskInput,
+	type ToolTaskResult,
+} from "./harness/tool.ts";
+export type {
+	AnyTask,
+	AnyToolRegistration,
+	BeforeToolDecision,
+	BeforeToolHook,
+	Extension,
+	GenerationHooks,
+	HookRegistration,
+	HooksOf,
+	PromptInput,
+	PromptSection,
+	Registry,
+	RegistrySnapshot,
+	SubmissionAdmissionDecision,
+	ToolArgs,
+	ToolCallInvocation,
+	ToolExecutionApi,
+	ToolExecutionResult,
+	ToolHooks,
+	ToolRegistration,
+	WhenBusyPolicy,
+} from "./harness/types.ts";
 export { resolveConversationEntries, resolveDocValueAsOf } from "./session/lineage.ts";
 export { Session } from "./session/session.ts";
 export { MemoryStorage } from "./storage/memory.ts";
 export { type DefineTaskOptions, defineTask } from "./tasks.ts";
+export {
+	type BashToolInput,
+	type BashToolOptions,
+	type CodingToolsOptions,
+	createBashTool,
+	createCodingToolsExtension,
+	createEditTool,
+	createReadTool,
+	createWriteTool,
+	type EditToolInput,
+	type EditToolOptions,
+	type ReadToolInput,
+	type ReadToolOptions,
+	resolveWorkspacePath,
+	type WriteToolInput,
+	type WriteToolOptions,
+} from "./tools/index.ts";
 export type {
 	Commit,
 	CommitBatch,

@@ -20,6 +20,13 @@ export function defineEntry<TData extends JsonValue>(type: string): EntryDefinit
 	};
 }
 
+/** 持久化在助手条目中的单条工具调用请求。 */
+export type PersistedToolCall = {
+	readonly id: string;
+	readonly name: string;
+	readonly arguments: Record<string, JsonValue>;
+};
+
 /** 内置用户输入条目的数据结构。 */
 export type UserEntryData = {
 	readonly content: string;
@@ -29,6 +36,21 @@ export type UserEntryData = {
 export type AssistantEntryData = {
 	readonly content: string;
 	readonly thinking?: string;
+	readonly toolCalls?: PersistedToolCall[];
+	readonly stopReason?: string;
+};
+
+/** 内置工具执行结果条目的数据结构。 */
+export type ToolResultEntryData = {
+	readonly toolCallId: string;
+	readonly toolName: string;
+	readonly content: string;
+	readonly isError: boolean;
+};
+
+/** 内置上下文重置条目的数据结构（非破坏性 `reset(handoff)`）。 */
+export type ResetEntryData = {
+	readonly handoff: string;
 };
 
 /** 内置用户消息条目定义。 */
@@ -36,3 +58,9 @@ export const UserEntry = defineEntry<UserEntryData>("pi.user");
 
 /** 内置助手回复条目定义。 */
 export const AssistantEntry = defineEntry<AssistantEntryData>("pi.assistant");
+
+/** 内置工具结果条目定义。 */
+export const ToolResultEntry = defineEntry<ToolResultEntryData>("pi.tool-result");
+
+/** 内置非破坏性上下文重置条目定义。 */
+export const ResetEntry = defineEntry<ResetEntryData>("pi.reset");

@@ -1,0 +1,92 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "15.3 实现对话执行、声明式扩展与编码工具"
+description: "基于持久化任务调度器构建 Harness、GenerationTask、ToolTask、defineTool + Static 参数类型推导、声明式 defineExtension/section/hook、独立编码工具与并发控制策略。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import NanoPiDurableHarnessDemo from "../../components/NanoPiDurableHarnessDemo.tsx";
+
+前两课我们分别建好了 `Session` 单调提交线和 `Scheduler` 任务状态机。这一课把大模型调用、声明式扩展注册表和工具执行接进来，搭出与官方 `@earendil-works/pi-durable` 同构的 `Harness` 对话执行与控制层，并挂载标准编码工具扩展（`read` / `write` / `edit` / `bash`）与安全守卫扩展，在一个真实的临时工作区中完成代码修改并输出文件 diff：
+
+<NanoPiDurableHarnessDemo client:load />
+
+## 声明式扩展与 `defineTool` 的静态参数推导
+
+沿用官方 `packages/durable/src/harness/define.ts` 与 `registry.ts` 的设计，扩展不再通过命令式回调往注册表里“塞”方法，而是用四个零开销声明式工厂构造纯数据对象，再通过 `registry.install(extension)` 原子发布新的不可变 `RegistrySnapshot`：
+
+- **`defineTool()`**：借助 `nano-pi-schema` 的 `Static<T>` 与条件类型 `ToolArgs<TParameters>`，直接从 `parameters` 推导出 `execute(args, api, signal)` 的 `args` 类型。在独立成文件的 `packages/nano-pi-durable/src/tools/read.ts`、`write.ts`、`edit.ts`、`bash.ts` 中，`args.path`、`args.content`、`args.command` 都是精确的 `string`，完全不需要 `String(args.path)` 强转；
+- **`section(key, render)`**：声明动态系统提示词段落，默认以 `<key>\n...\n</key>` 包裹；
+- **`hook(Task, handlers)`**：借助 `HooksOf<K>` 从具名任务定义（如 `ToolTask`、`GenerationTask`）提取其钩子签名，为 `beforeTool` 等生命周期钩子提供编译期类型检查；
+- **`defineExtension({ name, tools, sections, hooks })`**：把工具、段落与任务钩子打包成一个具名扩展单元。
+
+```ts
+const readSchema = obj({
+	path: str({ description: "相对于工作区根目录的文件路径。" }),
+});
+
+export const readTool = defineTool({
+	name: "read",
+	description: "读取工作区内指定路径的文本文件内容。",
+	parameters: readSchema,
+	async execute(args) {
+		// args.path 自动推导为 string
+		return { output: args.path };
+	},
+});
+```
+
+## 把 Agent 回合建模成持久化任务树
+
+在 `pi-agent-core` 里，多轮工具循环是一段跑在内存里的 `while (true)`。而在 Pi 团队设计的 `pi-durable` 中，**对话回合本身就是 `Scheduler` 调度的一棵持久化任务树**：
+
+```mermaid
+flowchart TD
+  Submit["conversation.submit()"] -->|写入 UserEntry + 派生| Turn["TurnTask (pi.turn)"]
+  Turn -->|generate 阶段| Gen["GenerationTask (pi.generation)"]
+  Gen -->|"调用 nano-pi-ai stream() 并落盘 AssistantEntry"| AfterGen["TurnTask: afterGenerate"]
+  AfterGen -->|包含 toolCalls| Tools["并发派生 ToolTask (pi.tool)"]
+  Tools -->|allSettled 唤醒| AfterTools["TurnTask: afterTools"]
+  AfterTools -->|继续下一轮| Gen
+  AfterGen -->|无 toolCalls 且有 steer| Gen
+  AfterGen -->|无 toolCalls 且无 steer| Done["Submission 完成"]
+```
+
+这种设计带来三个直接好处：
+
+- **工具并行与级联取消开箱即用**：同一轮的多个 `ToolCall` 并发派生为多个 `ownership: { kind: "task", taskId: turnTaskId }` 的 `ToolTask`；用户调用 `submission.abort()` 取消 `TurnTask` 时，`15.2` 的级联取消会自动终止所有正在跑的 `GenerationTask` 和 `ToolTask`；
+- **非破坏性 `reset(handoff)`**：调用 `conversation.reset(handoff)` 只会在提交线里追加一条 `ResetEntry`，历史条目和文档丝毫不丢；`buildLlmContext()` 构造模型输入时自动从最近一条 `ResetEntry` 之后截取，并把 `handoff` 作为交接摘要放在上下文开头；
+- **内核零业务工具**：`Harness` 本身不内置文件读写或命令执行；`packages/nano-pi-durable/src/tools/` 把 `read`、`write`、`edit`、`bash` 各自拆成独立文件，再由 `createCodingToolsExtension({ cwd })` 组装并通过 `registry.install()` 按需挂载。
+
+## 两个核心控制策略：守卫链与提交准入
+
+`packages/nano-pi-durable/src/harness/harness.ts`、`define.ts` 与 `registry.ts` 已经搭好完整的对话执行循环与扩展注册表，而决定系统安全边界与并发语义的两项核心策略分别位于 `harness/tool.ts` 与 `harness/submissions.ts` 中：
+
+1. **工具执行前守卫链**（`harness/tool.ts` 中的 `runBeforeToolHooks`）：每个 `ToolTask` 在通过 `nano-pi-schema` 的 `compile(tool.parameters)` 校验参数后、真正调用 `tool.execute()` 之前，都会经过所有扩展通过 `hook(ToolTask, { beforeTool })` 注册的守卫钩子。钩子按注册顺序串行执行，一旦任一钩子返回 `{ allow: false, reason }` 就立即短路拦截，不再调用后续钩子或工具本体，而是把拒绝原因作为 `isError: true` 的 `ToolResultEntry` 回传模型。
+2. **提交入口幂等与并发策略**（`harness/submissions.ts` 中的 `decideSubmissionAdmission`）：当客户端重试同一个 `requestId` 时，必须优先幂等复用已有提交而不是重复执行；当对话已有活跃提交时，再按 `whenBusy` 策略处理：
+   - `"reject"`：抛出 `ConversationBusy`；
+   - `"steer"`：把新输入追加到持久化 `pendingSteers` 队列，等当前回合工具或生成节点一到立即注入对话；
+   - `"queue"`：进入持久化排队队列，等当前提交终结后自动衔接启动。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/15.3 15.3-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-durable/harness/harness.test.ts` 中把三条 `it.skip` 改为 `it`，运行 `pnpm test:run` 观察它们因未实现守卫链与提交策略而失败。
+>
+> 补全以下两个函数：
+>
+> 1. `packages/nano-pi-durable/src/harness/tool.ts` 中的 `runBeforeToolHooks(hooks, call)`：按顺序串行执行守卫钩子，遇到 `{ allow: false, reason }` 立即短路返回，全部放行时返回 `{ allow: true }`；
+> 2. `packages/nano-pi-durable/src/harness/submissions.ts` 中的 `decideSubmissionAdmission(conversationId, existingSubmissionId, activeSubmissionId, whenBusy)`：先判断 `existingSubmissionId` 实现 `requestId` 幂等复用；对话空闲返回 `{ kind: "start" }`；对话忙碌时按 `whenBusy` 抛出 `ConversationBusy` 或返回 `"steer"` / `"queue"`。
+>
+> 完成后删除两处 TODO 与对应的 `biome-ignore` 注释，运行测试与本地示例观察流式 `[Thinking]`、`.env` 守卫拦截以及 `src/config.ts` 的真实 diff（也可加 `--live` 用 `.env` 中的真实模型运行）：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="15.3-nano-pi-durable-harness" tag="15.3-solution" />
