@@ -491,6 +491,9 @@ importers:
 
   packages/nano-pi-durable:
     dependencies:
+      '@earendil-works/pi-codemode':
+        specifier: 1.8.0
+        version: 1.8.0
       nano-chord:
         specifier: workspace:*
         version: link:../nano-chord

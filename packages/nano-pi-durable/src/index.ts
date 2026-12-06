@@ -1,3 +1,13 @@
+export {
+	applyCodemodeStoreWrites,
+	bridgeToolsForCodemode,
+	type CodemodeStoreData,
+} from "./codemode/bridge.ts";
+export {
+	type CodemodeExtensionOptions,
+	CodemodeStoreDoc,
+	createCodemodeExtension,
+} from "./codemode/codemode.ts";
 export { type DefineDocOptions, defineDoc, docStorageKey } from "./documents.ts";
 export {
 	AssistantEntry,
