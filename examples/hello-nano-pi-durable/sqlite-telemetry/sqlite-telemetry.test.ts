@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { runSqliteTelemetryDemo } from "./sqlite-telemetry.ts";
 
-it.skip("SQLite 存储支持崩溃重开恢复、只读检视与跨重启 requestId 幂等", async () => {
+it("SQLite 存储支持崩溃重开恢复、只读检视与跨重启 requestId 幂等", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "nano-pi-durable-sqlite-test-"));
 	try {
 		const result = await runSqliteTelemetryDemo({
@@ -27,7 +27,7 @@ it.skip("SQLite 存储支持崩溃重开恢复、只读检视与跨重启 reques
 	}
 });
 
-it.skip("Harness 遥测埋点完整覆盖 generation/tool 并严格保持 content-free", async () => {
+it("Harness 遥测埋点完整覆盖 generation/tool 并严格保持 content-free", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "nano-pi-durable-telemetry-test-"));
 	try {
 		const result = await runSqliteTelemetryDemo({

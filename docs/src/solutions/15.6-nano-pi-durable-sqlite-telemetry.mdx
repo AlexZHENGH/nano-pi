@@ -1,0 +1,13 @@
+import { Code } from "astro:components";
+import sqliteSource from "../../../packages/nano-pi-durable/src/storage/sqlite.ts?raw";
+import telemetrySource from "../../../packages/nano-pi-durable/src/harness/telemetry.ts?raw";
+
+`NodeSqliteStorage.applyCommit()` 先拒绝 `readOnly` 写入，再用 `BEGIN IMMEDIATE ... COMMIT` 包裹全部 5 张表的写入与 `meta.commit` 推进，出错时 `ROLLBACK` 保证绝不留下半截提交；`load()` 按序读取并反序列化全部表还原 `StorageSnapshot`：
+
+<Code code={sqliteSource} lang="ts" />
+
+`traceDurableOperation()` 将异步操作包装进 `telemetry.startSpan()`，只附加结构化元数据属性并记录 `ok` / `error` 状态，严格保持 content-free：
+
+<Code code={telemetrySource} lang="ts" />
+
+启用 `examples/hello-nano-pi-durable/sqlite-telemetry/sqlite-telemetry.test.ts` 中的两条测试后运行 `pnpm test:run` 与 `pnpm dev`，即可看到完整的 SQLite 崩溃恢复、只读保护、`src/version.ts` Diff 以及 `renderTrace()` 树状追踪时间线。

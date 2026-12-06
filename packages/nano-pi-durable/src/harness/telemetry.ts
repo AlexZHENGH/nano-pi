@@ -11,16 +11,29 @@ import type { SpanAttributes, TelemetryContext, TelemetrySpan } from "nano-pi-te
  *    - 捕获异常时调用 `span.setStatus({ status: "error", error: { name, message } })` 并重新抛出该异常。
  */
 export async function traceDurableOperation<T>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	telemetry: TelemetryContext | undefined,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	name: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	attributes: SpanAttributes,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	fn: (span: TelemetrySpan | undefined) => Promise<T>,
 ): Promise<T> {
 	// 未注入 telemetry 时直通执行；注入时开启结构化 Span 并记录 ok / error 状态。
-	// TODO: 实现 content-free 的遥测 Span 包装函数
-	throw new Error("请先实现 traceDurableOperation() 中的遥测 Span 埋点包装。");
+	if (!telemetry) {
+		return await fn(undefined);
+	}
+
+	return await telemetry.startSpan({ name, attributes }, async (span) => {
+		try {
+			const result = await fn(span);
+			span.setStatus({ status: "ok" });
+			return result;
+		} catch (error) {
+			const errName = error instanceof Error ? error.name : "Error";
+			const errMessage = error instanceof Error ? error.message : String(error);
+			span.setStatus({
+				status: "error",
+				error: { name: errName, message: errMessage },
+			});
+			throw error;
+		}
+	});
 }
