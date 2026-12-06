@@ -1,0 +1,146 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "15.1 实现持久化内核与版本化文档"
+description: "从实现者视角梳理持久化内核的数据结构，实现 Storage、MemoryStorage、Session 单调提交线、对话 fork 血缘继承与基于 nano-chord/delta 的 rewindable 文档回溯。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import NanoPiDurableKernelDemo from "../../components/NanoPiDurableKernelDemo.tsx";
+
+在 `14.0` 中我们从使用者视角接触过对话、条目、文档与提交线。这一课切换为**实现者视角**，在 `packages/nano-pi-durable` 中亲手搭出这套持久化内核，并通过一个“上海三日游行程”的分支规划示例，观察原子提交、零拷贝分叉（`fork`）以及按提交号回溯文档（`docAsOf`）的效果：
+
+<NanoPiDurableKernelDemo client:load />
+
+## 内核里到底要存哪几样东西
+
+如果从零设计一个支持事务回滚、随时分叉、按时间点回溯的持久化会话内核，我们需要先确定一条全局时间轴，再决定挂在这条时间轴上的数据结构。
+
+### 1. 全局时间轴与存储边界
+
+整套内核只有一把逻辑时钟——从 `0` 开始单调递增的整数 `commit`。每一次包含写操作的事务都会把所有改动打包成一个 `CommitBatch`，交给底层 `Storage` 原子落盘，成功后 `commit` 递增 `1`。
+
+`Session` 不关心底层是内存还是 SQLite，只依赖 `Storage` 的三个方法：`load()` 启动时一次性读出全量 `StorageSnapshot`、`applyCommit(batch)` 原子应用一笔提交、`close()` 释放资源。只要所有写入都锚定在同一把 `commit` 标尺上，后续的“某次提交时的对话消息”和“同一次提交时的业务文档”就能严格对齐到同一个时间切片。
+
+### 2. 挂在时间轴上的三类记录
+
+在 `packages/nano-pi-durable/src/types.ts` 中，所有持久化数据归结为三类记录：
+
+```ts
+export type ConversationRecord = {
+	readonly id: string;
+	readonly parentId?: string;
+	readonly forkCommit?: number;
+	readonly createdAtCommit: number;
+};
+
+export type EntryRecord = {
+	readonly id: string;
+	readonly conversationId: string;
+	readonly type: string;
+	readonly data: JsonValue;
+	readonly commit: number;
+};
+
+export type DocRevision =
+	| {
+			readonly commit: number;
+			readonly kind: "base";
+			readonly value: JsonValue;
+	  }
+	| {
+			readonly commit: number;
+			readonly kind: "delta";
+			readonly ops: readonly Op[];
+	  };
+```
+
+它们各自承担不同职责，合起来构成完整的持久化状态：
+
+- **对话谱系（`ConversationRecord`）**：记录每场对话的元数据。分叉对话时不复制历史消息，只在表里多写一条带 `parentId` 与 `forkCommit` 指针的新记录。
+- **不可变事件日志（`EntryRecord`）**：只追加、永不原地修改，用来记录“历史上发生了什么”（用户消息、模型回复、工具结果或自定义事件）。每条记录都带着落盘时的 `commit`，分叉后就能按它截断祖先历史。
+- **可演进状态文档（`DocRevision`）**：用来记录“此刻的状态是什么”（如行程单、Agent 配置、实时进度）。每份文档按 `${docName}\0${scopeKey}` 分桶存放修订记录，并由 `defineDoc()` 的三个选项决定存取行为：
+  - `scope` 决定 `scopeKey` 的隔离粒度（`"session"` 全会话共享、`"conversation"` 按对话隔离、`"task"` 按任务隔离）；
+  - `history` 决定桶里保留多少历史（`"latest"` 只保留最新一条、`"rewindable"` 保留整条按 `commit` 递增的版本序列，支持 `docAsOf(commit)` 回溯）；
+  - `fork` 决定子对话在自己写入前读到什么（`"empty"` 回退 `def.initial()`、`"asOf"` 沿 `parentId` 回溯父对话在 `forkCommit` 时的快照）。
+
+## 单一提交线如何把内核各部分串起来
+
+确定了要存的三类记录后，所有实体在运行时并不是各管各的，而是全部汇合在 `packages/nano-pi-durable/src/session/session.ts` 的 `Session` 中——启动时由 `Session.open(storage)` 一次性把 `StorageSnapshot` 载入内存索引，随后每一笔读写都经由 `session.commit(fn)` 排入串行 Promise 队列，依次进入内部核心方法 `Session.executeCommit()` 完成一次原子推进：
+
+1. **预分配提交号**：先算出 `nextCommit = baseCommit + 1`，确保本事务内创建的对话、追加的条目与更新的文档共享同一个提交号；它也会随 `CommitBatch` 传给 `Storage.applyCommit()`，作为存储层的顺序乐观锁（Compare-And-Swap, CAS）校验依据。
+2. **构造影子草稿区（`staged*`）**：浅拷贝当前正式内存索引作为本事务的隔离视图，再把 `Transaction` 句柄（`tx`）交给同步回调 `fn(tx)`。这样同事务内可以“写后即读”，而一旦回调中途抛错，草稿区直接随栈帧丢弃，正式索引与 `commitNumber` 丝毫不受影响。
+3. **收割 `tx.doc()` 草稿并判断纯读短路**：回调返回后，`executeCommit()` 遍历本事务内通过 `tx.doc()` 取出的 `touchedDocs`，用 `diffValues()` 统一对比生成增量 `docWrites`（未改动的文档不会产生写记录）。如果四类增量集合全为空（纯读事务），直接返回结果，不推进提交号，也不触发落盘与广播。
+4. **先落盘、再切内存索引、最后广播**：把增量打包成 `CommitBatch` 并 `await storage.applyCommit(batch, ctx)`；落盘成功后才把增量回放进 `Session` 的正式内存索引并推进 `currentCommit`，最后向订阅者广播 `CommitPublication`，严格兑现“先落盘、后对外可见”。
+
+```mermaid
+flowchart TD
+  Call["session.commit(fn)"] --> Queue["串行队列排队 -> executeCommit()"]
+  Queue --> Draft["预分配 nextCommit + 构建 staged* 草稿区"]
+  Draft --> Run["同步执行 fn(tx) 并收割 touchedDocs 草稿"]
+  Run -->|抛出异常| Rollback["丢弃草稿，commitNumber 不变"]
+  Run -->|无写操作| ReadOnly["纯读短路，不推进提交号"]
+  Run -->|有写操作| Apply["storage.applyCommit(batch) 原子落盘（CAS 校验）"]
+  Apply --> Switch["回放增量到正式内存索引并推进 currentCommit"]
+  Switch --> Publish["向订阅者广播 CommitPublication"]
+```
+
+## 零拷贝 `fork` 与基于 `nano-chord/delta` 的版本化回溯
+
+在传统内存态 Agent 中，分叉一场对话往往意味着把 `messages` 数组深拷贝一份；但在持久化存储里，深拷贝既浪费空间，也很难保证“分叉那一刻的文档”与“分叉那一刻的消息”处于同一个时间切片。
+
+### 1. 条目血缘解析与上界收敛
+
+`forkConversation(parentId, { atEntryId })`（或直接传 `atCommit`）只写入一条 `ConversationRecord`（记录 `parentId` 与对应的 `forkCommit`），子对话后续追加的新条目只挂在自己的 `conversationId` 下。
+
+读取子对话的完整条目时，沿 `parentId` 一路回溯到根对话，每向父级走一层就把有效提交号上界收敛为 `Math.min(bound, child.forkCommit)`，最后按“根对话 → 子对话”的顺序拼接每层 `entry.commit <= bound` 的条目。
+
+举一个二级分叉的例子就能看懂为什么必须逐层取 `Math.min`：
+
+- `root` 推进到 `commit = 8`；
+- `branchA` 从 `root` 在 `forkCommit = 4` 处分叉，随后自己推进到 `commit = 6`；
+- `branchB` 再从 `branchA` 在 `forkCommit = 6` 处分叉，随后推进到 `commit = 7`。
+
+读取 `branchB` 时，它在 `branchA` 层能看到 `commit <= 6` 的条目；但继续向上追溯到 `root` 层时，上界必须收敛为 `Math.min(6, 4) = 4`，这样 `root` 在 `commit = 5..8` 期间新增的历史绝不会泄漏进 `branchB`。
+
+### 2. 复用 `nano-chord/delta` 的版本化文档
+
+在 `session.commit()` 中，直接通过 `tx.doc(def, scopeKey)` 取出文档草稿并原地修改（例如 `plan.stops.push("外滩")`），事务结束时 `Session` 会自动复用 `nano-chord/delta` 的 `diffValues()` 与 `applyImmutable()` 对比草稿并生成不可变快照（与官方 `pi-durable` 用法一致；官方底层通过 Proxy 实时追踪草稿，这里简化为提交时统一对比）：
+
+```ts
+export function applyDocUpdate(current: JsonValue, nextValue: JsonValue) {
+	const ops = diffValues(current, nextValue);
+	if (ops.length === 0) {
+		return { changed: false, ops: [], value: current };
+	}
+	const nextSnapshot = applyImmutable(current, ops);
+	return { changed: true, ops, value: nextSnapshot };
+}
+```
+
+- 当新旧值深相等时，`ops` 为空数组，直接返回 `changed: false`，避免无意义的落盘写入和提交号推进；
+- 发生变更时，按官方 `base` / `delta` 模型落盘：`history: "latest"` 或 `rewindable` 文档桶首次写入时存 `kind: "base"` 完整快照，后续对同一 `rewindable` 桶的提交只追加 `kind: "delta"` 纯增量补丁（例如数组追加仅存 `[["p", ["stops"], 1, 0, ["豫园"]]]`），同时对外发布的 `CommitChange` 携带紧凑的 `ops` 与最新快照。
+
+当 `conversation` 作用域的文档同时配置了 `history: "rewindable"` 与 `fork: "asOf"` 时，读取逻辑与上面的条目血缘**完全对称**：先在当前对话查找 `commit <= targetCommit` 的修订前缀，定位其中最后一个 `kind: "base"` 快照并用 `applyImmutable()` 顺序重放其后的 `kind: "delta"` 补丁；若当前对话在该提交号前尚未写入，就沿 `parentId` 向上递归，并同样把查询上界收敛为 `Math.min(targetCommit, conv.forkCommit)`；整条血缘链都未命中时才回退到 `def.initial()`。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/15.1 15.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-durable/kernel/kernel.test.ts` 中将三条 `it.skip` 改为 `it`，运行 `pnpm test:run` 观察它们因未实现的血缘解析而失败。
+>
+> 补全 `packages/nano-pi-durable/src/session/lineage.ts` 中的两个函数：
+>
+> 1. `resolveConversationEntries()`：校验目标对话存在后，沿 `parentId` / `forkCommit` 收集血缘链并逐层收敛上界 `bound`，按从根到叶的顺序拼接 `entry.commit <= bound` 的条目；
+> 2. `resolveDocValueAsOf()`：在 `docRevisions` 中查找 `(def.name, scopeKey)` 在 `<= targetCommit` 下的修订前缀，定位最后一个 `kind === "base"` 并用 `applyImmutable()` 顺序重放后续 `kind === "delta"`；未命中且满足 `def.scope === "conversation"` 与 `def.fork === "asOf"` 时，沿父对话收敛上界递归查找；整条链均未命中时返回 `structuredClone(def.initial())`。
+>
+> 完成后删除两处 TODO 与对应的 `biome-ignore` 注释，运行测试与本地示例验证提交线、差分 `ops` 与跨分叉回溯：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="15.1-nano-pi-durable-kernel" tag="15.1-solution" />
