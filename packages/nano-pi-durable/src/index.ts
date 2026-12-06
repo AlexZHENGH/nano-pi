@@ -63,6 +63,7 @@ export {
 	isWaitSatisfied,
 } from "./harness/scheduler-rules.ts";
 export { decideSubmissionAdmission } from "./harness/submissions.ts";
+export { traceDurableOperation } from "./harness/telemetry.ts";
 export {
 	runBeforeToolHooks,
 	ToolTask,
@@ -100,6 +101,11 @@ export type {
 export { resolveConversationEntries, resolveDocValueAsOf } from "./session/lineage.ts";
 export { Session } from "./session/session.ts";
 export { MemoryStorage } from "./storage/memory.ts";
+export {
+	NodeSqliteStorage,
+	type OpenNodeSqliteStorageOptions,
+	openNodeSqliteStorage,
+} from "./storage/sqlite.ts";
 export { type DefineTaskOptions, defineTask } from "./tasks.ts";
 export {
 	type BashToolInput,

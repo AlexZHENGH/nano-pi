@@ -8,6 +8,7 @@ import type {
 	Models,
 	ToolCall,
 } from "nano-pi-ai";
+import type { TelemetryContext } from "nano-pi-telemetry";
 import { defineDoc } from "../documents.ts";
 import {
 	AssistantEntry,
@@ -36,6 +37,7 @@ import { type LiveListener, LiveStreamHub, type LiveStreamOptions } from "./live
 import { buildSystemPrompt, createRegistry, runRegisteredTool } from "./registry.ts";
 import { Scheduler } from "./scheduler.ts";
 import { decideSubmissionAdmission } from "./submissions.ts";
+import { traceDurableOperation } from "./telemetry.ts";
 import type { NestedToolExecutionResult, Registry, WhenBusyPolicy } from "./types.ts";
 
 /** 单个持久化提交的状态快照。 */
@@ -76,6 +78,8 @@ export type HarnessOpenOptions = {
 	readonly registry?: Registry;
 	/** 实时流式推送与延迟落盘配置；传入后启用 `pi.live` 延迟落盘合并器。 */
 	readonly live?: LiveStreamOptions;
+	/** 可选的遥测上下文（来自 `nano-pi-telemetry`），用于记录 content-free 全链路追踪。 */
+	readonly telemetry?: TelemetryContext;
 	/** 可选的流式事件观察回调，便于 CLI 实时渲染 `[Thinking]` 与 `[Assistant]` 输出。 */
 	readonly onStreamEvent?: (conversationId: ConversationId, event: AssistantMessageEvent) => void;
 };
@@ -269,6 +273,7 @@ export class Harness {
 	readonly registry: Registry;
 	private readonly models: Models;
 	private readonly liveHub?: LiveStreamHub;
+	private readonly telemetry?: TelemetryContext;
 	private readonly onStreamEvent?: (
 		conversationId: ConversationId,
 		event: AssistantMessageEvent,
@@ -283,6 +288,7 @@ export class Harness {
 		this.models = options.models;
 		this.registry = options.registry ?? createRegistry();
 		this.liveHub = options.live ? new LiveStreamHub(session, options.live) : undefined;
+		this.telemetry = options.telemetry;
 		this.onStreamEvent = options.onStreamEvent;
 
 		// 1. 内置模型生成任务：流式调用 nano-pi-ai 并把完整 AssistantEntry 原子落盘。
@@ -304,41 +310,63 @@ export class Harness {
 						};
 					}
 
-					const llmContext = buildLlmContext(entries, agent, this.registry, conversationId);
-					const stream = this.models.stream(model, llmContext, {
-						signal: runtime.signal,
-					});
+					const runGeneration = async (span?: {
+						setAttributes(attrs: Record<string, string | number | boolean>): void;
+					}) => {
+						const llmContext = buildLlmContext(entries, agent, this.registry, conversationId);
+						const stream = this.models.stream(model, llmContext, {
+							signal: runtime.signal,
+						});
 
-					let liveThinking = "";
-					let liveText = "";
-					try {
-						for await (const event of stream) {
-							this.onStreamEvent?.(conversationId, event);
-							if (this.liveHub) {
-								if (event.type === "thinking_delta") {
-									liveThinking += event.delta;
-									this.liveHub.push(conversationId, {
-										active: true,
-										thinking: liveThinking,
-										text: liveText,
-									});
-								} else if (event.type === "text_delta") {
-									liveText += event.delta;
-									this.liveHub.push(conversationId, {
-										active: true,
-										thinking: liveThinking,
-										text: liveText,
-									});
+						let liveThinking = "";
+						let liveText = "";
+						try {
+							for await (const event of stream) {
+								this.onStreamEvent?.(conversationId, event);
+								if (this.liveHub) {
+									if (event.type === "thinking_delta") {
+										liveThinking += event.delta;
+										this.liveHub.push(conversationId, {
+											active: true,
+											thinking: liveThinking,
+											text: liveText,
+										});
+									} else if (event.type === "text_delta") {
+										liveText += event.delta;
+										this.liveHub.push(conversationId, {
+											active: true,
+											thinking: liveThinking,
+											text: liveText,
+										});
+									}
 								}
 							}
+						} finally {
+							if (this.liveHub) {
+								await this.liveHub.finish(conversationId);
+							}
 						}
-					} finally {
-						if (this.liveHub) {
-							await this.liveHub.finish(conversationId);
-						}
-					}
 
-					const finalMessage = await stream.result();
+						const finalMessage = await stream.result();
+						span?.setAttributes({
+							"durable.stop_reason": finalMessage.stopReason,
+						});
+						return finalMessage;
+					};
+
+					const finalMessage = this.telemetry
+						? await traceDurableOperation(
+								this.telemetry,
+								"durable.generation",
+								{
+									"durable.conversation_id": conversationId,
+									"durable.task_id": runtime.taskId,
+									"durable.provider": agent.provider,
+									"durable.model_id": agent.modelId,
+								},
+								(span) => runGeneration(span),
+							)
+						: await runGeneration();
 					if (finalMessage.stopReason === "aborted") {
 						throw new Error("模型生成已中止。");
 					}
@@ -394,7 +422,6 @@ export class Harness {
 				execute: async (task, runtime) => {
 					const { conversationId, toolCall, nested } = task.input;
 					const snapshot = this.registry.snapshot();
-
 					// 嵌套工具调用通道：通过 Scheduler 派生归属于当前父任务的持久化子 ToolTask，
 					// 使子调用共享参数校验、beforeTool 守卫链以及父任务的级联取消语义。
 					const executeTool = async (
@@ -452,23 +479,42 @@ export class Harness {
 						}
 					};
 
-					const { output: resultText, isError } = await runRegisteredTool(
-						snapshot,
-						{
-							toolCallId: toolCall.id,
-							toolName: toolCall.name,
-							arguments: toolCall.arguments as Record<string, unknown>,
-							conversationId,
-						},
-						{
-							conversationId,
-							callId: toolCall.id,
-							session: this.session,
-							registry: snapshot,
-							signal: runtime.signal,
-							executeTool,
-						},
-					);
+					const runTool = async (span?: {
+						setAttributes(attrs: Record<string, string | number | boolean>): void;
+					}) => {
+						const result = await runRegisteredTool(
+							snapshot,
+							{
+								toolCallId: toolCall.id,
+								toolName: toolCall.name,
+								arguments: toolCall.arguments as Record<string, unknown>,
+								conversationId,
+							},
+							{
+								conversationId,
+								callId: toolCall.id,
+								session: this.session,
+								registry: snapshot,
+								signal: runtime.signal,
+								executeTool,
+							},
+						);
+						span?.setAttributes({ "durable.tool_is_error": result.isError });
+						return result;
+					};
+
+					const { output: resultText, isError } = this.telemetry
+						? await traceDurableOperation(
+								this.telemetry,
+								"durable.tool",
+								{
+									"durable.conversation_id": conversationId,
+									"durable.task_id": runtime.taskId,
+									"durable.tool_name": toolCall.name,
+								},
+								(span) => runTool(span),
+							)
+						: await runTool();
 
 					if (nested) {
 						return {
