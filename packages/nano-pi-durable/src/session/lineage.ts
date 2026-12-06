@@ -1,4 +1,5 @@
 import type { JsonValue } from "nano-chord/delta";
+import { docStorageKey } from "../documents.ts";
 import type {
 	Commit,
 	ConversationId,
@@ -19,18 +20,66 @@ import type {
  * 3. 按“根对话 → … → 目标对话”的顺序收集每层中 `entry.commit <= bound` 的条目并返回浅拷贝数组。
  */
 export function resolveConversationEntries(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	conversations: ReadonlyMap<ConversationId, ConversationRecord>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	entriesByConversation: ReadonlyMap<ConversationId, readonly EntryRecord[]>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	conversationId: ConversationId,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	asOfCommit: Commit,
 ): EntryRecord[] {
-	// 沿 parentId 向上收集 (conversationId, bound) 链，再从根到叶过滤并拼接条目。
-	// TODO: 实现对话分叉血缘的条目解析
-	throw new Error("请先实现 resolveConversationEntries() 中的分叉血缘条目解析。");
+	// 1. 沿 parentId 向上收集 (conversationId, bound) 链，同时用 visited 防止异常环路。
+	const segments: { readonly id: ConversationId; readonly bound: Commit }[] = [];
+	const visited = new Set<ConversationId>();
+	let currentId: ConversationId | undefined = conversationId;
+	let bound = asOfCommit;
+
+	while (currentId !== undefined) {
+		if (visited.has(currentId)) {
+			throw new Error(`检测到循环分叉血缘：对话 "${currentId}"。`);
+		}
+		visited.add(currentId);
+
+		const record = conversations.get(currentId);
+		if (!record) {
+			throw new Error(`对话 "${currentId}" 不存在。`);
+		}
+		segments.push({ id: record.id, bound });
+
+		if (record.parentId === undefined) {
+			break;
+		}
+		if (record.forkCommit === undefined) {
+			throw new Error(`分叉对话 "${record.id}" 缺少 forkCommit。`);
+		}
+		bound = Math.min(bound, record.forkCommit);
+		currentId = record.parentId;
+	}
+
+	// 2. 反转血缘链，按“最老祖先 → 当前对话”顺序过滤并拼接各自有效上界内的条目。
+	segments.reverse();
+	const result: EntryRecord[] = [];
+	for (const segment of segments) {
+		const entries = entriesByConversation.get(segment.id) ?? [];
+		for (const entry of entries) {
+			if (entry.commit <= segment.bound) {
+				result.push(entry);
+			}
+		}
+	}
+	return result;
+}
+
+/** 在有序修订数组中查找 `commit <= targetCommit` 的最新一条版本。 */
+function findRevisionAtOrBefore(
+	revisions: readonly DocRevision[] | undefined,
+	targetCommit: Commit,
+): DocRevision | undefined {
+	if (!revisions || revisions.length === 0) return undefined;
+	for (let i = revisions.length - 1; i >= 0; i -= 1) {
+		const rev = revisions[i];
+		if (rev && rev.commit <= targetCommit) {
+			return rev;
+		}
+	}
+	return undefined;
 }
 
 /**
@@ -45,18 +94,40 @@ export function resolveConversationEntries(
  * 4. 沿整条血缘链均未找到任何版本时，返回 `structuredClone(def.initial())`。
  */
 export function resolveDocValueAsOf<TValue extends JsonValue>(
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	conversations: ReadonlyMap<ConversationId, ConversationRecord>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	docRevisions: ReadonlyMap<string, readonly DocRevision[]>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	def: DocDefinition<TValue>,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	scopeKey: string,
-	// biome-ignore lint/correctness/noUnusedFunctionParameters: 完成 TODO 后删除这一行
 	targetCommit: Commit,
 ): TValue {
 	// 先查当前 scopeKey 在 <= targetCommit 下的最新修订；未命中且启用 fork: "asOf" 时沿父对话递归回溯。
-	// TODO: 实现 rewindable 历史回溯与 fork: "asOf" 文档继承解析
-	throw new Error("请先实现 resolveDocValueAsOf() 中的文档历史回溯与分叉继承。");
+	const visited = new Set<string>();
+	let currentKey: string | undefined = scopeKey;
+	let bound = targetCommit;
+
+	while (currentKey !== undefined) {
+		if (visited.has(currentKey)) {
+			break;
+		}
+		visited.add(currentKey);
+
+		const revisions = docRevisions.get(docStorageKey(def.name, currentKey));
+		const hit = findRevisionAtOrBefore(revisions, bound);
+		if (hit) {
+			return structuredClone(hit.value) as TValue;
+		}
+
+		// 只有 conversation 作用域且显式声明 fork: "asOf" 的文档才沿父血缘继承。
+		if (def.scope !== "conversation" || def.fork !== "asOf") {
+			break;
+		}
+		const conv = conversations.get(currentKey);
+		if (!conv || conv.parentId === undefined || conv.forkCommit === undefined) {
+			break;
+		}
+		bound = Math.min(bound, conv.forkCommit);
+		currentKey = conv.parentId;
+	}
+
+	return structuredClone(def.initial());
 }

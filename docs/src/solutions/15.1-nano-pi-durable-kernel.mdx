@@ -1,0 +1,11 @@
+import { Code } from "astro:components";
+import lineageSource from "../../../packages/nano-pi-durable/src/session/lineage.ts?raw";
+
+`resolveConversationEntries()` 与 `resolveDocValueAsOf()` 共享同一个核心不变量：**每沿 `parentId` 向上走一层，有效提交号上界都必须收敛为 `Math.min(bound, record.forkCommit)`**。
+
+- 条目解析先从目标对话向上收集 `(id, bound)` 血缘链，再反转数组按“根 → 叶”的顺序过滤并拼接条目；
+- 文档回溯先在当前 `scopeKey` 的版本数组里从后往前找第一条 `rev.commit <= bound` 的修订；未命中且文档满足 `scope === "conversation"` 与 `fork === "asOf"` 时，沿 `parentId` 收敛上界继续查找，整条链都未命中时才回退到 `def.initial()`。
+
+<Code code={lineageSource} lang="ts" />
+
+启用 `examples/hello-nano-pi-durable/kernel/kernel.test.ts` 中的三条测试后运行 `pnpm test:run` 与 `pnpm dev`，可以看到 `trip-quiet-branch` 精准继承了 `commit #1` 的条目与行程快照，而不会看到根对话在 `commit #2` 追加的“伏见稻荷大社”。

@@ -3,7 +3,7 @@ import { defineDoc, MemoryStorage, Session, UserEntry } from "nano-pi-durable";
 import { expect, it } from "vitest";
 import { runKernelDemo, TripPlanDoc } from "./kernel.ts";
 
-it.skip("串行提交保证提交号单调递增，且异常事务完整回滚", async () => {
+it("串行提交保证提交号单调递增，且异常事务完整回滚", async () => {
 	const ctx = BACKGROUND_CONTEXT;
 	const storage = new MemoryStorage();
 	const session = await Session.open(storage, ctx);
@@ -46,7 +46,7 @@ it.skip("串行提交保证提交号单调递增，且异常事务完整回滚",
 	await session.close(ctx);
 });
 
-it.skip("多级 fork 严格按 forkCommit 截取祖先条目并保持分支隔离", async () => {
+it("多级 fork 严格按 forkCommit 截取祖先条目并保持分支隔离", async () => {
 	const result = await runKernelDemo();
 
 	expect(result.forkCommit).toBe(1);
@@ -61,7 +61,7 @@ it.skip("多级 fork 严格按 forkCommit 截取祖先条目并保持分支隔�
 	expect(result.branchEntryTexts[3]).toContain("岚山竹林");
 });
 
-it.skip("rewindable 文档支持 docAsOf 历史回溯、fork: asOf 继承与空分叉隔离", async () => {
+it("rewindable 文档支持 docAsOf 历史回溯、fork: asOf 继承与空分叉隔离", async () => {
 	const result = await runKernelDemo();
 
 	// 根对话最新含两站，commit #1 回溯只含第一站；分叉对话继承第一站并叠加自己的第二站。
