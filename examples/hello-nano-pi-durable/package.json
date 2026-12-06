@@ -1,0 +1,19 @@
+{
+	"name": "hello-nano-pi-durable",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev:kernel": "node kernel/cli.ts",
+		"dev": "pnpm run dev:kernel"
+	},
+	"dependencies": {
+		"nano-chord": "workspace:*",
+		"nano-pi-ai": "workspace:*",
+		"nano-pi-durable": "workspace:*",
+		"nano-pi-schema": "workspace:*",
+		"nano-pi-telemetry": "workspace:*"
+	},
+	"devDependencies": {
+		"vitest": "^5.1.0"
+	}
+}

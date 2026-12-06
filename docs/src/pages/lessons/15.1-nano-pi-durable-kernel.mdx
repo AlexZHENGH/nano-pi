@@ -1,0 +1,90 @@
+---
+layout: ../../layouts/BookLayout.astro
+title: "15.1 实现持久化内核与版本化文档"
+description: "实现 Storage 抽象、MemoryStorage、Session 单调提交线、对话 fork 血缘继承，以及基于 nano-chord/delta 的 rewindable 文档回溯。"
+---
+
+import LessonSolution from "../../components/LessonSolution.astro";
+import NanoPiDurableKernelDemo from "../../components/NanoPiDurableKernelDemo.tsx";
+
+持久化运行时的地基不是任务调度器，也不是大模型封装，而是一条**单调递增的原子提交线**。只要对话元数据、不可变条目和自定义文档都共享同一个 `commit` 编号，我们就能在不拷贝整棵历史树的前提下，同时做到：事务原子回滚、任意时间点分叉（`fork`），以及按历史提交号回溯文档（`docAsOf`）。
+
+这一课我们先在 `packages/nano-pi-durable` 中搭出这套持久化内核，并通过一个“京都三日赏枫行程”的分支规划示例验证它的行为：
+
+<NanoPiDurableKernelDemo client:load />
+
+## 单一提交线如何保证原子性
+
+在 `packages/nano-pi-durable/src/session/session.ts` 中，`Session` 通过两条简单但严格的规则维护状态一致性：
+
+1. **串行提交队列**：所有并发调用的 `session.commit((tx) => ...)` 都挂在同一条 Promise 链上依次执行。这样在任何时刻最多只有一个事务在推进 `commitNumber`，不会出现两个写事务同时读到旧提交号而互相覆盖。
+2. **先草稿、后落盘、再发布**：事务回调 `fn(tx)` 必须是纯同步函数，期间的所有写入都落在草稿区（`staged*` Map）。
+   - 若 `fn(tx)` 抛出异常，草稿区直接丢弃，已落盘状态与 `commitNumber` 丝毫不受影响；
+   - 若 `fn(tx)` 没有产生任何写操作（纯读事务），直接返回结果，不推进提交号，也不调用 `Storage.applyCommit()`；
+   - 若存在写操作，先调用 `await storage.applyCommit(batch, ctx)` 原子落盘，成功后才切换内存索引并向订阅者广播 `CommitPublication`。
+
+```mermaid
+flowchart TD
+  Call["session.commit(fn)"] --> Queue["串行队列排队"]
+  Queue --> Draft["构建事务草稿区并同步执行 fn(tx)"]
+  Draft -->|抛出异常| Rollback["丢弃草稿，commitNumber 不变"]
+  Draft -->|无写操作| ReadOnly["直接返回结果，不推进提交号"]
+  Draft -->|有写操作| Apply["storage.applyCommit(batch) 原子落盘"]
+  Apply --> Switch["更新内存索引与 commitNumber"]
+  Switch --> Publish["向订阅者发布 CommitPublication"]
+```
+
+## 为什么 `fork` 不复制历史条目
+
+在传统内存态 Agent 中，分叉一场对话往往意味着把 `messages` 数组深拷贝一份。但在持久化存储里，深拷贝不仅浪费空间，更难保证“分叉那一刻的自定义文档”与“分叉那一刻的对话消息”处于同一个时间切片。
+
+`nano-pi-durable` 的做法是**只记录指针，读取时按血缘解析**：
+
+- `forkConversation(parentId, { atCommit })` 只写入一条极轻量的 `ConversationRecord`，记录 `parentId` 与 `forkCommit: atCommit`；
+- 子对话后续追加的新条目，只挂在子对话自己的 `conversationId` 下；
+- 读取子对话的完整条目时，沿 `parentId` 一路回溯到根对话，每向父级走一层就把有效提交号上界收敛为 `Math.min(bound, child.forkCommit)`，最后按“根对话 → 子对话”的顺序拼接每层 `entry.commit <= bound` 的条目。
+
+这样一来，无论根对话在 `forkCommit` 之后又继续推进了多少轮，子对话看到的祖先历史都永远冻结在 `forkCommit` 那一瞬间。
+
+## 复用 `nano-chord/delta` 实现版本化文档
+
+我们在 `15.0` 提到过：`defineDoc()` 复用 `nano-chord/delta` 的 `diffValues()` 与 `applyImmutable()`，但把版本索引直接放进 `Session` 的提交线。在 `tx.setDoc()` 中可以看到这两者的衔接：
+
+```ts
+export function applyDocUpdate(current: JsonValue, nextValue: JsonValue) {
+	const ops = diffValues(current, nextValue);
+	if (ops.length === 0) {
+		return { changed: false, ops: [], value: current };
+	}
+	const nextSnapshot = applyImmutable(current, ops);
+	return { changed: true, ops, value: nextSnapshot };
+}
+```
+
+- 当新旧值深相等时，`ops` 为空数组，直接返回 `changed: false`，避免无意义的存储写入和提交号推进；
+- 发生变更时，把 `(commit, value, ops)` 作为一条 `DocRevision` 存入本次提交批次。对于 `history: "latest"` 的文档，存储只需保留最新一条；对于 `history: "rewindable"` 的文档，则按 `commit` 递增追加整条版本序列，同时对外发布的 `CommitChange` 携带紧凑的 `ops`（例如数组追加会产生 `["p", ["stops"], 1, 0, ["伏见稻荷大社"]]`）。
+
+当 `conversation` 作用域的文档同时配置了 `history: "rewindable"` 与 `fork: "asOf"` 时，读取逻辑与条目血缘完全对称：先在当前对话查找 `commit <= targetCommit` 的最新修订；如果当前对话在该提交号前尚未写入过这份文档，就沿 `parentId` 向上递归查找，并同样把查询上界收敛为 `Math.min(targetCommit, conv.forkCommit)`；如果整条血缘链上都没有修订记录，才回退到 `def.initial()`。
+
+> [!PRACTICE]
+>
+> ```sh
+> git switch -c solve/15.1 15.1-learn
+> pnpm install --frozen-lockfile
+> ```
+>
+> 在 `examples/hello-nano-pi-durable/kernel/kernel.test.ts` 中将三条 `it.skip` 改为 `it`，运行 `pnpm test:run` 观察它们因未实现的血缘解析而失败。
+>
+> 补全 `packages/nano-pi-durable/src/session/lineage.ts` 中的两个函数：
+>
+> 1. `resolveConversationEntries()`：校验目标对话存在后，沿 `parentId` / `forkCommit` 收集血缘链并逐层收敛上界 `bound`，按从根到叶的顺序拼接 `entry.commit <= bound` 的条目；
+> 2. `resolveDocValueAsOf()`：在 `docRevisions` 中查找 `(def.name, scopeKey)` 在 `<= targetCommit` 下的最新修订；未命中且满足 `def.scope === "conversation"` 与 `def.fork === "asOf"` 时，沿父对话收敛上界递归查找；整条链均未命中时返回 `structuredClone(def.initial())`。
+>
+> 完成后删除两处 TODO 与对应的 `biome-ignore` 注释，运行测试与本地示例验证提交线、差分 `ops` 与跨分叉回溯：
+>
+> ```sh
+> pnpm format && pnpm check && pnpm test:run
+> pnpm dev
+> ```
+
+<LessonSolution slug="15.1-nano-pi-durable-kernel" tag="15.1-solution" />
