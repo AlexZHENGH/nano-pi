@@ -1,0 +1,41 @@
+## 1. 上下文溢出自动压缩与重试（`runOverflowRecoveryDemo`）
+
+将 `backgroundTokens` 设为 `0` 关闭后台压缩，并在第二轮提问时通过离线响应函数返回 `stopReason: "error"`、`errorMessage: "prompt is too long"`。`GenerationTask` 捕获到上下文溢出错误后，会自动创建一条 `reason: "overflow"` 的 `CompactionTask`，落盘摘要后再重试一次模型请求：
+
+```ts
+faux.setResponses([
+	async function respond(transcript: TranscriptContext) {
+		if (overflowOnce) {
+			overflowOnce = false;
+			return fauxAssistantMessage("", {
+				stopReason: "error",
+				errorMessage: "prompt is too long",
+			});
+		}
+		return fauxAssistantMessage(
+			`正常回复（消息数：${transcript.messages.length}）`,
+		);
+	},
+]);
+```
+
+重试成功后，提交句柄结算为 `"done"`，且 `view.head` 指向最新的 `CompactionEntry`（`view.head.data.reason === "overflow"`），底层 `root.entries()` 仍完整保留全部历史条目。
+
+## 2. `beforeCompact` 自定义摘要钩子（`createCustomCompactionExtension`）
+
+利用 `defineExtension` 搭配 `hook(CompactionTask, { beforeCompact })`，在压缩任务进入模型总结阶段前直接返回 `{ kind: "summary", summary: customSummary }`，即可跳过摘要模型调用并将业务生成的摘要写入 `pi.compaction`：
+
+```ts
+export function createCustomCompactionExtension(
+	customSummary: string,
+): Extension {
+	return defineExtension({
+		name: "custom-compaction",
+		hooks: [
+			hook(CompactionTask, {
+				beforeCompact: () => ({ kind: "summary", summary: customSummary }),
+			}),
+		],
+	});
+}
+```
